@@ -207,7 +207,10 @@ break session boot.
   "Sign in with an account", so a login through the account's own entry
   re-signs that same account and never replaces it with the other kind of
   credential (pi keeps one credential per provider id). A login aimed at an
-  account of the other type is refused. Accounts are named after the base's
+  account of the other type is refused, for every caller. Do not put an
+  `apiKey` in an account's own `models.json` section: pi then adds an
+  API-key method to that copy, and it reappears under "Sign in with an API
+  key". Accounts are named after the base's
   display name: `Anthropic (1-api)`, `Mistral (9-dev2)`. On a pi build
   without `getProvider` it live-clones the base catalogs from
   `ctx.modelRegistry.getAll()` into legacy provider configs. Either way

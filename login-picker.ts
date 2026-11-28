@@ -573,9 +573,11 @@ async function runLogin(
 ): Promise<unknown> {
   const deps = state.deps;
   const passThrough = () => state.original(providerId, type, interaction, options);
-  // No dialog available (non-interactive caller): pi's login must still run.
+  // A caller with no dialog (headless / SDK) cannot be asked, but it can
+  // still be REFUSED: the cross-type alias check below runs for every caller
+  // (#39). Only the interactive pick is skipped without a dialog.
   const promptFn = (interaction as Partial<AuthInteraction> | null | undefined)?.prompt;
-  if (typeof promptFn !== "function") return passThrough();
+  const canPrompt = typeof promptFn === "function";
   let plan: LoginPlan;
   try {
     plan = planLogin({
@@ -595,6 +597,10 @@ async function runLogin(
     return passThrough();
   }
   if (plan.kind === "refuse") throw new Error(plan.message);
+  if (!canPrompt) {
+    deps.debug?.(`Account picker skipped for "${providerId}" (no dialog to ask in)`);
+    return passThrough();
+  }
   // Cancellation propagates unchanged: pi's caller maps its "Login cancelled"
   // rejection back to the provider picker, exactly like its own dialogs.
   const target = await chooseAccount(

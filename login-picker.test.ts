@@ -592,7 +592,18 @@ describe("patched login", () => {
     const { runtime, calls } = patched(deps);
     await runtime.login("anthropic", "api_key", undefined as unknown as AuthInteraction);
     expect(calls.map((call) => call.providerId)).toEqual(["anthropic"]);
-    expect(deps.readAuthTypes).not.toHaveBeenCalled();
+  });
+
+  it("still refuses a cross-type alias login from a caller with no dialog (#39)", async () => {
+    const deps = fakeDeps({
+      readAuthKeys: () => ["anthropic", "anthropic-1-api"],
+      readAuthTypes: () => ({ anthropic: "oauth", "anthropic-1-api": "api_key" }),
+    });
+    const { runtime, calls } = patched(deps);
+    await expect(
+      runtime.login("anthropic-1-api", "oauth", { notify: () => {} } as unknown as AuthInteraction),
+    ).rejects.toThrow(/different kind of credential/);
+    expect(calls).toEqual([]);
   });
 
   it("passes straight through when auth.json cannot be read at the plan step", async () => {
