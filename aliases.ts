@@ -643,6 +643,12 @@ export interface SyncAliasesDeps {
    */
   getBaseProvider?: (base: string) => Provider | undefined;
   registerNative?: (provider: Provider) => void;
+  /**
+   * Drop a provider registration this extension made (pi.unregisterProvider).
+   * Optional: without it the sync still registers and caches, it just cannot
+   * clean up a stranded Phase-1 stub.
+   */
+  unregister?: (aliasId: string) => void;
   writeCache: (aliases: Record<string, AliasCacheEntry>) => void;
   warn?: WarnFn;
   debug?: WarnFn;
@@ -658,16 +664,20 @@ export interface SyncAliasesResult {
  * Live-clone base catalogs into alias providers (Phase 2).
  *
  * Reads auth.json KEYS only (values are never logged); malformed file →
- * warn + abort sync, never throw. Each sibling group resolves its base via
- * `getBaseModels` (live composed `ctx.modelRegistry.getAll()` grouped by
- * `model.provider`, so base upserts/overrides transfer automatically) —
- * unknown/empty base catalog → warn-and-skip. With the native deps present
- * and the base provider resolvable, each alias registers as a native
- * `Provider` clone (§3b, OAuth-capable); otherwise the legacy config path
- * applies fresh models.json inheritance per alias, then `register`
- * (post-bind → immediate effect). The cache is rewritten with the live
- * models in both paths, pruning dead aliases. Idempotent: same-id
- * re-registration replaces.
+ * warn + abort sync, never throw. Each sibling group resolves the COMPOSED
+ * base provider first: when the native deps are present and pi knows the
+ * base, every alias registers as a native `Provider` clone (§3b,
+ * OAuth-capable) even when the base catalog is still empty — a dynamic
+ * provider (copilot, radius) has no models before its first fetch, and
+ * skipping it would strand the Phase-1 stub, whose only behaviour is to
+ * reject token refresh. Otherwise (no `getProvider`, missing base provider)
+ * the legacy path applies fresh models.json inheritance per alias from
+ * `getBaseModels` (live composed `ctx.modelRegistry.getAll()`, so base
+ * upserts/overrides transfer automatically) and `register`s it (post-bind →
+ * immediate effect); an unknown/empty base catalog there warns, skips, and
+ * DROPS the Phase-1 registration of those ids so a broken alias is not left
+ * behind. The cache is rewritten with the live models in both paths, pruning
+ * dead aliases. Idempotent: same-id re-registration replaces.
  */
 export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
   const warn = deps.warn ?? (() => {});
@@ -683,24 +693,10 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
   const skipped: string[] = [];
   const cache: Record<string, AliasCacheEntry> = {};
   for (const [base, aliasIds] of groupSiblings(keys)) {
-    let baseModels: CloneSourceModel[];
-    try {
-      baseModels = deps.getBaseModels(base);
-    } catch (err) {
-      warn(`Could not list models for base provider "${base}": ${err}`);
-      skipped.push(...aliasIds);
-      continue;
-    }
-    if (!baseModels || baseModels.length === 0) {
-      warn(`Unknown base provider "${base}" — skipping alias(es) ${aliasIds.join(", ")}`);
-      skipped.push(...aliasIds);
-      continue;
-    }
-    // Resolve the composed base provider once per base group. When the
-    // native deps are present and pi knows the base, every alias of the
-    // group registers as a native clone; otherwise (older pi, missing
-    // base provider) the legacy ProviderConfig path runs unchanged. A
-    // throwing getProvider degrades to legacy with a warn rather than
+    // Resolve the composed base provider FIRST: the native path clones its
+    // live getters, so it needs no catalog of its own — requiring one here
+    // used to skip dynamic providers and leave their Phase-1 stub live.
+    // A throwing getProvider degrades to legacy with a warn rather than
     // aborting the sync — the legacy path is fully functional minus OAuth.
     let baseProvider: Provider | undefined;
     try {
@@ -709,12 +705,41 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
       warn(`Could not resolve base provider "${base}" for native clone, falling back to legacy registration: ${err}`);
       baseProvider = undefined;
     }
+    const nativePath = baseProvider !== undefined && deps.registerNative !== undefined;
+    // The legacy path builds configs from the base catalog, so only it needs
+    // one to be non-empty.
+    let baseModels: CloneSourceModel[] = [];
+    if (!nativePath) {
+      try {
+        baseModels = deps.getBaseModels(base);
+      } catch (err) {
+        warn(`Could not list models for base provider "${base}": ${err}`);
+        skipped.push(...aliasIds);
+        continue;
+      }
+      if (!baseModels || baseModels.length === 0) {
+        warn(`Unknown base provider "${base}" — skipping alias(es) ${aliasIds.join(", ")}`);
+        for (const aliasId of aliasIds) {
+          // Drop the Phase-1 registration (an OAuth slot's stub can only
+          // throw) instead of leaving a broken alias pi still lists.
+          try {
+            deps.unregister?.(aliasId);
+          } catch (err) {
+            warn(`Could not unregister alias "${aliasId}": ${err}`);
+          }
+        }
+        skipped.push(...aliasIds);
+        continue;
+      }
+    }
     for (const aliasId of aliasIds) {
       const account = parseAliasId(aliasId)?.account ?? aliasId;
+      const nativeProvider = baseProvider;
+      const registerNative = deps.registerNative;
       try {
-        if (baseProvider !== undefined && deps.registerNative !== undefined) {
-          const provider = buildNativeAliasProvider(baseProvider, aliasId);
-          deps.registerNative(provider);
+        if (nativeProvider !== undefined && registerNative !== undefined) {
+          const provider = buildNativeAliasProvider(nativeProvider, aliasId);
+          registerNative(provider);
           registered.push(aliasId);
           // The cache keeps the alias's own (re-tagged, account-suffixed)
           // models so the Phase-1 legacy registration next launch shows the

@@ -236,6 +236,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
               registerNative: (provider: Provider) => pi.registerProvider(provider),
             }
           : {}),
+        unregister: (aliasId: string) => pi.unregisterProvider(aliasId),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
         warn: (m) => log.warn(m),
         debug: (m) => log.debug(m),

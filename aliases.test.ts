@@ -865,6 +865,41 @@ describe("syncAliases native path", () => {
     expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
   });
 
+  it("registers a native clone even when the base catalog is still empty", () => {
+    // A dynamic provider (copilot, radius) has no models before its first
+    // fetch. Skipping it left the Phase-1 stub live, and that stub can only
+    // reject token refresh -- so the native clone must be registered anyway.
+    const baseProvider = fakeNativeProvider("radius", []);
+    const t = nativeDeps({
+      getBaseProvider: () => baseProvider,
+      getBaseModels: () => [],
+    });
+    let baseModelsAsked = false;
+    const deps = { ...t.deps, getBaseModels: () => ((baseModelsAsked = true), []) } as SyncAliasesDeps;
+    const result = syncAliases(deps);
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(baseModelsAsked).toBe(false);
+    // The cache follows the base later, because getModels closes over it.
+    expect(t.written?.["opencode-2"].models).toEqual([]);
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("drops the Phase-1 registration when the legacy path has no base catalog", () => {
+    const unregistered: string[] = [];
+    const t = nativeDeps({
+      getBaseProvider: () => undefined,
+      getBaseModels: () => [],
+      unregister: (aliasId) => unregistered.push(aliasId),
+    });
+    const result = syncAliases(t.deps);
+    expect(result).toEqual({ registered: [], skipped: ["opencode-2", "opencode-2-work"], aborted: false });
+    expect(unregistered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.warnings).toHaveLength(1);
+  });
+
   it("a failing native registration does not stop the other aliases", () => {
     const seen: string[] = [];
     const t = nativeDeps({
