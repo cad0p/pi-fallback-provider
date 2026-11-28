@@ -181,13 +181,15 @@ break session boot.
   `settings.json` is never edited for you.
 - Cancelling the question cancels the login exactly like pi's own dialogs
   (the rejection propagates unchanged).
-- **`pi login` (the CLI) asks the same questions**: it supplies a prompt of
-  its own, so the picker runs there and the clobber guard holds. Only the
-  `enabledModels` hint is skipped (it is UI-only). A prompt-less caller (SDK,
-  `-p`) has nothing to ask in, so the login runs exactly as pi ships it. A
-  headless session never takes the picker over from a live UI session, so a
-  pi-subagents child starting or ending mid-session cannot change what
-  `/login` does.
+- **Use the in-session `/login`, not the `pi auth login` CLI.** The CLI
+  builds its own bare `ModelRuntime` and never loads extensions, so the
+  picker does not exist there: `pi auth login anthropic` behaves exactly as
+  pi ships it and **overwrites the bare provider id**. Create and replace
+  accounts from inside a running session.
+- A prompt-less caller (SDK, `-p`) has nothing to ask in, so its login runs
+  exactly as pi ships it. A headless session never takes the picker over
+  from a live UI session, so a pi-subagents child starting or ending
+  mid-session cannot change what `/login` does.
 - Only `auth.json` **keys and credential types** are read — never a
   credential value, and nothing secret is logged.
 
@@ -282,7 +284,9 @@ working after the session that installed it is gone; if a lookup cannot be
 answered at all (no runtime `getProvider` and no live session), "cannot tell"
 is never treated as "unknown provider" — the question is still asked, and an
 `Add new account` that cannot be prepared fails with an error instead of
-falling through to a plain pi login that would overwrite the account.
+falling through to a plain pi login that would overwrite the account. That
+guard covers the in-session `/login` only; the `pi auth login` CLI never
+loads extensions, so nothing wraps its login.
 
 `test/compat/pi-internals.test.ts` pins each internal the picker relies on
 (the private `runtime` holding the *same* `ModelRuntime` instance pi's login
