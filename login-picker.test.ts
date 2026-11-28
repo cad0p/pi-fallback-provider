@@ -76,7 +76,7 @@ function fakeDeps(over: Partial<LoginPickerDeps> = {}) {
     readAuthKeys: vi.fn<() => readonly string[]>(() => ["anthropic", "anthropic-2"]),
     readAuthTypes: vi.fn<() => Record<string, string>>(() => ({ anthropic: "api_key", "anthropic-2": "api_key" })),
     baseProviderKnown: vi.fn<(providerId: string) => boolean | undefined>(() => true),
-    ensureAliasRegistered: vi.fn<(aliasId: string, base: string) => boolean>(() => false),
+    ensureAliasRegistered: vi.fn<(aliasId: string, base: string, type: string) => boolean>(() => false),
     unregisterAlias: vi.fn<(aliasId: string) => void>(),
     afterLoginSuccess: vi.fn<LoginPickerDeps["afterLoginSuccess"]>(),
     warn: vi.fn<(message: string) => void>(),
@@ -255,6 +255,18 @@ describe("parseNicknameInput", () => {
 
 describe("planLogin", () => {
   const known = (ids: string[]) => (providerId: string) => ids.includes(providerId);
+
+  it("refuses a login aimed at an account that stores the other credential type (#39)", () => {
+    const plan = planLogin({
+      providerId: "anthropic-1-api",
+      type: "oauth",
+      authKeys: ["anthropic", "anthropic-1-api"],
+      authTypes: { anthropic: "oauth", "anthropic-1-api": "api_key" },
+      baseProviderKnown: known(["anthropic", "anthropic-1-api"]),
+    });
+    expect(plan).toMatchObject({ kind: "refuse" });
+    expect(plan.kind === "refuse" && plan.message).toContain("Add new account");
+  });
 
   it("passes through for an alias target the caller already chose", () => {
     expect(
@@ -500,6 +512,19 @@ describe("installLoginPicker", () => {
 });
 
 describe("patched login", () => {
+  it("refuses a cross-type login aimed straight at an alias and never calls pi's login (#39)", async () => {
+    const deps = fakeDeps({
+      readAuthKeys: () => ["anthropic", "anthropic-1-api"],
+      readAuthTypes: () => ({ anthropic: "oauth", "anthropic-1-api": "api_key" }),
+    });
+    const { runtime, calls } = patched(deps);
+    const { prompts, interaction } = scripted([]);
+    await expect(runtime.login("anthropic-1-api", "oauth", interaction)).rejects.toThrow(/different kind of credential/);
+    expect(calls).toEqual([]);
+    expect(prompts).toEqual([]);
+    expect(deps.afterLoginSuccess).not.toHaveBeenCalled();
+  });
+
   it("retargets an Add-new login at the alias id and registers it first", async () => {
     const deps = fakeDeps();
     const { runtime, calls, credential } = patched(deps);
@@ -526,7 +551,7 @@ describe("patched login", () => {
     expect(calls.map((call) => call.providerId)).toEqual(["anthropic-2"]);
     // A non-bare target is ensured before the login; the hook is a no-op when
     // pi already knows the id (index.ts checks getProvider first).
-    expect(deps.ensureAliasRegistered).toHaveBeenCalledWith("anthropic-2", "anthropic");
+    expect(deps.ensureAliasRegistered).toHaveBeenCalledWith("anthropic-2", "anthropic", "api_key");
     expect(deps.afterLoginSuccess).toHaveBeenCalledWith({ base: "anthropic", aliasId: "anthropic-2", type: "api_key" });
   });
 

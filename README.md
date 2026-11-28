@@ -199,8 +199,16 @@ break session boot.
   cache file `<agentDir>/pi-fallback-alias-models.json`, re-applying fresh
   `models.json` inheritance per alias.
 - **Phase 2 (`session_start`):** on current pi it registers each alias as
-  a native clone of the composed base provider (same auth object, catalog
-  followed live, even while that catalog is still empty); on a pi build
+  a native clone of the composed base provider (the base's own login
+  method objects, catalog followed live, even while that catalog is still
+  empty). The clone exposes **only the login method its slot stores**: an
+  API-key account (`anthropic-1-api`) is listed in `/login` only under
+  "Sign in with an API key", a subscription (`anthropic-2`) only under
+  "Sign in with an account", so a login through the account's own entry
+  re-signs that same account and never replaces it with the other kind of
+  credential (pi keeps one credential per provider id). A login aimed at an
+  account of the other type is refused. Accounts are named after the base's
+  display name: `Anthropic (1-api)`, `Mistral (9-dev2)`. On a pi build
   without `getProvider` it live-clones the base catalogs from
   `ctx.modelRegistry.getAll()` into legacy provider configs. Either way
   base `models.json` upserts/overrides transfer automatically, same-id
