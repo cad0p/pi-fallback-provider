@@ -196,7 +196,7 @@ export function parseNicknameInput(raw: string): ParsedInput<string | undefined>
 
 export type LoginPlan =
   | { kind: "passthrough"; reason: "alias-target" | "unknown-provider" | "no-matching-slot" }
-  | { kind: "pick"; base: string; slots: AccountSlot[] };
+  | { kind: "pick"; base: string; slots: AccountSlot[]; authTypes: Record<string, string> };
 
 export interface PlanLoginArgs {
   providerId: string;
@@ -214,9 +214,15 @@ export interface PlanLoginArgs {
  *   - the provider id is itself an alias of a known base (`anthropic-2`):
  *     the caller already chose the slot;
  *   - pi does not know the provider id (nothing to clone from);
- *   - no stored slot of this base carries the credential type being used —
- *     the first login of an account creates pi's own entry and must not be
- *     interrupted by a question.
+ *   - pi's own entry (the bare base id) is empty AND no sibling slot of this
+ *     base carries the credential type being used — the first login of an
+ *     account creates pi's own entry and must not be interrupted.
+ *
+ * When pi's own entry holds a credential of the OTHER type (a subscription
+ * while an API key is being added), the picker still runs: pi stores one
+ * credential per provider id, so passing through would silently overwrite
+ * that account. Replace then lists only same-type slots (possibly none), and
+ * Add new is always offered.
  */
 export function planLogin(args: PlanLoginArgs): LoginPlan {
   const parsedSelf = parseAliasId(args.providerId);
@@ -232,8 +238,9 @@ export function planLogin(args: PlanLoginArgs): LoginPlan {
     authKeys: args.authKeys,
     authTypes: args.authTypes,
   });
-  if (slots.length === 0) return { kind: "passthrough", reason: "no-matching-slot" };
-  return { kind: "pick", base: args.providerId, slots };
+  const baseOccupied = args.authKeys.includes(args.providerId) && args.authTypes[args.providerId] !== undefined;
+  if (slots.length === 0 && !baseOccupied) return { kind: "passthrough", reason: "no-matching-slot" };
+  return { kind: "pick", base: args.providerId, slots, authTypes: args.authTypes };
 }
 
 // ---------------------------------------------------------------------------
@@ -295,7 +302,14 @@ function errorMessage(error: unknown): string {
  * pi's own cancel is handled downstream.
  */
 export async function chooseAccount(
-  args: { base: string; slots: readonly AccountSlot[] },
+  args: {
+    base: string;
+    slots: readonly AccountSlot[];
+    /** Credential type of the login being attempted (enables the clobber guard). */
+    type?: AuthType;
+    /** auth.json entry id → stored credential type. Never values. */
+    authTypes?: Record<string, string>;
+  },
   interaction: Pick<LoginInteractionLike, "prompt">,
   deps: Pick<LoginPickerDeps, "readAuthKeys"> & { debug?: (message: string) => void },
 ): Promise<string> {
@@ -306,9 +320,20 @@ export async function chooseAccount(
     throw new Error(`Unexpected account selection "${selected}"`);
   }
   const suggested = suggestNextNumber(args.base, args.slots, deps);
-  const number = await askAccountNumber(interaction, suggested);
-  const nickname = await askNickname(interaction);
-  return accountIdFor(args.base, number, nickname);
+  // Clobber guard: an Add that names an id already holding a credential of
+  // the OTHER type (typing "1" for pi's subscription entry during an API-key
+  // login) would overwrite that account — pi keeps one credential per id.
+  // Same-type ids are a legitimate Replace and pass.
+  let conflict = "";
+  for (let attempt = 0; attempt < MAX_INPUT_ATTEMPTS; attempt += 1) {
+    const number = await askAccountNumber(interaction, suggested, conflict);
+    const nickname = await askNickname(interaction);
+    const id = accountIdFor(args.base, number, nickname);
+    const storedType = args.authTypes?.[id];
+    if (args.type === undefined || storedType === undefined || storedType === args.type) return id;
+    conflict = `${id} already holds a different kind of credential; pick another number or nickname`;
+  }
+  throw new Error(`Could not pick a free account: ${conflict}.`);
 }
 
 function suggestNextNumber(
@@ -329,8 +354,9 @@ function suggestNextNumber(
 async function askAccountNumber(
   interaction: Pick<LoginInteractionLike, "prompt">,
   suggested: number,
+  initialReason = "",
 ): Promise<number> {
-  let reason = "";
+  let reason = initialReason;
   for (let attempt = 0; attempt < MAX_INPUT_ATTEMPTS; attempt += 1) {
     const raw = await interaction.prompt({
       type: "text",
@@ -454,7 +480,11 @@ async function runLogin(
   }
   // Cancellation propagates unchanged: pi's caller maps its "Login cancelled"
   // rejection back to the provider picker, exactly like its own dialogs.
-  const target = await chooseAccount({ base: plan.base, slots: plan.slots }, interaction, deps);
+  const target = await chooseAccount(
+    { base: plan.base, slots: plan.slots, type, authTypes: plan.authTypes },
+    interaction,
+    deps,
+  );
   if (target !== plan.base) {
     try {
       deps.ensureAliasRegistered(target, plan.base);

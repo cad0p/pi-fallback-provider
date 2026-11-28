@@ -146,14 +146,20 @@ break session boot.
 
 - **The first login for a provider asks nothing** — pi stores under its own
   id (`anthropic`). That entry is **account 1** in the picker's numbering.
-- **Every later login with the same credential type** asks `Which account is
-  this login for?` inside pi's own login dialog:
+- **Every later login that could overwrite an account** asks `Which account
+  is this login for?` inside pi's own login dialog — that is, when pi's own
+  entry already holds a credential (of either type), or another slot of the
+  provider holds one of the same type. pi keeps one credential per provider
+  id, so an API-key login over a stored subscription is asked too, never
+  passed through:
   - `Replace 1` (pi's entry), `Replace 2`, `Replace 2-work`, … — one per
     stored slot of that provider **with the same credential type**: an OAuth
     login lists only OAuth slots, an API-key login only key slots;
   - `Add new account…` asks for an **account number** (placeholder = lowest
     free number, so a blank reply never clobbers an account) and then an
-    **optional nickname** (`[a-z0-9-]+`, lowercased).
+    **optional nickname** (`[a-z0-9-]+`, lowercased). A name that already
+    holds the *other* credential type (typing `1` for the subscription
+    during an API-key login) is refused and asked again.
 - **Naming:** number `1` with no nickname is pi's own id; everything else is
   `<provider>-<number>[-<nickname>]`. Nothing is appended automatically — an
   account is called exactly what you typed. A used number with a different

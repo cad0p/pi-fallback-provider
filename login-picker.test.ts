@@ -271,7 +271,7 @@ describe("planLogin", () => {
     ).toEqual({ kind: "passthrough", reason: "unknown-provider" });
   });
 
-  it("passes through when no slot stores that credential type", () => {
+  it("passes through when pi's own entry is empty and no slot stores that credential type", () => {
     // First login of an account: pi must create its own entry, unasked.
     expect(
       planLogin({
@@ -286,11 +286,25 @@ describe("planLogin", () => {
       planLogin({
         providerId: "anthropic",
         type: "api_key",
+        authKeys: ["anthropic-2"],
+        authTypes: { "anthropic-2": "oauth" },
+        baseProviderKnown: known(["anthropic"]),
+      }),
+    ).toEqual({ kind: "passthrough", reason: "no-matching-slot" });
+  });
+
+  it("still asks when pi's own entry holds the OTHER credential type (no silent overwrite)", () => {
+    // A subscription in "anthropic" + an API-key login: passing through would
+    // replace the subscription, since pi keeps one credential per id.
+    expect(
+      planLogin({
+        providerId: "anthropic",
+        type: "api_key",
         authKeys: ["anthropic"],
         authTypes: { anthropic: "oauth" },
         baseProviderKnown: known(["anthropic"]),
       }),
-    ).toEqual({ kind: "passthrough", reason: "no-matching-slot" });
+    ).toEqual({ kind: "pick", base: "anthropic", slots: [], authTypes: { anthropic: "oauth" } });
   });
 
   it("asks once a slot of that base and type exists", () => {
@@ -308,6 +322,7 @@ describe("planLogin", () => {
         { id: "anthropic", account: "1", number: 1 },
         { id: "anthropic-2-api", account: "2-api", number: 2 },
       ],
+      authTypes: { anthropic: "api_key", "anthropic-2-api": "api_key" },
     });
   });
 });
@@ -377,6 +392,32 @@ describe("chooseAccount", () => {
     const { interaction } = scripted([CANCEL()]);
     const deps = fakeDeps();
     await expect(chooseAccount({ base: "anthropic", slots: SLOTS }, interaction, deps)).rejects.toThrow("Login cancelled");
+  });
+
+  it("re-asks an Add that would overwrite an account of the other credential type", async () => {
+    // API-key login; "1" (pi's own entry) holds the subscription.
+    const { prompts, interaction } = scripted([ADD_NEW_OPTION_ID, "1", "", "", ""]);
+    const deps = fakeDeps({ readAuthKeys: () => ["anthropic"] });
+    await expect(
+      chooseAccount(
+        { base: "anthropic", slots: [], type: "api_key", authTypes: { anthropic: "oauth" } },
+        interaction,
+        deps,
+      ),
+    ).resolves.toBe("anthropic-2");
+    expect(prompts[3]).toMatchObject({ message: expect.stringContaining("different kind of credential") });
+  });
+
+  it("lets an Add land on an existing same-type id (a Replace by name)", async () => {
+    const { interaction } = scripted([ADD_NEW_OPTION_ID, "2", ""]);
+    const deps = fakeDeps({ readAuthKeys: () => ["anthropic", "anthropic-2"] });
+    await expect(
+      chooseAccount(
+        { base: "anthropic", slots: SLOTS, type: "oauth", authTypes: { anthropic: "oauth", "anthropic-2": "oauth" } },
+        interaction,
+        deps,
+      ),
+    ).resolves.toBe("anthropic-2");
   });
 
   it("suggests a number above every known slot when auth.json is unreadable", async () => {
