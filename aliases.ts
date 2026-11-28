@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 // ---------------------------------------------------------------------------
@@ -185,6 +185,69 @@ export function buildAliasConfig(
   const api = uniformApi(baseModels);
   if (api !== undefined) config.api = api;
   return config;
+}
+
+// ---------------------------------------------------------------------------
+// §3b. Native alias provider clone (pure)
+// ---------------------------------------------------------------------------
+
+/**
+ * Clone a composed base provider into a NATIVE pi `Provider` for an alias
+ * slot, auth included. Unlike the legacy `ProviderConfig` registration —
+ * which pi composes with a generic stored-key auth that only reads
+ * `credential.key` — the clone shares the base's `auth` object BY
+ * IDENTITY, so an OAuth sibling (e.g. a second Claude subscription in
+ * `anthropic-2`) authenticates and is refreshed by pi under the alias id.
+ *
+ * Shape (spike-proven on pi 1.7.0):
+ *   - spread of the base: auth, stream/streamSimple, filterModels, baseUrl
+ *     and any field pi adds later transfer with no per-field list to drift;
+ *   - `id`/`name` re-applied with the existing alias naming, so pickers
+ *     can tell accounts apart: the provider is `"<base> (<account>)"` and
+ *     every model name gets the same `(<account>)` suffix — models are
+ *     matched everywhere by `id`, so the rename is display-only;
+ *   - `getModels`/`getAllModels` are closures over the BASE's getters
+ *     with the models re-tagged to the alias id, so the alias follows the
+ *     live base catalog (including models.json overrides baked into the
+ *     composed base) instead of a frozen snapshot;
+ *   - `refreshModels`/`refreshModelsAuth` are deleted: the alias must not
+ *     fetch or persist a catalog of its own — it mirrors the base, which pi
+ *     refreshes itself. (Deleting the copy, never the base's own.)
+ *
+ * pi then composes the alias's own models.json section over the clone
+ * exactly as it does for built-in providers, so §4 inheritance is not
+ * needed for the native registration (see syncAliases).
+ *
+ * Credential values are never read, copied or inspected here: the clone
+ * shares the auth OBJECT, and pi resolves credentials through it at
+ * request time under the alias id.
+ */
+export function buildNativeAliasProvider(
+  base: Provider,
+  aliasId: string,
+  opts?: { label?: string },
+): Provider {
+  const account = opts?.label ?? parseAliasId(aliasId)?.account ?? aliasId;
+  // The same "<name> (<account>)" naming aliasDisplayName gives providers,
+  // applied per model so pickers can tell accounts apart.
+  const rename = (name: string): string => aliasDisplayName(name, account);
+  const clone: Provider = {
+    ...base,
+    id: aliasId,
+    name: aliasDisplayName(base.id, account),
+    getModels: () => base.getModels().map((m) => ({ ...m, provider: aliasId, name: rename(m.name) })),
+  };
+  if (base.getAllModels) {
+    clone.getAllModels = () =>
+      base.getAllModels!().map((m) => ({ ...m, provider: aliasId, name: rename(m.name) }));
+  }
+  // `refreshModelsAuth` is not in the pi-ai version typed here (added in a
+  // later pi), so both deletes go through a record view; the fields are
+  // runtime-only for the clone either way.
+  const mutable = clone as unknown as Record<string, unknown>;
+  delete mutable.refreshModels;
+  delete mutable.refreshModelsAuth;
+  return clone;
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +548,17 @@ export interface SyncAliasesDeps {
   getBaseModels: (base: string) => CloneSourceModel[];
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
+  /**
+   * Optional native-path deps (pi >= the version exposing them — feature-
+   * detected in index.ts). `getBaseProvider` returns the live COMPOSED
+   * base provider (`ctx.modelRegistry.getProvider`), `registerNative`
+   * registers a native `Provider` object (`pi.registerProvider(provider)`).
+   * When both are present and the base provider exists, aliases register as
+   * native clones (§3b) and inherit the base's auth — including OAuth.
+   * Otherwise the legacy ProviderConfig path runs unchanged.
+   */
+  getBaseProvider?: (base: string) => Provider | undefined;
+  registerNative?: (provider: Provider) => void;
   writeCache: (aliases: Record<string, AliasCacheEntry>) => void;
   warn?: WarnFn;
   debug?: WarnFn;
@@ -503,10 +577,13 @@ export interface SyncAliasesResult {
  * warn + abort sync, never throw. Each sibling group resolves its base via
  * `getBaseModels` (live composed `ctx.modelRegistry.getAll()` grouped by
  * `model.provider`, so base upserts/overrides transfer automatically) —
- * unknown/empty base catalog → warn-and-skip. Fresh models.json
- * inheritance is applied per alias, then `register` (post-bind → immediate
- * effect). The cache is rewritten with the live models, pruning dead
- * aliases. Idempotent: same-id re-registration replaces.
+ * unknown/empty base catalog → warn-and-skip. With the native deps present
+ * and the base provider resolvable, each alias registers as a native
+ * `Provider` clone (§3b, OAuth-capable); otherwise the legacy config path
+ * applies fresh models.json inheritance per alias, then `register`
+ * (post-bind → immediate effect). The cache is rewritten with the live
+ * models in both paths, pruning dead aliases. Idempotent: same-id
+ * re-registration replaces.
  */
 export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
   const warn = deps.warn ?? (() => {});
@@ -535,17 +612,46 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
       skipped.push(...aliasIds);
       continue;
     }
+    // Resolve the composed base provider once per base group. When the
+    // native deps are present and pi knows the base, every alias of the
+    // group registers as a native clone; otherwise (older pi, missing
+    // base provider) the legacy ProviderConfig path runs unchanged. A
+    // throwing getProvider degrades to legacy with a warn rather than
+    // aborting the sync — the legacy path is fully functional minus OAuth.
+    let baseProvider: Provider | undefined;
+    try {
+      baseProvider = deps.getBaseProvider?.(base);
+    } catch (err) {
+      warn(`Could not resolve base provider "${base}" for native clone, falling back to legacy registration: ${err}`);
+      baseProvider = undefined;
+    }
     for (const aliasId of aliasIds) {
       const account = parseAliasId(aliasId)?.account ?? aliasId;
       try {
-        const config = applyInheritance(
-          buildAliasConfig(aliasId, base, baseModels),
-          deps.readSection(base),
-          deps.readSection(aliasId),
-        );
-        deps.register(aliasId, config);
-        registered.push(aliasId);
-        cache[aliasId] = { base, account, models: config.models ?? [] };
+        if (baseProvider !== undefined && deps.registerNative !== undefined) {
+          const provider = buildNativeAliasProvider(baseProvider, aliasId);
+          deps.registerNative(provider);
+          registered.push(aliasId);
+          // The cache keeps the alias's own (re-tagged, account-suffixed)
+          // models so the Phase-1 legacy registration next launch shows the
+          // same names Phase 2 will. No §4 inheritance is applied to the
+          // native REGISTRATION: pi composes models.json over native
+          // providers itself — the base section is already baked into the
+          // composed base provider being cloned, and pi applies the alias's
+          // own models.json section on top — so inheritance has nothing
+          // left to fill. (It never shaped cache models anyway: those are
+          // model-level, inheritance is provider-level.)
+          cache[aliasId] = { base, account, models: provider.getModels().map((m) => ({ ...m })) };
+        } else {
+          const config = applyInheritance(
+            buildAliasConfig(aliasId, base, baseModels),
+            deps.readSection(base),
+            deps.readSection(aliasId),
+          );
+          deps.register(aliasId, config);
+          registered.push(aliasId);
+          cache[aliasId] = { base, account, models: config.models ?? [] };
+        }
       } catch (err) {
         warn(`Failed to sync alias "${aliasId}": ${err}`);
         skipped.push(aliasId);

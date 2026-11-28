@@ -23,6 +23,7 @@
  *   - xilnick/pi-fallback-provider (caching, cooldown)
  */
 
+import type { Provider } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEventResult,
   ExtensionAPI,
@@ -185,11 +186,22 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         list.push(m);
         byProvider.set(provider, list);
       }
+      // Native alias clones need pi to expose the composed base provider;
+      // the native pi.registerProvider(provider) overload landed together
+      // with it, so getProvider is the feature detect. Older pi / missing
+      // base → syncAliases keeps the legacy ProviderConfig path unchanged.
+      const canCloneNative = typeof ctx.modelRegistry.getProvider === "function";
       return syncAliases({
         readAuthKeys: () => readAuthKeys(agentDir),
         getBaseModels: (base) => byProvider.get(base) ?? [],
         readSection: (id) => readModelsJsonSection(agentDir, id, (msg) => log.warn(msg)),
         register: (aliasId, config) => pi.registerProvider(aliasId, config),
+        ...(canCloneNative
+          ? {
+              getBaseProvider: (base: string) => ctx.modelRegistry.getProvider(base),
+              registerNative: (provider: Provider) => pi.registerProvider(provider),
+            }
+          : {}),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
         warn: (m) => log.warn(m),
         debug: (m) => log.debug(m),
