@@ -10,7 +10,10 @@ import {
   buildAliasConfig,
   buildNativeAliasProvider,
   buildPhase1OAuthStub,
+  forgetNativeAlias,
   groupSiblings,
+  isNativeAlias,
+  markNativeAlias,
   parseAliasId,
   readAliasCache,
   readAuthEntryTypes,
@@ -573,6 +576,64 @@ describe("registerCachedAliases (Phase 1)", () => {
     expect(registerCachedAliases(throwing.deps)).toEqual(["opencode-2"]);
     expect("oauth" in (throwing.registered[0].config as Record<string, unknown>)).toBe(false);
     expect(throwing.warnings).toEqual([]);
+  });
+});
+
+describe("native alias marker (§3c)", () => {
+  it("marks, reports and forgets alias ids", () => {
+    expect(isNativeAlias("probe-1")).toBe(false);
+    markNativeAlias("probe-1");
+    expect(isNativeAlias("probe-1")).toBe(true);
+    forgetNativeAlias("probe-1");
+    expect(isNativeAlias("probe-1")).toBe(false);
+  });
+
+  it("lives on globalThis under Symbol.for, so a re-evaluated module still sees it", () => {
+    markNativeAlias("probe-2");
+    const store = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fallback-provider.native-alias-ids")];
+    expect(store).toBeInstanceOf(Set);
+    expect((store as Set<string>).has("probe-2")).toBe(true);
+    forgetNativeAlias("probe-2");
+    expect((store as Set<string>).has("probe-2")).toBe(false);
+  });
+});
+
+describe("registerCachedAliases skips live native clones", () => {
+  const cached: Record<string, AliasCacheEntry> = {
+    "opencode-2": { base: "opencode", account: "2", models: [] },
+    "opencode-3": { base: "opencode", account: "3", models: [] },
+  };
+
+  function deps(overrides: Partial<Phase1Deps> = {}) {
+    const registered: string[] = [];
+    const debugs: string[] = [];
+    return {
+      registered,
+      debugs,
+      deps: {
+        readCache: () => structuredClone(cached),
+        readAuthKeys: () => ["opencode", "opencode-2", "opencode-3"],
+        readSection: () => undefined,
+        register: (aliasId: string) => registered.push(aliasId),
+        warn: () => {},
+        debug: (m: string) => debugs.push(m),
+        ...overrides,
+      } as Phase1Deps,
+    };
+  }
+
+  it("keeps Phase 2's native clone instead of overwriting it with the cached config", () => {
+    // /reload, /new, /resume, /fork: the runtime still holds the native clone,
+    // and registerProvider(id, config) would delete it (taking OAuth with it).
+    const t = deps({ isNative: (aliasId: string) => aliasId === "opencode-2" });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-3"]);
+    expect(t.registered).toEqual(["opencode-3"]);
+    expect(t.debugs).toEqual([expect.stringContaining("Keeping the live native clone of \"opencode-2\"")]);
+  });
+
+  it("still registers everything when no clone is marked", () => {
+    const t = deps({ isNative: () => false });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2", "opencode-3"]);
   });
 });
 

@@ -299,6 +299,50 @@ export function buildNativeAliasProvider(
 }
 
 // ---------------------------------------------------------------------------
+// §3c. Process-wide native-alias marker (Phase 1 / Phase 2 coordination)
+// ---------------------------------------------------------------------------
+
+/**
+ * Alias ids that are live NATIVE clones in this process.
+ *
+ * Phase 1 runs again on every `/reload`, `/new`, `/resume` and `/fork` (pi
+ * re-runs the factory), but the ModelRuntime keeps the native providers Phase 2
+ * registered. Registering the cached legacy config over them
+ * (`pi.registerProvider(id, config)` deletes the native entry) would open a
+ * downgrade window — an OAuth slot is back to the stub until the next
+ * session_start — and fire a full catalog refresh each time. So Phase 1 skips
+ * ids marked here.
+ *
+ * Stored under `Symbol.for` on globalThis: the marker must survive a module
+ * re-evaluation, which a module-level Set would not.
+ */
+const NATIVE_ALIAS_IDS = Symbol.for("pi-fallback-provider.native-alias-ids");
+
+function nativeAliasIds(): Set<string> {
+  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+  const existing = store[NATIVE_ALIAS_IDS];
+  if (existing !== undefined) return existing;
+  const created = new Set<string>();
+  store[NATIVE_ALIAS_IDS] = created;
+  return created;
+}
+
+/** Record that `aliasId` is a live native clone registered in this process. */
+export function markNativeAlias(aliasId: string): void {
+  nativeAliasIds().add(aliasId);
+}
+
+/** Forget it again: the provider was unregistered, or its slot is gone. */
+export function forgetNativeAlias(aliasId: string): void {
+  nativeAliasIds().delete(aliasId);
+}
+
+/** Is `aliasId` already a native clone registered in this process? */
+export function isNativeAlias(aliasId: string): boolean {
+  return nativeAliasIds().has(aliasId);
+}
+
+// ---------------------------------------------------------------------------
 // §4. models.json inheritance merge (pure) + raw reader
 // ---------------------------------------------------------------------------
 
@@ -548,6 +592,11 @@ export interface Phase1Deps {
   readAuthTypes?: () => Record<string, string>;
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
+  /**
+   * Is `aliasId` already a live native clone in this process? When it is, the
+   * cached legacy config is NOT re-registered over it (see §3c).
+   */
+  isNative?: (aliasId: string) => boolean;
   warn?: WarnFn;
   debug?: WarnFn;
 }
@@ -601,6 +650,13 @@ export function registerCachedAliases(deps: Phase1Deps): string[] {
     const parsed = parseAliasId(aliasId);
     if (!parsed) {
       warn(`Skipping cached alias with unparseable id "${aliasId}"`);
+      continue;
+    }
+    // Phase 2 already registered this id as a native clone and it is still
+    // live: the legacy config would replace it (and its OAuth auth) with the
+    // stub until the next session_start.
+    if (deps.isNative?.(aliasId) === true) {
+      debug(`Keeping the live native clone of "${aliasId}"`);
       continue;
     }
     const base = entry?.base ?? parsed.base;

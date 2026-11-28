@@ -33,6 +33,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import {
   buildNativeAliasProvider,
+  forgetNativeAlias,
+  isNativeAlias,
+  markNativeAlias,
   readAliasCache,
   readAuthEntryTypes,
   readAuthKeys,
@@ -115,6 +118,10 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       readAuthTypes: () => readAuthEntryTypes(agentDir),
       readSection: (id) => readModelsJsonSection(agentDir, id, (m) => log.warn(m)),
       register: (aliasId, config) => pi.registerProvider(aliasId, config),
+      // A /reload re-runs this factory while the ModelRuntime keeps the native
+      // clones Phase 2 registered: never overwrite one with the cached legacy
+      // config (that is what the OAuth stub is).
+      isNative: (aliasId) => isNativeAlias(aliasId),
       warn: (m) => log.warn(m),
       debug: (m) => log.debug(m),
     });
@@ -233,10 +240,10 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         ...(canCloneNative
           ? {
               getBaseProvider: (base: string) => ctx.modelRegistry.getProvider(base),
-              registerNative: (provider: Provider) => pi.registerProvider(provider),
+              registerNative: (provider: Provider) => registerAliasNative(provider),
             }
           : {}),
-        unregister: (aliasId: string) => pi.unregisterProvider(aliasId),
+        unregister: (aliasId: string) => unregisterAliasNative(aliasId),
         readPreviousAliasIds: () => Object.keys(readAliasCache(agentDir, (m) => log.warn(m))),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
         warn: (m) => log.warn(m),
@@ -356,7 +363,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(resolveProvider, aliasId, base),
       unregisterAlias: (aliasId) => {
         try {
-          pi.unregisterProvider(aliasId);
+          unregisterAliasNative(aliasId);
         } catch (err) {
           log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
         }
@@ -387,9 +394,27 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       // or (worse) be retargeted by hand onto an account that already exists.
       throw new Error(`cannot resolve base provider "${base}" for the native clone`);
     }
-    pi.registerProvider(buildNativeAliasProvider(baseProvider, aliasId));
+    registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId));
     log.debug(`Registered new account provider "${aliasId}" for the login`);
     return true;
+  }
+
+  /**
+   * Register a native alias clone and remember it, so a later /reload does not
+   * overwrite it with the cached legacy config (aliases.ts §3c).
+   */
+  function registerAliasNative(provider: Provider): void {
+    pi.registerProvider(provider);
+    markNativeAlias(provider.id);
+  }
+
+  /** Unregister a provider this extension owns and drop its marker. */
+  function unregisterAliasNative(aliasId: string): void {
+    try {
+      pi.unregisterProvider(aliasId);
+    } finally {
+      forgetNativeAlias(aliasId);
+    }
   }
 
   /**
