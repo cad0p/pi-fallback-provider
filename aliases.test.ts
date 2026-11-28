@@ -1,7 +1,20 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync as mkdtempSyncRaw, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+
+// Every temp dir a test creates is removed after the file runs, so repeated
+// runs do not pile fixture auth.json files up under $TMPDIR.
+const createdTempDirs: string[] = [];
+function mkdtempSync(prefix: string): string {
+  const dir = mkdtempSyncRaw(prefix);
+  createdTempDirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of createdTempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 
