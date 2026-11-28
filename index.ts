@@ -32,6 +32,7 @@ import type {
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import {
+  buildNativeAliasProvider,
   readAliasCache,
   readAuthEntryTypes,
   readAuthKeys,
@@ -49,6 +50,8 @@ import {
   resetEpisodeStatus,
 } from "./boundary";
 import type { BoundaryDeps } from "./boundary";
+import { enabledModelsHint, enabledModelsModelRef, installLoginPicker } from "./login-picker";
+import type { LoginPickerDeps, LoginSuccessInfo } from "./login-picker";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -65,6 +68,13 @@ const log = {
   error: (...args: unknown[]) => console.error("[pi-fallback-provider]", ...args),
 };
 
+/**
+ * One-time notice for a pi build with no `runtime.login` to wrap. Module
+ * scope, not factory scope: the factory runs again for every /new, /resume
+ * and /fork, and the warning must not repeat on each of them.
+ */
+let pickerUnsupportedNotified = false;
+
 // ---------------------------------------------------------------------------
 // Extension
 // ---------------------------------------------------------------------------
@@ -78,6 +88,15 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // sessions advanced each other's round-robin.
   /** Position cursor in this session's scoped-models array for round-robin. */
   let fallbackCursor = 0;
+
+  // /login account picker state. The ModelRuntime (and the patch installed on
+  // it) outlives a session and /reload, so the patch cannot close over one
+  // ctx: every callback reads `pickerCtx` at call time and session_start swaps
+  // in the live session's closures.
+  /** Session whose ui / model / registry the login picker reports through. */
+  let pickerCtx: ExtensionContext | undefined;
+  /** Delay before the post-login enabledModels hint (see refreshAliasesAfterLogin). */
+  const LOGIN_HINT_DELAY_MS = 750;
 
   // Phase 1 (multi-account): register alias providers from the MODELS-ONLY
   // cache file. Graceful when absent (first run heals on session_start).
@@ -151,11 +170,15 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // Phase 2 (multi-account): live-clone base catalogs into alias
   // providers and rewrite the MODELS-ONLY cache (prunes dead aliases).
   pi.on("session_start", async (_event, ctx) => {
+    pickerCtx = ctx;
     runAliasSync(ctx);
+    installLoginPickerIfSupported(ctx);
   });
 
-  // Reset the pre-announce banner on session switch.
+  // Reset the pre-announce banner on session switch, and drop the picker's
+  // session reference so a finished session is never notified through.
   pi.on("session_shutdown", async (_event, ctx) => {
+    if (pickerCtx === ctx) pickerCtx = undefined;
     resetEpisodeStatus(ctx, episode, debug);
   });
 
@@ -212,5 +235,143 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       log.warn(`Alias sync failed: ${err}`);
       return undefined;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // /login account picker
+  // -------------------------------------------------------------------------
+
+  /**
+   * Wrap pi's /login so a login for a provider that already has a stored
+   * credential of the same type asks WHICH account it is for, then retargets
+   * the runtime call at the sibling slot id (`anthropic-2-api`) instead of
+   * overwriting the base entry.
+   *
+   * Feature-detected: ModelRegistry keeps the shared ModelRuntime in its
+   * TS-private `runtime` field, and interactive /login calls
+   * `session.modelRuntime.login` — the same instance (ModelRegistry is
+   * constructed with it). When either half is missing, /login stays exactly
+   * as pi ships it and the user is told once.
+   */
+  function installLoginPickerIfSupported(ctx: ExtensionContext): void {
+    const runtime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
+    const hasLogin = typeof (runtime as { login?: unknown } | undefined)?.login === "function";
+    if (!hasLogin) {
+      if (pickerUnsupportedNotified) return;
+      pickerUnsupportedNotified = true;
+      log.debug("This pi build exposes no ModelRuntime.login to wrap; /login stays plain pi");
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          "pi-fallback-provider: this pi build does not expose /login for wrapping, so accounts are picked by pi alone.",
+          "warning",
+        );
+      }
+      return;
+    }
+    try {
+      const result = installLoginPicker({ runtime, deps: loginPickerDeps() });
+      log.debug(`Login account picker: ${result}`);
+    } catch (err) {
+      // A throwing session_start handler must not break session boot; /login
+      // is untouched when the patch cannot be installed.
+      log.warn(`Could not install the /login account picker: ${err}`);
+    }
+  }
+
+  /**
+   * Live deps for one call of the patched login. auth.json reads are
+   * KEYS + credential TYPES only (never values), and a missing/unreadable
+   * file degrades to "no slots", i.e. plain pi login.
+   */
+  function loginPickerDeps(): LoginPickerDeps {
+    return {
+      readAuthKeys: () => {
+        try {
+          return readAuthKeys(getAgentDir());
+        } catch (err) {
+          log.debug(`No auth.json for the account picker: ${err}`);
+          return [];
+        }
+      },
+      readAuthTypes: () => {
+        try {
+          return readAuthEntryTypes(getAgentDir());
+        } catch (err) {
+          log.debug(`No credential types for the account picker: ${err}`);
+          return {};
+        }
+      },
+      baseProviderKnown: (providerId) => {
+        const registry = pickerCtx?.modelRegistry;
+        if (!registry || typeof registry.getProvider !== "function") return false;
+        return registry.getProvider(providerId) !== undefined;
+      },
+      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(aliasId, base),
+      afterLoginSuccess: (info) => refreshAliasesAfterLogin(info),
+      warn: (message) => log.warn(message),
+      debug: (message) => log.debug(message),
+    };
+  }
+
+  /**
+   * Make pi recognize a brand-new account id BEFORE the retargeted login, by
+   * registering the same native clone Phase 2 builds for stored slots. An id
+   * pi already knows (Phase 1/2 registration) needs nothing. Throws when the
+   * clone is impossible, so the caller can report it instead of letting pi
+   * fail with "Unknown provider".
+   */
+  function ensureAliasProvider(aliasId: string, base: string): void {
+    const ctx = pickerCtx;
+    if (!ctx) throw new Error("no active session");
+    const registry = ctx.modelRegistry;
+    if (typeof registry.getProvider !== "function") {
+      throw new Error("this pi build cannot resolve native providers");
+    }
+    if (registry.getProvider(aliasId) !== undefined) return;
+    const baseProvider = registry.getProvider(base);
+    if (baseProvider === undefined) throw new Error(`unknown base provider "${base}"`);
+    pi.registerProvider(buildNativeAliasProvider(baseProvider, aliasId));
+    log.debug(`Registered new account provider "${aliasId}" for the login`);
+  }
+
+  /**
+   * After a successful login: rewrite the alias model cache through the same
+   * path /fallback-refresh runs (so `--model <alias>/…` resolves on the next
+   * launch) and tell the user which `enabledModels` pattern to add. pi's own
+   * account (the bare base id) needs neither. settings.json is never edited.
+   *
+   * The hint is DEFERRED: this hook runs inside `runtime.login`, and pi's own
+   * "Saved API key for …" status line is written the moment that call returns.
+   * pi's showStatus replaces the previous status line, so an immediate notify
+   * is swallowed within the same tick — verified in the login dialog.
+   */
+  function refreshAliasesAfterLogin(info: LoginSuccessInfo): void {
+    const ctx = pickerCtx;
+    if (!ctx) return;
+    const synced = runAliasSync(ctx);
+    if (info.aliasId === undefined) return;
+    const aliasId = info.aliasId;
+    const hint = enabledModelsHint(aliasId);
+    const currentModelId = ctx.model?.id;
+    const example =
+      currentModelId === undefined || currentModelId === ""
+        ? ""
+        : ` (current model: "${enabledModelsModelRef(aliasId, currentModelId)}")`;
+    const timer = setTimeout(() => {
+      // The session may have ended in the meantime; notify on a dead ctx is a
+      // no-op, and the whole hint is UI-only.
+      try {
+        if (!ctx.hasUI) return;
+        ctx.ui.notify(
+          synced === undefined
+            ? `Saved account ${aliasId}, but the alias cache could not be refreshed (see logs).`
+            : `Saved account ${aliasId}. Add "${hint}" to enabledModels in settings.json to include it in the fallback scope${example}.`,
+          synced === undefined ? "warning" : "info",
+        );
+      } catch (err) {
+        log.debug(`Could not show the account hint: ${err}`);
+      }
+    }, LOGIN_HINT_DELAY_MS);
+    timer.unref?.();
   }
 }
