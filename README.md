@@ -118,6 +118,13 @@ quota/rate-limit failures are per-account. There is nothing to configure:
 add the sibling credential entry and list the alias models in
 `enabledModels` in whatever account-vs-model order you want.
 
+On current pi, aliases are registered as native clones of the base provider
+and share its auth, so an OAuth sibling (e.g. a second Claude subscription
+in `anthropic-2`) authenticates and is refreshed by pi under the alias id,
+exactly like a built-in provider — and model names carry the account as a
+suffix so pickers can tell accounts apart. On older pi the legacy
+registration only authenticates API-key slots.
+
 ### Sibling convention
 
 An entry id is a sibling slot when it splits at the FIRST `-<digits>`
@@ -139,10 +146,13 @@ entries in `auth.json`; `/login` targets known providers only.
 - **Phase 1 (load):** the extension registers aliases from the MODELS-ONLY
   cache file `<agentDir>/pi-fallback-alias-models.json`, re-applying fresh
   `models.json` inheritance per alias.
-- **Phase 2 (`session_start`):** it live-clones the base catalogs from
-  `ctx.modelRegistry.getAll()` (so base `models.json` upserts/overrides
-  transfer automatically), re-registers the aliases (same ids replace), and
-  rewrites the cache — pruning aliases whose slots disappeared.
+- **Phase 2 (`session_start`):** on current pi it registers each alias as
+  a native clone of the composed base provider (same auth object, catalog
+  followed live); on older pi it live-clones the base catalogs from
+  `ctx.modelRegistry.getAll()` into legacy provider configs. Either way
+  base `models.json` upserts/overrides transfer automatically, same-id
+  re-registration replaces the Phase-1 entries, and the cache is rewritten —
+  pruning aliases whose slots disappeared.
 
 First launch with no cache registers nothing and heals on `session_start`
 (a warn is logged only when `auth.json` actually holds sibling slots; a
@@ -150,6 +160,12 @@ bare missing cache is debug). The cache stores models only — never
 keys/credentials; only `auth.json` *keys* are ever read.
 
 ### models.json inheritance
+
+On current pi the native registration needs no inheritance: the base
+section is already baked into the composed base provider being cloned, and
+pi composes the alias's own section on top itself. The merge below is what
+the extension applies in the legacy registration path (older pi) and the
+Phase-1 cache rebuild, which stay config-based.
 
 Per field, the extension-built alias config wins when set; else the
 `models.json` ALIAS section wins; else the BASE section fills the gap:
