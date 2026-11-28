@@ -76,6 +76,7 @@ function fakeDeps(over: Partial<LoginPickerDeps> = {}) {
     readAuthTypes: vi.fn<() => Record<string, string>>(() => ({ anthropic: "api_key", "anthropic-2": "api_key" })),
     baseProviderKnown: vi.fn<(providerId: string) => boolean | undefined>(() => true),
     ensureAliasRegistered: vi.fn<(aliasId: string, base: string) => boolean>(() => false),
+    unregisterAlias: vi.fn<(aliasId: string) => void>(),
     afterLoginSuccess: vi.fn<LoginPickerDeps["afterLoginSuccess"]>(),
     warn: vi.fn<(message: string) => void>(),
     debug: vi.fn<(message: string) => void>(),
@@ -613,6 +614,45 @@ describe("patched login", () => {
     const { interaction } = scripted(["anthropic-2"]);
     await expect(fake.runtime.login("anthropic", "api_key", interaction)).rejects.toThrow("invalid key");
     expect(deps.afterLoginSuccess).not.toHaveBeenCalled();
+  });
+
+  it("unregisters a clone it just registered when the retargeted login fails", async () => {
+    const deps = fakeDeps();
+    deps.ensureAliasRegistered.mockReturnValue(true);
+    const fake = fakeRuntime();
+    fake.runtime.login = async () => {
+      throw new Error("invalid key");
+    };
+    expect(installLoginPicker({ runtime: fake.runtime, deps })).toBe("installed");
+    const { interaction } = scripted([ADD_NEW_OPTION_ID, "3", ""]);
+    await expect(fake.runtime.login("anthropic", "api_key", interaction)).rejects.toThrow("invalid key");
+    expect(deps.unregisterAlias).toHaveBeenCalledWith("anthropic-3");
+    expect(deps.afterLoginSuccess).not.toHaveBeenCalled();
+  });
+
+  it("leaves an account that already existed alone when its login fails", async () => {
+    const deps = fakeDeps(); // ensureAliasRegistered → false: nothing new registered
+    const fake = fakeRuntime();
+    fake.runtime.login = async () => {
+      throw new Error("invalid key");
+    };
+    expect(installLoginPicker({ runtime: fake.runtime, deps })).toBe("installed");
+    const { interaction } = scripted(["anthropic-2"]);
+    await expect(fake.runtime.login("anthropic", "api_key", interaction)).rejects.toThrow("invalid key");
+    expect(deps.unregisterAlias).not.toHaveBeenCalled();
+  });
+
+  it("unregisters the clone when the retargeted login is cancelled", async () => {
+    const deps = fakeDeps();
+    deps.ensureAliasRegistered.mockReturnValue(true);
+    const fake = fakeRuntime();
+    fake.runtime.login = async () => {
+      throw new Error("Login cancelled");
+    };
+    expect(installLoginPicker({ runtime: fake.runtime, deps })).toBe("installed");
+    const { interaction } = scripted([ADD_NEW_OPTION_ID, "3", ""]);
+    await expect(fake.runtime.login("anthropic", "api_key", interaction)).rejects.toThrow("Login cancelled");
+    expect(deps.unregisterAlias).toHaveBeenCalledWith("anthropic-3");
   });
 });
 

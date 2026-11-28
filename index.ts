@@ -237,6 +237,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
             }
           : {}),
         unregister: (aliasId: string) => pi.unregisterProvider(aliasId),
+        readPreviousAliasIds: () => Object.keys(readAliasCache(agentDir, (m) => log.warn(m))),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
         warn: (m) => log.warn(m),
         debug: (m) => log.debug(m),
@@ -353,6 +354,13 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         return resolveProvider(providerId) !== undefined;
       },
       ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(resolveProvider, aliasId, base),
+      unregisterAlias: (aliasId) => {
+        try {
+          pi.unregisterProvider(aliasId);
+        } catch (err) {
+          log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
+        }
+      },
       afterLoginSuccess: (info) => refreshAliasesAfterLogin(info),
       warn: (message) => log.warn(message),
       debug: (message) => log.debug(message),

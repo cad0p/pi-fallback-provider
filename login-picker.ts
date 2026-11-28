@@ -307,6 +307,11 @@ export interface LoginPickerDeps {
    */
   ensureAliasRegistered(aliasId: string, base: string): boolean;
   /**
+   * Drop a provider this extension registered — a clone whose first login was
+   * cancelled or rejected, so a phantom account never reaches /login or /model.
+   */
+  unregisterAlias?(aliasId: string): void;
+  /**
    * Post-success hook: rewrite the alias model cache and tell the user which
    * `enabledModels` pattern to add. Never edits settings.json.
    */
@@ -539,14 +544,29 @@ async function runLogin(
     interaction,
     deps,
   );
+  // True only when THIS call registered the id: a login that is cancelled or
+  // rejected after this point must not leave a phantom provider behind.
+  let registeredNow = false;
   if (target !== plan.base) {
     try {
-      deps.ensureAliasRegistered(target, plan.base);
+      registeredNow = deps.ensureAliasRegistered(target, plan.base);
     } catch (error) {
       throw new Error(`Could not prepare account "${target}" for login: ${errorMessage(error)}`);
     }
   }
-  const credential = await state.original(target, type, interaction, options);
+  let credential: unknown;
+  try {
+    credential = await state.original(target, type, interaction, options);
+  } catch (error) {
+    if (registeredNow) {
+      try {
+        deps.unregisterAlias?.(target);
+      } catch (cleanupError) {
+        deps.debug?.(`Could not unregister "${target}": ${errorMessage(cleanupError)}`);
+      }
+    }
+    throw error;
+  }
   try {
     deps.afterLoginSuccess({
       base: plan.base,

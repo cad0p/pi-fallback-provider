@@ -917,6 +917,82 @@ describe("syncAliases native path", () => {
   });
 });
 
+describe("syncAliases stale alias pruning", () => {
+  function cleanup(overrides: Partial<SyncAliasesDeps> = {}) {
+    const unregistered: string[] = [];
+    const warnings: string[] = [];
+    let written: Record<string, AliasCacheEntry> | undefined;
+    const deps = {
+      readAuthKeys: () => ["opencode", "opencode-2"],
+      getBaseModels: () => [fakeModel("opencode", "model-a")],
+      readSection: () => undefined,
+      register: () => {},
+      unregister: (aliasId: string) => unregistered.push(aliasId),
+      readPreviousAliasIds: () => ["opencode-2", "opencode-3", "opencode-4-work"],
+      writeCache: (aliases: Record<string, AliasCacheEntry>) => {
+        written = aliases;
+      },
+      warn: (m: string) => warnings.push(m),
+      ...overrides,
+    } as SyncAliasesDeps;
+    return {
+      unregistered,
+      warnings,
+      get written() {
+        return written;
+      },
+      deps,
+    };
+  }
+
+  it("unregisters ids cached before that have no auth.json slot now", () => {
+    const t = cleanup();
+    syncAliases(t.deps);
+    expect(t.unregistered).toEqual(["opencode-3", "opencode-4-work"]);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2"]);
+  });
+
+  it("never prunes an id still in auth.json, even when its registration failed", () => {
+    const t = cleanup({
+      register: () => {
+        throw new Error("registration boom");
+      },
+      readPreviousAliasIds: () => ["opencode-2"],
+    });
+    const result = syncAliases(t.deps);
+    expect(result.skipped).toEqual(["opencode-2"]);
+    // Pruning is for slots deleted from auth.json only: a registration that
+    // failed now may succeed on the next session_start.
+    expect(t.unregistered).toEqual([]);
+  });
+
+  it("keeps syncing when unregistering a stale id throws", () => {
+    const t = cleanup({
+      unregister: () => {
+        throw new Error("runner gone");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.aborted).toBe(false);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.warnings).toHaveLength(2);
+    for (const warning of t.warnings) {
+      expect(warning).toContain("Could not unregister stale alias");
+    }
+  });
+
+  it("ignores an unreadable previous cache", () => {
+    const t = cleanup({
+      readPreviousAliasIds: () => {
+        throw new Error("ENOENT");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.unregistered).toEqual([]);
+  });
+});
+
 describe("type derivation from pi's Model<Api>", () => {
   // These `@ts-expect-error` directives are the pin: if CloneSourceModel or
   // AliasModelDef ever revert to a hand-written mirror with an index

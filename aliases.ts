@@ -649,6 +649,12 @@ export interface SyncAliasesDeps {
    * clean up a stranded Phase-1 stub.
    */
   unregister?: (aliasId: string) => void;
+  /**
+   * Alias ids in the cache the PREVIOUS sync wrote. Any of them that no longer
+   * has an auth.json slot is unregistered, so a deleted account stops showing
+   * up in /login and /model instead of lingering for the process lifetime.
+   */
+  readPreviousAliasIds?: () => readonly string[];
   writeCache: (aliases: Record<string, AliasCacheEntry>) => void;
   warn?: WarnFn;
   debug?: WarnFn;
@@ -688,6 +694,13 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
   } catch (err) {
     warn(`Could not read auth.json, aborting alias sync: ${err}`);
     return { registered: [], skipped: [], aborted: true };
+  }
+  // Read the previous cache BEFORE the rewrite below overwrites it.
+  let previousAliasIds: readonly string[] = [];
+  try {
+    previousAliasIds = deps.readPreviousAliasIds?.() ?? [];
+  } catch (err) {
+    debug(`Could not read the previous alias cache: ${err}`);
   }
   const registered: string[] = [];
   const skipped: string[] = [];
@@ -771,6 +784,20 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
     deps.writeCache(cache);
   } catch (err) {
     warn(`Could not write alias model cache: ${err}`);
+  }
+  // Release providers whose auth.json slot disappeared. Ids still present in
+  // auth.json are never touched: those were attempted above and may have been
+  // skipped for a transient reason (dynamic base, composition error).
+  const currentIds = new Set(Object.keys(cache));
+  const presentIds = new Set(keys);
+  for (const aliasId of previousAliasIds) {
+    if (currentIds.has(aliasId) || presentIds.has(aliasId)) continue;
+    try {
+      deps.unregister?.(aliasId);
+      debug(`Unregistered stale alias "${aliasId}"`);
+    } catch (err) {
+      warn(`Could not unregister stale alias "${aliasId}": ${err}`);
+    }
   }
   debug(`Alias sync: ${registered.length} registered, ${skipped.length} skipped`);
   return { registered, skipped, aborted: false };
