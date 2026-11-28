@@ -697,6 +697,48 @@ describe("fail-closed provider resolution", () => {
 });
 
 
+describe("abort propagation", () => {
+  it("forwards the login signal onto every picker prompt", async () => {
+    const controller = new AbortController();
+    const { prompts, interaction } = scripted([ADD_NEW_OPTION_ID, "2", "api"]);
+    const withSignal = { ...interaction, signal: controller.signal } as AuthInteraction;
+    await chooseAccount({ base: "anthropic", slots: SLOTS }, withSignal, fakeDeps());
+    expect(prompts).toHaveLength(3);
+    for (const prompt of prompts) expect(prompt.signal).toBe(controller.signal);
+  });
+
+  it("leaves prompts without a signal when the interaction has none", async () => {
+    const { prompts, interaction } = scripted([ADD_NEW_OPTION_ID, "2", "api"]);
+    await chooseAccount({ base: "anthropic", slots: SLOTS }, interaction, fakeDeps());
+    for (const prompt of prompts) expect("signal" in prompt).toBe(false);
+  });
+
+  it("rejects when the login signal aborts a pending picker prompt", async () => {
+    // pi's showAuthPrompt only races a prompt against an abort when the prompt
+    // itself carries a signal; without one the login would hang forever and
+    // loginProvider's finally would never clear the blocked state.
+    const controller = new AbortController();
+    const interaction = {
+      signal: controller.signal,
+      prompt: (prompt: AuthPrompt) =>
+        new Promise<string>((_resolve, reject) => {
+          if (!prompt.signal) {
+            reject(new Error("picker prompt carried no signal"));
+            return;
+          }
+          prompt.signal.addEventListener("abort", () => reject(new Error("Login cancelled")), { once: true });
+        }),
+      notify: () => {},
+    } as unknown as AuthInteraction;
+    const { runtime, calls } = patched(fakeDeps());
+    const pending = runtime.login("anthropic", "api_key", interaction);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await expect(pending).rejects.toThrow("Login cancelled");
+    expect(calls).toHaveLength(0);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Credential hygiene
 // ---------------------------------------------------------------------------

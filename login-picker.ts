@@ -107,16 +107,23 @@ export function collectSlots(args: {
   return [...slots.values()].sort(compareSlots);
 }
 
-/** The selector pi renders for a matching base: one Replace per slot + Add. */
-export function buildAccountSelectPrompt(base: string, slots: readonly AccountSlot[]): AuthPrompt {
-  return {
-    type: "select",
-    message: PICKER_MESSAGE,
-    options: [
-      ...slots.map((slot) => ({ id: slot.id, label: `Replace ${slot.account}` })),
-      { id: ADD_NEW_OPTION_ID, label: ADD_NEW_OPTION_LABEL },
-    ],
-  };
+/**
+ * The selector pi renders for a matching base: one Replace per slot + Add.
+ * `signal` is forwarded when present: pi only cancels a prompt that carries
+ * one, so a login aborted mid-dialog otherwise waits forever.
+ */
+export function buildAccountSelectPrompt(
+  base: string,
+  slots: readonly AccountSlot[],
+  signal?: AbortSignal,
+): AuthPrompt {
+  const options = [
+    ...slots.map((slot) => ({ id: slot.id, label: `Replace ${slot.account}` })),
+    { id: ADD_NEW_OPTION_ID, label: ADD_NEW_OPTION_LABEL },
+  ];
+  return signal === undefined
+    ? { type: "select", message: PICKER_MESSAGE, options }
+    : { type: "select", message: PICKER_MESSAGE, options, signal };
 }
 
 /** Account numbers already used by ANY slot of `base`, credential type aside. */
@@ -318,6 +325,14 @@ function errorMessage(error: unknown): string {
  * and that rejection reaches the caller unchanged, which is exactly how
  * pi's own cancel is handled downstream.
  */
+/**
+ * The part of pi's interaction the prompts need. `signal` is REQUIRED to be
+ * forwarded onto every prompt: pi only races a prompt against an abort when
+ * the prompt itself carries a signal (`showAuthPrompt`), so without it a
+ * cancelled login leaves the prompt pending and `runtime.login` never settles.
+ */
+type PromptSession = Pick<LoginInteractionLike, "prompt"> & { readonly signal?: AbortSignal };
+
 export async function chooseAccount(
   args: {
     base: string;
@@ -327,10 +342,12 @@ export async function chooseAccount(
     /** auth.json entry id → stored credential type. Never values. */
     authTypes?: Record<string, string>;
   },
-  interaction: Pick<LoginInteractionLike, "prompt">,
+  interaction: PromptSession,
   deps: Pick<LoginPickerDeps, "readAuthKeys"> & { debug?: (message: string) => void },
 ): Promise<string> {
-  const selected = await interaction.prompt(buildAccountSelectPrompt(args.base, args.slots));
+  const selected = await interaction.prompt(
+    buildAccountSelectPrompt(args.base, args.slots, interaction.signal),
+  );
   const existing = args.slots.find((slot) => slot.id === selected);
   if (existing) return existing.id;
   if (selected !== ADD_NEW_OPTION_ID) {
@@ -368,8 +385,14 @@ function suggestNextNumber(
   }
 }
 
+function promptSignal(interaction: PromptSession): { signal?: AbortSignal } {
+  // Spread rather than `signal: undefined`: an AuthPrompt with no signal must
+  // stay exactly as before for callers that never abort anything.
+  return interaction.signal === undefined ? {} : { signal: interaction.signal };
+}
+
 async function askAccountNumber(
-  interaction: Pick<LoginInteractionLike, "prompt">,
+  interaction: PromptSession,
   suggested: number,
   initialReason = "",
 ): Promise<number> {
@@ -379,6 +402,7 @@ async function askAccountNumber(
       type: "text",
       message: reason === "" ? ACCOUNT_NUMBER_MESSAGE : `${ACCOUNT_NUMBER_MESSAGE} (${reason})`,
       placeholder: String(suggested),
+      ...promptSignal(interaction),
     });
     const parsed = parseAccountInput(raw);
     if (parsed.ok) return parsed.value ?? suggested;
@@ -387,13 +411,14 @@ async function askAccountNumber(
   throw new Error(`Could not read the account number: ${reason}.`);
 }
 
-async function askNickname(interaction: Pick<LoginInteractionLike, "prompt">): Promise<string | undefined> {
+async function askNickname(interaction: PromptSession): Promise<string | undefined> {
   let reason = "";
   for (let attempt = 0; attempt < MAX_INPUT_ATTEMPTS; attempt += 1) {
     const raw = await interaction.prompt({
       type: "text",
       message: reason === "" ? NICKNAME_MESSAGE : `${NICKNAME_MESSAGE} (${reason})`,
       placeholder: NICKNAME_PLACEHOLDER,
+      ...promptSignal(interaction),
     });
     const parsed = parseNicknameInput(raw);
     if (parsed.ok) return parsed.value;
