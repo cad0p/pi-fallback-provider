@@ -250,10 +250,11 @@ export function buildAliasConfig(
  * Shape (spike-proven on pi 1.7.0):
  *   - spread of the base: auth, stream/streamSimple, filterModels, baseUrl
  *     and any field pi adds later transfer with no per-field list to drift;
- *   - `id`/`name` re-applied with the existing alias naming, so pickers
- *     can tell accounts apart: the provider is `"<base> (<account>)"` and
- *     every model name gets the same `(<account>)` suffix — models are
- *     matched everywhere by `id`, so the rename is display-only;
+ *   - `id`/`name` re-applied: the provider is `"<base name> (<account>)"`.
+ *     Model names stay EXACTLY the base's (`Claude Haiku 4.5`): pi's
+ *     pickers already show the provider id beside each model
+ *     (`[anthropic-2]`), so an account suffix on every model name only
+ *     garbles the catalog (#40);
  *   - `getModels`/`getAllModels` are closures over the BASE's getters
  *     with the models re-tagged to the alias id, so the alias follows the
  *     live base catalog (including models.json overrides baked into the
@@ -284,20 +285,17 @@ export function buildNativeAliasProvider(
   },
 ): Provider {
   const account = opts?.label ?? parseAliasId(aliasId)?.account ?? aliasId;
-  // The same "<name> (<account>)" naming aliasDisplayName gives providers,
-  // applied per model so pickers can tell accounts apart.
-  const rename = (name: string): string => aliasDisplayName(name, account);
   const displayBase = typeof base.name === "string" && base.name.trim() !== "" ? base.name : base.id;
   const clone: Provider = {
     ...base,
     id: aliasId,
     name: aliasDisplayName(displayBase, account),
     auth: aliasAuthFor(base.auth, opts?.authType),
-    getModels: () => base.getModels().map((m) => ({ ...m, provider: aliasId, name: rename(m.name) })),
+    getModels: () => base.getModels().map((m) => ({ ...m, provider: aliasId })),
   };
   if (base.getAllModels) {
     clone.getAllModels = () =>
-      base.getAllModels!().map((m) => ({ ...m, provider: aliasId, name: rename(m.name) }));
+      base.getAllModels!().map((m) => ({ ...m, provider: aliasId }));
   }
   // `refreshModelsAuth` is not in the pi-ai version typed here (added in a
   // later pi), so both deletes go through a record view; the fields are
@@ -932,8 +930,8 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
           const provider = buildNativeAliasProvider(nativeProvider, aliasId, { authType: authTypes[aliasId] });
           registerNative(provider);
           registered.push(aliasId);
-          // The cache keeps the alias's own (re-tagged, account-suffixed)
-          // models so the Phase-1 legacy registration next launch shows the
+          // The cache keeps the alias's own models (base names unchanged)
+          // so the Phase-1 legacy registration next launch shows the
           // same names Phase 2 will. No §4 inheritance is applied to the
           // native REGISTRATION: pi composes models.json over native
           // providers itself — the base section is already baked into the
