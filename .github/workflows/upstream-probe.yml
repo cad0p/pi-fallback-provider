@@ -25,8 +25,6 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      GH_TOKEN: ${{ github.token }} # gh reads the token from the environment; it does not inherit one
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v6
@@ -46,6 +44,13 @@ jobs:
           set -euo pipefail
           version=$(npm view @earendil-works/pi-coding-agent version)
           if [ -z "$version" ]; then echo "the registry returned no pi version" >&2; exit 1; fi
+          # The version is passed to later steps through env:, never interpolated
+          # into a script, but reject anything that is not a version at the door
+          # anyway: this value comes from a remote registry.
+          if ! [[ "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "the registry returned an unusable version: $version" >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # Exact key = pi version + repo SHA: a hit means this version, on this
       # commit, was already probed. restore-keys is a prefix, so the newest pass
@@ -60,6 +65,8 @@ jobs:
       - id: install
         if: steps.gate.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          VERSION: ${{ steps.pi.outputs.version }}
         run: |
           set -o pipefail
           mkdir -p .probe
@@ -69,8 +76,9 @@ jobs:
             # and the type-level row would check a different build than the one
             # that runs. minimum-release-age=0 skips pnpm's quarantine so a
             # release from an hour ago — the one this probe exists to test — is
-            # installable.
-            pnpm add --config.minimum-release-age=0 @earendil-works/pi-coding-agent@${{ steps.pi.outputs.version }} @earendil-works/pi-ai@${{ steps.pi.outputs.version }}
+            # installable. --ignore-scripts: today's release is untrusted code,
+            # and nothing here needs its lifecycle scripts to typecheck or test.
+            pnpm add --ignore-scripts --config.minimum-release-age=0 "@earendil-works/pi-coding-agent@$VERSION" "@earendil-works/pi-ai@$VERSION"
             # One pi-ai per peer combination: two versions, or the same version
             # resolved twice, both split the graph. Count the distinct paths pnpm
             # actually resolved for the package. A walk over node_modules cannot
@@ -133,11 +141,16 @@ jobs:
       - id: pass
         if: success() && steps.gate.outputs.cache-hit != 'true'
         shell: bash
+        # gh reads the token from the environment; only the steps that call gh
+        # get it, so no install/test script can read it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pi.outputs.version }}
         run: |
-          mkdir -p .probe-pass && printf '{"version":"%s","repoSha":"%s"}\n' "${{ steps.pi.outputs.version }}" "$GITHUB_SHA" > .probe-pass/pass.json
+          mkdir -p .probe-pass && printf '{"version":"%s","repoSha":"%s"}\n' "$VERSION" "$GITHUB_SHA" > .probe-pass/pass.json
           gh label create upstream-probe --force
           for n in $(gh issue list --label upstream-probe --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "Probe passes against pi ${{ steps.pi.outputs.version }}."
+            gh issue close "$n" --comment "Probe passes against pi $VERSION."
           done
       - uses: actions/cache/save@v4
         if: success() && steps.gate.outputs.cache-hit != 'true'
@@ -156,6 +169,7 @@ jobs:
            steps.suite.outcome == 'failure' || steps.internals.outcome == 'failure')
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.pi.outputs.version }}
           INSTALL: ${{ steps.install.outcome }}
           TYPE: ${{ steps.typecheck.outcome }}
@@ -168,7 +182,12 @@ jobs:
           elif [ "$SUITE" != success ]; then step="test suite"; log=.probe/test.log
           elif [ "$INTERNALS" != success ]; then step="internals row"; log=.probe/internals.log
           else step="publish pass"; log=/dev/null; fi
-          body=$(printf 'pi %s, fork %s\n\nfailing step: %s\n\n%s\n\n%s' "$VERSION" "$GITHUB_SHA" "$step" "$(tail -n 40 "$log" 2>/dev/null || echo 'no log - the step did not run')" "$RUN_URL")
+          # The log comes from an untrusted release: a "@name" in it would ping
+          # a user on every upstream breakage. Break the mention (zero-width
+          # space after the @) AND fence the block; either alone would do.
+          log_tail=$(tail -n 40 "$log" 2>/dev/null || echo 'no log - the step did not run')
+          log_tail=$(printf '%s' "$log_tail" | perl -CSD -pe 's/\@/\@\x{200b}/g')
+          body=$(printf 'pi %s, fork %s\n\nfailing step: %s\n\n```\n%s\n```\n\n%s' "$VERSION" "$GITHUB_SHA" "$step" "$log_tail" "$RUN_URL")
           if [ -f .probe-pass/pass.json ]; then body="$body"$'\n\nlast pass: '"$(cat .probe-pass/pass.json)"; fi
           gh label create upstream-probe --force
           # Every open probe issue, the same set the pass step closes: a
