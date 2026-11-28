@@ -1,21 +1,46 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync as mkdtempSyncRaw, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+
+// Every temp dir a test creates is removed after the file runs, so repeated
+// runs do not pile fixture auth.json files up under $TMPDIR.
+const createdTempDirs: string[] = [];
+function mkdtempSync(prefix: string): string {
+  const dir = mkdtempSyncRaw(prefix);
+  createdTempDirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of createdTempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+
+import type { Api, Model } from "@earendil-works/pi-ai";
 
 import {
   applyInheritance,
   buildAliasConfig,
+  buildNativeAliasProvider,
+  buildPhase1OAuthStub,
+  forgetNativeAlias,
   groupSiblings,
+  isNativeAlias,
+  markNativeAlias,
   parseAliasId,
   readAliasCache,
+  readAuthEntryTypes,
   readModelsJsonSection,
   registerCachedAliases,
+  shouldSkipNativePhase1,
   syncAliases,
+  trackSessionRuntime,
+  untrackSessionRuntime,
   writeAliasCache,
 } from "./aliases";
 import type { Phase1Deps, SyncAliasesDeps } from "./aliases";
 import type { AliasCacheEntry, AliasModelDef, AliasProviderConfig, CloneSourceModel } from "./aliases";
+import { fakeModel, fakeNativeProvider } from "./test-fakes";
 
 describe("parseAliasId", () => {
   it("splits at the first -<digits> boundary, keeping the rest as account", () => {
@@ -412,6 +437,46 @@ describe("alias model cache", () => {
   });
 });
 
+describe("readAuthEntryTypes", () => {
+  it("maps keys to credential types without exposing any credential value", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "secret-access", refresh: "secret-refresh", expires: 1 },
+        "anthropic-2": { type: "oauth", access: "secret-access-2", refresh: "secret-refresh-2", expires: 2 },
+        opencode: { type: "api_key", key: "secret-key" },
+        broken: { noType: true },
+      }),
+    );
+    // Exact equality is the shape pin; the serialized map must never
+    // carry the credential VALUES (all marked "secret-" above). The type
+    // strings themselves legitimately contain "key"/"access" as substrings.
+    expect(readAuthEntryTypes(dir)).toEqual({ anthropic: "oauth", "anthropic-2": "oauth", opencode: "api_key" });
+    expect(JSON.stringify(readAuthEntryTypes(dir))).not.toContain("secret");
+  });
+
+  it("throws on a missing file (callers translate to warn + skip)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    expect(() => readAuthEntryTypes(dir)).toThrow();
+  });
+});
+
+describe("buildPhase1OAuthStub", () => {
+  it("login and refreshToken reject with a session-start error naming the alias", async () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.name).toBe("anthropic (2)");
+    await expect(stub.login({})).rejects.toThrow(/not available in the pre-session registration/);
+    await expect(stub.login({})).rejects.toThrow(/anthropic-2/);
+    await expect(stub.refreshToken({}, new AbortController().signal)).rejects.toThrow(/session start/);
+  });
+
+  it("getApiKey extracts the access token (never stores it)", () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.getApiKey({ access: "token-value" })).toBe("token-value");
+  });
+});
+
 describe("registerCachedAliases (Phase 1)", () => {
   const cached: Record<string, AliasCacheEntry> = {
     "opencode-2": {
@@ -491,6 +556,174 @@ describe("registerCachedAliases (Phase 1)", () => {
     expect(registerCachedAliases(t.deps)).toEqual([]);
     expect(t.registered).toEqual([]);
     expect(t.warnings).toHaveLength(1);
+  });
+
+  it("adds the oauth stub to aliases whose stored credential type is oauth", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "oauth" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as {
+      name: string;
+      oauth?: { name: string; login: () => Promise<never>; getApiKey: (c: { access: string }) => string };
+    };
+    expect(config.oauth).toBeDefined();
+    expect(config.oauth!.name).toBe("opencode (2)");
+    expect(config.oauth!.getApiKey({ access: "access-token" })).toBe("access-token");
+    // The stub carries no credential material of its own.
+    expect(JSON.stringify(config)).not.toContain("access-token");
+  });
+
+  it("leaves api_key-typed aliases without an oauth block", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "api_key" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as Record<string, unknown>;
+    expect("oauth" in config).toBe(false);
+  });
+
+  it("registers without the stub when readAuthTypes is absent or throws", () => {
+    const absent = deps();
+    expect(registerCachedAliases(absent.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (absent.registered[0].config as Record<string, unknown>)).toBe(false);
+
+    const throwing = deps({
+      readAuthTypes: () => {
+        throw new SyntaxError("bad auth.json");
+      },
+    });
+    expect(registerCachedAliases(throwing.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (throwing.registered[0].config as Record<string, unknown>)).toBe(false);
+    expect(throwing.warnings).toEqual([]);
+  });
+});
+
+describe("native alias marker (§3c)", () => {
+  it("marks, reports and forgets alias ids per runtime", () => {
+    const runtime = {};
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
+    markNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(true);
+    forgetNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
+  });
+
+  it("is scoped to the runtime object: another runtime has no natives", () => {
+    const runtimeA = {};
+    const runtimeB = {};
+    markNativeAlias(runtimeA, "probe-scoped");
+    expect(isNativeAlias(runtimeA, "probe-scoped")).toBe(true);
+    expect(isNativeAlias(runtimeB, "probe-scoped")).toBe(false);
+    forgetNativeAlias(runtimeA, "probe-scoped");
+  });
+
+  it("stores the ids ON the runtime under Symbol.for, so a re-evaluated module still sees them", () => {
+    const runtime = {} as Record<symbol, unknown>;
+    markNativeAlias(runtime, "probe-2");
+    const store = runtime[Symbol.for("pi-fallback-provider.native-alias-ids")];
+    expect(store).toBeInstanceOf(Set);
+    expect((store as Set<string>).has("probe-2")).toBe(true);
+    forgetNativeAlias(runtime as object, "probe-2");
+    expect((store as Set<string>).has("probe-2")).toBe(false);
+  });
+});
+
+describe("Phase-1 skip decision (§3c runtime reuse)", () => {
+  // The tracker is globalThis-shared, so each test drives it back to a clean
+  // slate: untrack until no runtime is candidate anymore.
+  function resetTracker() {
+    for (let i = 0; i < 8; i += 1) untrackSessionRuntime("new");
+  }
+
+  it("registers into a fresh runtime after a /new transition, even though runtime A has natives", () => {
+    // The review scenario: natives were registered into runtime A, the user
+    // starts a /new session, pi builds a FRESH runtime B — Phase 1 must NOT
+    // skip, or enabledModels entries for the alias fail to resolve.
+    resetTracker();
+    const runtimeA = {};
+    trackSessionRuntime(runtimeA);
+    markNativeAlias(runtimeA, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("new");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("still skips across a /reload transition, which reuses the runtime", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("reload");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    resetTracker();
+  });
+
+  it("skips while any session is live, even after another session ended without reload", () => {
+    // A child session ending while its parent lives must not clear the
+    // runtime the parent still uses (both share it).
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("never skips when nothing was tracked (startup, unreachable internals)", () => {
+    resetTracker();
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+  });
+
+  it("re-registers after the runtime was forgotten entirely", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    forgetNativeAlias(runtime, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+});
+
+describe("registerCachedAliases skips live native clones", () => {
+  const cached: Record<string, AliasCacheEntry> = {
+    "opencode-2": { base: "opencode", account: "2", models: [] },
+    "opencode-3": { base: "opencode", account: "3", models: [] },
+  };
+
+  function deps(overrides: Partial<Phase1Deps> = {}) {
+    const registered: string[] = [];
+    const debugs: string[] = [];
+    return {
+      registered,
+      debugs,
+      deps: {
+        readCache: () => structuredClone(cached),
+        readAuthKeys: () => ["opencode", "opencode-2", "opencode-3"],
+        readSection: () => undefined,
+        register: (aliasId: string) => registered.push(aliasId),
+        warn: () => {},
+        debug: (m: string) => debugs.push(m),
+        ...overrides,
+      } as Phase1Deps,
+    };
+  }
+
+  it("keeps Phase 2's native clone instead of overwriting it with the cached config", () => {
+    // A reused runtime (/reload, in-process child) still holds the native
+    // clone, and registerProvider(id, config) would delete it (taking OAuth
+    // with it).
+    const t = deps({ isNative: (aliasId: string) => aliasId === "opencode-2" });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-3"]);
+    expect(t.registered).toEqual(["opencode-3"]);
+    expect(t.debugs).toEqual([expect.stringContaining("Keeping the live native clone of \"opencode-2\"")]);
+  });
+
+  it("still registers everything when no clone is marked", () => {
+    const t = deps({ isNative: () => false });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2", "opencode-3"]);
   });
 });
 
@@ -594,6 +827,320 @@ describe("syncAliases (Phase 2)", () => {
     expect(seen).toEqual(["opencode-2-work"]);
     expect(Object.keys(t2.written ?? {})).toEqual(["opencode-2-work"]);
     expect(t2.warnings).toHaveLength(1);
+  });
+});
+
+describe("buildNativeAliasProvider", () => {
+  function liveCatalog(): Array<Model<Api>> {
+    const a = fakeModel("opencode", "model-a");
+    a.name = "Model A";
+    const b = fakeModel("opencode", "model-b");
+    b.name = "Model B";
+    return [a, b];
+  }
+
+  it("clones id and provider name with the existing alias naming", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
+    expect(clone.id).toBe("opencode-2");
+    expect(clone.name).toBe("opencode (2)");
+  });
+
+  it("uses the label override in the provider and model names", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2", {
+      label: "work",
+    });
+    expect(clone.name).toBe("opencode (work)");
+    expect(clone.getModels()[0].name).toBe("Model A (work)");
+  });
+
+  it("re-tags models to the alias id and suffixes names with the account", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2-work");
+    const models = clone.getModels();
+    expect(models.map((m) => m.id)).toEqual(["model-a", "model-b"]);
+    expect(models.map((m) => m.provider)).toEqual(["opencode-2-work", "opencode-2-work"]);
+    expect(models.map((m) => m.name)).toEqual(["Model A (2-work)", "Model B (2-work)"]);
+  });
+
+  it("shares the base auth object by identity (OAuth-capable, never copied)", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    const clone = buildNativeAliasProvider(base, "opencode-2");
+    expect(clone.auth).toBe(base.auth);
+  });
+
+  it("drops refreshModels/refreshModelsAuth from the clone without touching the base", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    const clone = buildNativeAliasProvider(base, "opencode-2");
+    expect("refreshModels" in clone).toBe(false);
+    expect("refreshModelsAuth" in clone).toBe(false);
+    expect("refreshModels" in base).toBe(true);
+    expect("refreshModelsAuth" in base).toBe(true);
+  });
+
+  it("does not mutate the base provider or its catalog models", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    buildNativeAliasProvider(base, "opencode-2");
+    expect(base.id).toBe("opencode");
+    expect(base.name).toBe("opencode display");
+    expect(base.getModels().map((m) => m.provider)).toEqual(["opencode", "opencode"]);
+    expect(base.getModels().map((m) => m.name)).toEqual(["Model A", "Model B"]);
+  });
+
+  it("reflects later base catalog changes (live-following, not a snapshot)", () => {
+    const catalog = liveCatalog();
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", catalog), "opencode-2");
+    expect(clone.getModels()).toHaveLength(2);
+    const c = fakeModel("opencode", "model-c");
+    c.name = "Model C";
+    catalog.push(c);
+    const models = clone.getModels();
+    expect(models).toHaveLength(3);
+    expect(models[2].provider).toBe("opencode-2");
+    expect(models[2].name).toBe("Model C (2)");
+  });
+
+  it("re-tags getAllModels when the base has it, omits it otherwise", () => {
+    const withAll = buildNativeAliasProvider(
+      fakeNativeProvider("opencode", liveCatalog(), { getAllModels: true }),
+      "opencode-2",
+    );
+    const all = withAll.getAllModels?.() ?? [];
+    expect(all.map((m) => m.provider)).toEqual(["opencode-2", "opencode-2"]);
+    expect(all.map((m) => m.name)).toEqual(["Model A (2)", "Model B (2)"]);
+
+    const without = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
+    expect("getAllModels" in without).toBe(false);
+  });
+});
+
+describe("syncAliases native path", () => {
+  function liveCatalog(): Array<Model<Api>> {
+    const a = fakeModel("opencode", "model-a");
+    a.name = "Model A";
+    return [a];
+  }
+
+  function nativeDeps(overrides: Partial<SyncAliasesDeps> = {}) {
+    const legacyRegistered: Array<{ aliasId: string; config: unknown }> = [];
+    const nativeRegistered: Array<ReturnType<typeof buildNativeAliasProvider>> = [];
+    const warnings: string[] = [];
+    let written: Record<string, AliasCacheEntry> | undefined;
+    const baseProvider = fakeNativeProvider("opencode", liveCatalog());
+    return {
+      legacyRegistered,
+      nativeRegistered,
+      warnings,
+      baseProvider,
+      get written() {
+        return written;
+      },
+      deps: {
+        readAuthKeys: () => ["opencode", "opencode-2", "opencode-2-work"],
+        getBaseModels: (base: string) => (base === "opencode" ? structuredClone(liveCatalog()) : []),
+        getBaseProvider: (base: string) => (base === "opencode" ? baseProvider : undefined),
+        readSection: () => undefined,
+        register: (aliasId: string, config: unknown) => {
+          legacyRegistered.push({ aliasId, config });
+        },
+        registerNative: (provider) => {
+          nativeRegistered.push(provider);
+        },
+        writeCache: (aliases: Record<string, AliasCacheEntry>) => {
+          written = aliases;
+        },
+        warn: (m: string) => warnings.push(m),
+        ...overrides,
+      } as SyncAliasesDeps,
+    };
+  }
+
+  it("registers native clones (auth identity, retagged+renamed) instead of legacy configs", () => {
+    const t = nativeDeps();
+    const result = syncAliases(t.deps);
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
+    const provider = t.nativeRegistered[0];
+    expect(provider.name).toBe("opencode (2)");
+    expect(provider.auth).toBe(t.baseProvider.auth);
+    expect("refreshModels" in provider).toBe(false);
+    expect(provider.getModels()[0].provider).toBe("opencode-2");
+    expect(provider.getModels()[0].name).toBe("Model A (2)");
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("writes the cache with the alias's retagged, account-suffixed models", () => {
+    const t = nativeDeps();
+    syncAliases(t.deps);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+    const entry = (t.written ?? {})["opencode-2"];
+    expect(entry.base).toBe("opencode");
+    expect(entry.account).toBe("2");
+    expect(entry.models).toHaveLength(1);
+    expect(entry.models[0].id).toBe("model-a");
+    expect(entry.models[0].name).toBe("Model A (2)");
+  });
+
+  it("keeps the legacy path when the base provider does not resolve", () => {
+    const t = nativeDeps({ getBaseProvider: () => undefined });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    // Legacy registrations and cache entries keep the base model names.
+    const config = t.legacyRegistered[0].config as { models: Array<{ name: string }> };
+    expect(config.models[0].name).toBe("Model A");
+    expect((t.written ?? {})["opencode-2"].models[0].name).toBe("Model A");
+  });
+
+  it("falls back to legacy with a warn when getBaseProvider throws (sync not aborted)", () => {
+    const t = nativeDeps({
+      getBaseProvider: () => {
+        throw new Error("registry boom");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.warnings).toHaveLength(1);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+  });
+
+  it("keeps the legacy path when registerNative is absent (older pi)", () => {
+    const t = nativeDeps();
+    delete t.deps.registerNative;
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+  });
+
+  it("registers a native clone even when the base catalog is still empty", () => {
+    // A dynamic provider (copilot, radius) has no models before its first
+    // fetch. Skipping it left the Phase-1 stub live, and that stub can only
+    // reject token refresh -- so the native clone must be registered anyway.
+    const baseProvider = fakeNativeProvider("radius", []);
+    const t = nativeDeps({
+      getBaseProvider: () => baseProvider,
+      getBaseModels: () => [],
+    });
+    let baseModelsAsked = false;
+    const deps = { ...t.deps, getBaseModels: () => ((baseModelsAsked = true), []) } as SyncAliasesDeps;
+    const result = syncAliases(deps);
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(baseModelsAsked).toBe(false);
+    // The cache follows the base later, because getModels closes over it.
+    expect(t.written?.["opencode-2"].models).toEqual([]);
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("drops the Phase-1 registration when the legacy path has no base catalog", () => {
+    const unregistered: string[] = [];
+    const t = nativeDeps({
+      getBaseProvider: () => undefined,
+      getBaseModels: () => [],
+      unregister: (aliasId) => unregistered.push(aliasId),
+    });
+    const result = syncAliases(t.deps);
+    expect(result).toEqual({ registered: [], skipped: ["opencode-2", "opencode-2-work"], aborted: false });
+    expect(unregistered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.warnings).toHaveLength(1);
+  });
+
+  it("a failing native registration does not stop the other aliases", () => {
+    const seen: string[] = [];
+    const t = nativeDeps({
+      registerNative: (provider) => {
+        if (provider.id === "opencode-2") throw new Error("validation boom");
+        seen.push(provider.id);
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2-work"]);
+    expect(result.skipped).toEqual(["opencode-2"]);
+    expect(seen).toEqual(["opencode-2-work"]);
+    expect(Object.keys(t.written ?? {})).toEqual(["opencode-2-work"]);
+    expect(t.warnings).toHaveLength(1);
+  });
+});
+
+describe("syncAliases stale alias pruning", () => {
+  function cleanup(overrides: Partial<SyncAliasesDeps> = {}) {
+    const unregistered: string[] = [];
+    const warnings: string[] = [];
+    let written: Record<string, AliasCacheEntry> | undefined;
+    const deps = {
+      readAuthKeys: () => ["opencode", "opencode-2"],
+      getBaseModels: () => [fakeModel("opencode", "model-a")],
+      readSection: () => undefined,
+      register: () => {},
+      unregister: (aliasId: string) => unregistered.push(aliasId),
+      readPreviousAliasIds: () => ["opencode-2", "opencode-3", "opencode-4-work"],
+      writeCache: (aliases: Record<string, AliasCacheEntry>) => {
+        written = aliases;
+      },
+      warn: (m: string) => warnings.push(m),
+      ...overrides,
+    } as SyncAliasesDeps;
+    return {
+      unregistered,
+      warnings,
+      get written() {
+        return written;
+      },
+      deps,
+    };
+  }
+
+  it("unregisters ids cached before that have no auth.json slot now", () => {
+    const t = cleanup();
+    syncAliases(t.deps);
+    expect(t.unregistered).toEqual(["opencode-3", "opencode-4-work"]);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2"]);
+  });
+
+  it("never prunes an id still in auth.json, even when its registration failed", () => {
+    const t = cleanup({
+      register: () => {
+        throw new Error("registration boom");
+      },
+      readPreviousAliasIds: () => ["opencode-2"],
+    });
+    const result = syncAliases(t.deps);
+    expect(result.skipped).toEqual(["opencode-2"]);
+    // Pruning is for slots deleted from auth.json only: a registration that
+    // failed now may succeed on the next session_start.
+    expect(t.unregistered).toEqual([]);
+  });
+
+  it("keeps syncing when unregistering a stale id throws", () => {
+    const t = cleanup({
+      unregister: () => {
+        throw new Error("runner gone");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.aborted).toBe(false);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.warnings).toHaveLength(2);
+    for (const warning of t.warnings) {
+      expect(warning).toContain("Could not unregister stale alias");
+    }
+  });
+
+  it("ignores an unreadable previous cache", () => {
+    const t = cleanup({
+      readPreviousAliasIds: () => {
+        throw new Error("ENOENT");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.unregistered).toEqual([]);
   });
 });
 

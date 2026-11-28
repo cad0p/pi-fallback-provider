@@ -118,6 +118,14 @@ quota/rate-limit failures are per-account. There is nothing to configure:
 add the sibling credential entry and list the alias models in
 `enabledModels` in whatever account-vs-model order you want.
 
+On current pi, aliases are registered as native clones of the base provider
+and share its auth, so an OAuth sibling (e.g. a second Claude subscription
+in `anthropic-2`) authenticates and is refreshed by pi under the alias id,
+exactly like a built-in provider — and model names carry the account as a
+suffix so pickers can tell accounts apart. A pi build without
+`getProvider` falls back to the legacy registration, which only
+authenticates API-key slots.
+
 ### Sibling convention
 
 An entry id is a sibling slot when it splits at the FIRST `-<digits>`
@@ -131,25 +139,111 @@ boundary:
 
 Non-numeric suffixes are NOT recognized (`opencode-personal` is ignored).
 Unknown bases (typo slots, removed providers) warn and skip — they never
-break session boot. Alias slots are provisioned by duplicating credential
-entries in `auth.json`; `/login` targets known providers only.
+break session boot.
+
+### Creating an account slot with /login
+
+`/login` creates the slots; there is no need to hand-edit `auth.json`:
+
+- **The first login for a provider asks nothing** — pi stores under its own
+  id (`anthropic`). That entry is **account 1** in the picker's numbering.
+- **Every later login that could overwrite an account** asks `Which account
+  is this login for?` inside pi's own login dialog — that is, when pi's own
+  entry already holds a credential (of either type), or another slot of the
+  provider holds one of the same type. pi keeps one credential per provider
+  id, so an API-key login over a stored subscription is asked too, never
+  passed through:
+  - `Replace 1` (pi's entry), `Replace 2`, `Replace 2-work`, … — one per
+    stored slot of that provider **with the same credential type**: an OAuth
+    login lists only OAuth slots, an API-key login only key slots;
+  - `Add new account…` asks for an **account number** (placeholder = lowest
+    free number, so a blank reply never clobbers an account) and then an
+    **optional nickname** (`[a-z0-9-]+`, lowercased). A name that already
+    holds the *other* credential type (typing `1` for the subscription
+    during an API-key login) is refused and asked again.
+- **Naming:** number `1` with no nickname is pi's own id; everything else is
+  `<provider>-<number>[-<nickname>]`. Nothing is appended automatically — an
+  account is called exactly what you typed. A used number with a different
+  nickname is an Add (`anthropic-2-api`), never a Replace.
+- The credential is stored under the new id, the alias cache is rewritten
+  (same path as `/fallback-refresh`) and pi names the `enabledModels`
+  pattern to add:
+
+  ```
+  Saved account anthropic-2-api. Add "anthropic-2-api/*" to enabledModels in
+  settings.json to include it in the fallback scope (current model:
+  "anthropic-2-api/claude-sonnet-4").
+  ```
+
+  (It is shown just after pi's own "Saved API key for …" line, which
+  replaces the previous status message.)
+
+  `settings.json` is never edited for you.
+- Cancelling the question cancels the login exactly like pi's own dialogs
+  (the rejection propagates unchanged).
+- **Use the in-session `/login`, not the `pi auth login` CLI.** The CLI
+  builds its own bare `ModelRuntime` and never loads extensions, so the
+  picker does not exist there: `pi auth login anthropic` behaves exactly as
+  pi ships it and **overwrites the bare provider id**. Create and replace
+  accounts from inside a running session.
+- A prompt-less caller (SDK, `-p`) has nothing to ask in, so its login runs
+  exactly as pi ships it. A headless session never takes the picker over
+  from a live UI session, so a pi-subagents child starting or ending
+  mid-session cannot change what `/login` does.
+- Only `auth.json` **keys and credential types** are read — never a
+  credential value, and nothing secret is logged.
 
 ### Two-phase registration and the model cache
 
 - **Phase 1 (load):** the extension registers aliases from the MODELS-ONLY
   cache file `<agentDir>/pi-fallback-alias-models.json`, re-applying fresh
   `models.json` inheritance per alias.
-- **Phase 2 (`session_start`):** it live-clones the base catalogs from
-  `ctx.modelRegistry.getAll()` (so base `models.json` upserts/overrides
-  transfer automatically), re-registers the aliases (same ids replace), and
-  rewrites the cache — pruning aliases whose slots disappeared.
+- **Phase 2 (`session_start`):** on current pi it registers each alias as
+  a native clone of the composed base provider (same auth object, catalog
+  followed live, even while that catalog is still empty); on a pi build
+  without `getProvider` it live-clones the base catalogs from
+  `ctx.modelRegistry.getAll()` into legacy provider configs. Either way
+  base `models.json` upserts/overrides transfer automatically, same-id
+  re-registration replaces the Phase-1 entries, and the cache is rewritten —
+  pruning aliases whose slots disappeared and unregistering their providers.
+  Phase 1 in turn skips an id only when the runtime its registration is
+  about to land in already holds that native clone. pi reuses a runtime
+  across `/reload` (and an in-process child session shares its parent's),
+  but builds a **fresh** one for `/new`, `/resume` and `/fork`; the fresh
+  runtime has no clones, so Phase 1 registers there instead of leaving the
+  alias out of the catalog (which would make an `enabledModels` entry for it
+  fail to resolve). Skipping on a reused runtime is what keeps `/reload`
+  from downgrading an alias back to the config path (and its OAuth stub).
 
 First launch with no cache registers nothing and heals on `session_start`
 (a warn is logged only when `auth.json` actually holds sibling slots; a
 bare missing cache is debug). The cache stores models only — never
 keys/credentials; only `auth.json` *keys* are ever read.
 
+A native clone captures the composed base **at sync time**: a `models.json`
+edit made mid-session reaches the alias at the next `session_start` (or when
+you run `/fallback-refresh`), not immediately.
+
+### OAuth in the two phases
+
+On current pi, aliases are native clones, so an OAuth sibling (a second
+Claude subscription in `anthropic-2`) authenticates and is refreshed by pi
+under the alias id like any built-in provider. Before the first
+`session_start` of a launch — and on a pi build without
+`modelRegistry.getProvider`, which is what the native path needs — the
+Phase-1 registration of an OAuth slot carries a **stub `oauth` block**. It performs no flow: its `login`/`refreshToken` reject with a clear
+message, and its `getApiKey` only forwards the stored access token. Its job
+is that pi counts the alias as *configured* when it resolves
+`enabledModels`, which happens before `session_start`; the stub is replaced
+by the native clone before any request.
+
 ### models.json inheritance
+
+On current pi the native registration needs no inheritance: the base
+section is already baked into the composed base provider being cloned, and
+pi composes the alias's own section on top itself. The merge below is what
+the extension applies in the legacy registration path (a pi build without
+`getProvider`) and the Phase-1 cache rebuild, which stay config-based.
 
 Per field, the extension-built alias config wins when set; else the
 `models.json` ALIAS section wins; else the BASE section fills the gap:
@@ -174,6 +268,34 @@ Limitations (all by design, matching pi's provider composition):
    `modelOverrides` bake into the composed base catalog before cloning, so
    an alias can only diverge via a counter-`modelOverrides` entry (which
    itself transfers to all clones of that base).
+
+### Compatibility with pi internals
+
+The `/login` account picker wraps `ModelRuntime.login`, reached through
+`ModelRegistry`'s private `runtime` field. That is an undocumented internal,
+so it is feature-detected at `session_start`: when either half is missing,
+the picker is skipped with a one-time notice and `/login` stays exactly as pi
+ships it. Nothing else in the extension depends on it, and a throwing picker
+never breaks session start.
+
+The overwrite guard is deliberately **fail-closed**. Providers are resolved
+through the `ModelRuntime` captured when the picker was installed, so it keeps
+working after the session that installed it is gone; if a lookup cannot be
+answered at all (no runtime `getProvider` and no live session), "cannot tell"
+is never treated as "unknown provider" — the question is still asked, and an
+`Add new account` that cannot be prepared fails with an error instead of
+falling through to a plain pi login that would overwrite the account. That
+guard covers the in-session `/login` only; the `pi auth login` CLI never
+loads extensions, so nothing wraps its login.
+
+`test/compat/pi-internals.test.ts` pins each internal the picker relies on
+(the private `runtime` holding the *same* `ModelRuntime` instance pi's login
+calls, `login`'s signature, `getProvider`, the native
+`registerProvider(provider)` overload, the `select`/`text` prompts, and a
+shared vocabulary for stored credential types and `AuthType`). The
+`upstream-probe` workflow runs typecheck, the suite and that row daily
+against the latest pi release and files one `upstream-probe` issue when
+something breaks.
 
 ### Coexistence with pi-multi-account
 

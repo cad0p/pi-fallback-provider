@@ -13,10 +13,23 @@
  * before the first writer reaches its rename.
  */
 
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync as mkdtempSyncRaw, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+// Every temp dir a test creates is removed after the file runs, so repeated
+// runs do not pile fixture auth.json files up under $TMPDIR.
+const createdTempDirs: string[] = [];
+function mkdtempSync(prefix: string): string {
+  const dir = mkdtempSyncRaw(prefix);
+  createdTempDirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of createdTempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 
 import { readAliasCache, writeAliasCache } from "./aliases";
 import type { AliasCacheEntry } from "./aliases";
