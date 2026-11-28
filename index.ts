@@ -434,13 +434,19 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     if (runtime !== undefined) markNativeAlias(runtime, provider.id);
   }
 
-  /** Unregister a provider this extension owns and drop its marker. */
+  /**
+   * Unregister a provider this extension owns, then drop its marker.
+   *
+   * The marker is forgotten ONLY after pi accepted the unregister: when
+   * `unregisterProvider` throws, the native clone may still be live, and a
+   * cleared marker would let Phase 1 register the cached legacy config over
+   * it — the downgrade (and OAuth stub) this marker exists to prevent. A
+   * marker that outlives a provider is the benign direction: the next
+   * session_start re-registers the slot and re-marks it.
+   */
   function unregisterAliasNative(aliasId: string, runtime: object | undefined): void {
-    try {
-      pi.unregisterProvider(aliasId);
-    } finally {
-      if (runtime !== undefined) forgetNativeAlias(runtime, aliasId);
-    }
+    pi.unregisterProvider(aliasId);
+    if (runtime !== undefined) forgetNativeAlias(runtime, aliasId);
   }
 
   /**

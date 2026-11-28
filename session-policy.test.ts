@@ -24,7 +24,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import piFallbackProvider from "./index";
 import { ADD_NEW_OPTION_ID, enabledModelsHint } from "./login-picker";
-import { shouldSkipNativePhase1 } from "./aliases";
+import { isNativeAlias, shouldSkipNativePhase1 } from "./aliases";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -74,6 +74,8 @@ interface FakePi {
   /** Every provider id pi.registerProvider received, native or config. */
   registered: string[];
   unregistered: string[];
+  /** Set to make pi.unregisterProvider reject, like a provider pi cannot drop. */
+  failUnregister: { value: Error | undefined };
   api: unknown;
 }
 
@@ -81,6 +83,7 @@ function fakePi(): FakePi {
   const handlers = new Map<string, Handler[]>();
   const registered: string[] = [];
   const unregistered: string[] = [];
+  const failUnregister: { value: Error | undefined } = { value: undefined };
   const api = {
     on: (event: string, handler: Handler) => {
       const list = handlers.get(event) ?? [];
@@ -92,13 +95,14 @@ function fakePi(): FakePi {
       registered.push(typeof providerOrId === "string" ? providerOrId : String(providerOrId.id));
     },
     unregisterProvider: (id: string) => {
+      if (failUnregister.value !== undefined) throw failUnregister.value;
       unregistered.push(id);
     },
     registerCommand: () => {},
     setModel: async () => true,
     setThinkingLevel: () => {},
   };
-  return { handlers, registered, unregistered, api };
+  return { handlers, registered, unregistered, failUnregister, api };
 }
 
 /** The slice of ctx these handlers touch, cast at the boundary. */
@@ -233,6 +237,69 @@ describe("session selection policy (index.ts wiring)", () => {
     const headless = fakeCtx({ hasUI: false, runtime });
     await fire(pi, "session_start", headless, { type: "session_start", reason: "startup" });
     expect(runtime.login).not.toBe(original);
+  });
+
+  // A native clone is dropped through syncAliases when its auth.json slot
+  // disappears. Re-syncing on the SAME runtime is the /reload case, and the
+  // marker's whole job is that Phase 1 then skips the id — so the marker must
+  // match whether the native clone is really gone.
+  describe("unregister bookkeeping", () => {
+    const models = [
+      {
+        id: "claude-sonnet-4",
+        name: "Claude Sonnet 4",
+        api: "anthropic-messages",
+        baseUrl: "http://localhost:1",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_000,
+        maxTokens: 100,
+      },
+    ];
+
+    /** Two syncs on one runtime: the first marks anthropic-2 natively. */
+    async function twoSyncs() {
+      writeFileSync(
+        join(agentDir, "auth.json"),
+        JSON.stringify({
+          anthropic: { type: "api_key", key: "dummy" },
+          "anthropic-2": { type: "api_key", key: "dummy" },
+        }),
+      );
+      const runtime = fakeRuntime();
+      const base = runtime.getProvider("anthropic") as unknown as {
+        getModels: () => unknown;
+      };
+      base.getModels = () => models;
+      const pi = fakePi();
+      piFallbackProvider(pi.api as never);
+      const ctx = fakeCtx({ hasUI: true, runtime });
+      await fire(pi, "session_start", ctx, { type: "session_start", reason: "startup" });
+      expect(isNativeAlias(runtime, "anthropic-2")).toBe(true);
+      pi.unregistered.length = 0;
+      // The slot disappears: syncAliases releases the alias it can no longer
+      // back with a credential.
+      writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "dummy" } }));
+      return { runtime, pi, ctx };
+    }
+
+    it("forgets the marker once pi accepted the unregister", async () => {
+      const { runtime, pi, ctx } = await twoSyncs();
+      await fire(pi, "session_start", ctx, { type: "session_start", reason: "reload" });
+      expect(pi.unregistered).toContain("anthropic-2");
+      expect(isNativeAlias(runtime, "anthropic-2")).toBe(false);
+    });
+
+    it("keeps the marker when pi refuses to unregister the clone", async () => {
+      // A dropped marker would let the next Phase 1 register the cached legacy
+      // config over a native clone pi could not remove — the downgrade (and
+      // OAuth stub) the marker exists to prevent.
+      const { runtime, pi, ctx } = await twoSyncs();
+      pi.failUnregister.value = new Error("provider is busy");
+      await fire(pi, "session_start", ctx, { type: "session_start", reason: "reload" });
+      expect(isNativeAlias(runtime, "anthropic-2")).toBe(true);
+    });
   });
 
   it("clears the Phase-1 skip candidate when a session ends for a fresh-runtime transition", async () => {
