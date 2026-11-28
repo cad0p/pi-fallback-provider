@@ -315,22 +315,26 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // FIRST, then the live session's registry. The runtime outlives every
     // session, so the overwrite guard keeps working after the session that
     // installed the picker is gone (a subagent child used to strand it here).
-    const resolveProvider = (providerId: string): Provider | undefined => {
+    // "unavailable" is distinct from "not found": a lookup that could not run
+    // must never be reported as an unknown provider, or the login passes
+    // through and overwrites the account the picker exists to protect.
+    const lookup = (providerId: string): Provider | undefined | "unavailable" => {
       const fromRuntime = (runtime as { getProvider?: unknown } | undefined)?.getProvider;
       if (typeof fromRuntime === "function") {
         try {
           return (fromRuntime as (id: string) => Provider | undefined).call(runtime, providerId);
         } catch (err) {
+          // Retry through the session, but only if a session can answer.
           log.debug(`runtime.getProvider("${providerId}") failed: ${err}`);
         }
       }
       const registry = pickerCtx?.modelRegistry;
-      if (!registry || typeof registry.getProvider !== "function") return undefined;
+      if (!registry || typeof registry.getProvider !== "function") return "unavailable";
       try {
         return registry.getProvider(providerId);
       } catch (err) {
         log.debug(`modelRegistry.getProvider("${providerId}") failed: ${err}`);
-        return undefined;
+        return "unavailable";
       }
     };
     return {
@@ -351,16 +355,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         }
       },
       baseProviderKnown: (providerId) => {
-        const registry = pickerCtx?.modelRegistry;
-        const lookupAvailable =
-          typeof (runtime as { getProvider?: unknown } | undefined)?.getProvider === "function" ||
-          (registry !== undefined && typeof registry.getProvider === "function");
-        // "Cannot tell" must not read as "unknown": the picker would pass the
-        // login through and overwrite the account it was meant to protect.
-        if (!lookupAvailable) return undefined;
-        return resolveProvider(providerId) !== undefined;
+        const found = lookup(providerId);
+        // "Cannot tell" must not read as "unknown".
+        if (found === "unavailable") return undefined;
+        return found !== undefined;
       },
-      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(resolveProvider, aliasId, base),
+      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(lookup, aliasId, base),
       unregisterAlias: (aliasId) => {
         try {
           unregisterAliasNative(aliasId);
@@ -382,12 +382,19 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * fail with "Unknown provider".
    */
   function ensureAliasProvider(
-    resolve: (providerId: string) => Provider | undefined,
+    lookup: (providerId: string) => Provider | undefined | "unavailable",
     aliasId: string,
     base: string,
   ): boolean {
-    if (resolve(aliasId) !== undefined) return false;
-    const baseProvider = resolve(base);
+    const existing = lookup(aliasId);
+    if (existing === "unavailable") {
+      throw new Error("the provider registry cannot be queried in this session");
+    }
+    if (existing !== undefined) return false;
+    const baseProvider = lookup(base);
+    if (baseProvider === "unavailable") {
+      throw new Error("the provider registry cannot be queried in this session");
+    }
     if (baseProvider === undefined) {
       // Fail closed: without the base there is nothing to clone, and letting
       // pi run the login on an id it cannot resolve would either fail anyway
