@@ -204,9 +204,14 @@ break session boot.
   base `models.json` upserts/overrides transfer automatically, same-id
   re-registration replaces the Phase-1 entries, and the cache is rewritten —
   pruning aliases whose slots disappeared and unregistering their providers.
-  Phase 1 in turn skips ids that are already live native clones in the
-  process, so `/reload`, `/new`, `/resume` and `/fork` cannot downgrade an
-  alias back to the config path (and its OAuth stub).
+  Phase 1 in turn skips an id only when the runtime its registration is
+  about to land in already holds that native clone. pi reuses a runtime
+  across `/reload` (and an in-process child session shares its parent's),
+  but builds a **fresh** one for `/new`, `/resume` and `/fork`; the fresh
+  runtime has no clones, so Phase 1 registers there instead of leaving the
+  alias out of the catalog (which would make an `enabledModels` entry for it
+  fail to resolve). Skipping on a reused runtime is what keeps `/reload`
+  from downgrading an alias back to the config path (and its OAuth stub).
 
 First launch with no cache registers nothing and heals on `session_start`
 (a warn is logged only when `auth.json` actually holds sibling slots; a

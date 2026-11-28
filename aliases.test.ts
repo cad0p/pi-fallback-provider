@@ -19,7 +19,10 @@ import {
   readAuthEntryTypes,
   readModelsJsonSection,
   registerCachedAliases,
+  shouldSkipNativePhase1,
   syncAliases,
+  trackSessionRuntime,
+  untrackSessionRuntime,
   writeAliasCache,
 } from "./aliases";
 import type { Phase1Deps, SyncAliasesDeps } from "./aliases";
@@ -580,21 +583,94 @@ describe("registerCachedAliases (Phase 1)", () => {
 });
 
 describe("native alias marker (§3c)", () => {
-  it("marks, reports and forgets alias ids", () => {
-    expect(isNativeAlias("probe-1")).toBe(false);
-    markNativeAlias("probe-1");
-    expect(isNativeAlias("probe-1")).toBe(true);
-    forgetNativeAlias("probe-1");
-    expect(isNativeAlias("probe-1")).toBe(false);
+  it("marks, reports and forgets alias ids per runtime", () => {
+    const runtime = {};
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
+    markNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(true);
+    forgetNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
   });
 
-  it("lives on globalThis under Symbol.for, so a re-evaluated module still sees it", () => {
-    markNativeAlias("probe-2");
-    const store = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fallback-provider.native-alias-ids")];
+  it("is scoped to the runtime object: another runtime has no natives", () => {
+    const runtimeA = {};
+    const runtimeB = {};
+    markNativeAlias(runtimeA, "probe-scoped");
+    expect(isNativeAlias(runtimeA, "probe-scoped")).toBe(true);
+    expect(isNativeAlias(runtimeB, "probe-scoped")).toBe(false);
+    forgetNativeAlias(runtimeA, "probe-scoped");
+  });
+
+  it("stores the ids ON the runtime under Symbol.for, so a re-evaluated module still sees them", () => {
+    const runtime = {} as Record<symbol, unknown>;
+    markNativeAlias(runtime, "probe-2");
+    const store = runtime[Symbol.for("pi-fallback-provider.native-alias-ids")];
     expect(store).toBeInstanceOf(Set);
     expect((store as Set<string>).has("probe-2")).toBe(true);
-    forgetNativeAlias("probe-2");
+    forgetNativeAlias(runtime as object, "probe-2");
     expect((store as Set<string>).has("probe-2")).toBe(false);
+  });
+});
+
+describe("Phase-1 skip decision (§3c runtime reuse)", () => {
+  // The tracker is globalThis-shared, so each test drives it back to a clean
+  // slate: untrack until no runtime is candidate anymore.
+  function resetTracker() {
+    for (let i = 0; i < 8; i += 1) untrackSessionRuntime("new");
+  }
+
+  it("registers into a fresh runtime after a /new transition, even though runtime A has natives", () => {
+    // The review scenario: natives were registered into runtime A, the user
+    // starts a /new session, pi builds a FRESH runtime B — Phase 1 must NOT
+    // skip, or enabledModels entries for the alias fail to resolve.
+    resetTracker();
+    const runtimeA = {};
+    trackSessionRuntime(runtimeA);
+    markNativeAlias(runtimeA, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("new");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("still skips across a /reload transition, which reuses the runtime", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("reload");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    resetTracker();
+  });
+
+  it("skips while any session is live, even after another session ended without reload", () => {
+    // A child session ending while its parent lives must not clear the
+    // runtime the parent still uses (both share it).
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("never skips when nothing was tracked (startup, unreachable internals)", () => {
+    resetTracker();
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+  });
+
+  it("re-registers after the runtime was forgotten entirely", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    forgetNativeAlias(runtime, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
   });
 });
 
@@ -623,8 +699,9 @@ describe("registerCachedAliases skips live native clones", () => {
   }
 
   it("keeps Phase 2's native clone instead of overwriting it with the cached config", () => {
-    // /reload, /new, /resume, /fork: the runtime still holds the native clone,
-    // and registerProvider(id, config) would delete it (taking OAuth with it).
+    // A reused runtime (/reload, in-process child) still holds the native
+    // clone, and registerProvider(id, config) would delete it (taking OAuth
+    // with it).
     const t = deps({ isNative: (aliasId: string) => aliasId === "opencode-2" });
     expect(registerCachedAliases(t.deps)).toEqual(["opencode-3"]);
     expect(t.registered).toEqual(["opencode-3"]);

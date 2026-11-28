@@ -299,27 +299,60 @@ export function buildNativeAliasProvider(
 }
 
 // ---------------------------------------------------------------------------
-// §3c. Process-wide native-alias marker (Phase 1 / Phase 2 coordination)
+// §3c. Per-runtime native-alias marker (Phase 1 / Phase 2 coordination)
 // ---------------------------------------------------------------------------
 
 /**
- * Alias ids that are live NATIVE clones in this process.
+ * Alias ids that are live NATIVE clones, keyed by the ModelRuntime they were
+ * registered into.
  *
- * Phase 1 runs again on every `/reload`, `/new`, `/resume` and `/fork` (pi
- * re-runs the factory), but the ModelRuntime keeps the native providers Phase 2
- * registered. Registering the cached legacy config over them
- * (`pi.registerProvider(id, config)` deletes the native entry) would open a
- * downgrade window — an OAuth slot is back to the stub until the next
- * session_start — and fire a full catalog refresh each time. So Phase 1 skips
- * ids marked here.
+ * Why per-runtime: pi builds a FRESH ModelRuntime for every `/new`, `/resume`
+ * and `/fork` (`createAgentSessionServices` creates one unless the caller
+ * passes its own), so the fresh runtime holds no native clones and Phase 1
+ * MUST register its cached configs there — skipping them leaves the alias
+ * providers missing at scope-resolution time (`enabledModels` entries fail
+ * with "No models match pattern"). Only a REUSED runtime — `/reload` keeps the
+ * session's runtime, and an in-process child session (pi-subagents) shares the
+ * parent's — already has the natives Phase 2 registered; overwriting one with
+ * the cached legacy config (`pi.registerProvider(id, config)` deletes the
+ * native entry) reopens the downgrade window and fires a catalog refresh each
+ * time. So Phase 1 skips an id only when the runtime its registrations are
+ * about to land in already holds that native clone.
  *
- * Stored under `Symbol.for` on globalThis: the marker must survive a module
- * re-evaluation, which a module-level Set would not.
+ * Two pieces of state, both under `Symbol.for` so a module re-evaluation
+ * (/reload reloads extension modules) keeps them:
+ *
+ *   - the id Set lives ON the runtime object itself, so it dies with the
+ *     runtime instead of leaking one Set per session generation;
+ *   - a small reuse tracker on globalThis answers the question the factory
+ *     cannot ask directly — "which runtime will my registrations land in?" —
+ *     because the factory runs before the session exists. The tracker is the
+ *     runtime of the most recent session_start, cleared when the last live
+ *     session ends for any reason OTHER than "reload" (the only transition
+ *     that reuses the runtime; a fresh runtime follows "new"/"resume"/"fork",
+ *     and the tracker must not point at the dead one). A live session count
+ *     keeps an ending child session from clearing the runtime its parent
+ *     still uses.
+ *
+ * The factory cannot see the runtime it targets, so this stays a heuristic:
+ * parallel SDK sessions on independent runtimes, or a `/new` while a child
+ * session outlives its parent, can point the tracker at the wrong runtime.
+ * Both are rare, and the failure directions are asymmetric by design — a
+ * wrong skip loses the alias until session_start, a wrong register only
+ * costs a re-clone — so when in doubt the tracker is cleared (register).
  */
 const NATIVE_ALIAS_IDS = Symbol.for("pi-fallback-provider.native-alias-ids");
+const RUNTIME_REUSE = Symbol.for("pi-fallback-provider.runtime-reuse");
 
-function nativeAliasIds(): Set<string> {
-  const store = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+interface RuntimeReuseState {
+  /** Runtime the next Phase-1 registrations would land in IF it is reused. */
+  runtime: object | undefined;
+  /** Sessions currently alive (session_start without a matching shutdown). */
+  liveSessions: number;
+}
+
+function nativeIdsOf(runtime: object): Set<string> {
+  const store = runtime as unknown as Record<symbol, Set<string> | undefined>;
   const existing = store[NATIVE_ALIAS_IDS];
   if (existing !== undefined) return existing;
   const created = new Set<string>();
@@ -327,19 +360,66 @@ function nativeAliasIds(): Set<string> {
   return created;
 }
 
-/** Record that `aliasId` is a live native clone registered in this process. */
-export function markNativeAlias(aliasId: string): void {
-  nativeAliasIds().add(aliasId);
+function reuseState(): RuntimeReuseState {
+  const store = globalThis as unknown as Record<symbol, RuntimeReuseState | undefined>;
+  const existing = store[RUNTIME_REUSE];
+  if (existing !== undefined) return existing;
+  const created: RuntimeReuseState = { runtime: undefined, liveSessions: 0 };
+  store[RUNTIME_REUSE] = created;
+  return created;
+}
+
+/** Record that `aliasId` is a live native clone registered in `runtime`. */
+export function markNativeAlias(runtime: object, aliasId: string): void {
+  nativeIdsOf(runtime).add(aliasId);
 }
 
 /** Forget it again: the provider was unregistered, or its slot is gone. */
-export function forgetNativeAlias(aliasId: string): void {
-  nativeAliasIds().delete(aliasId);
+export function forgetNativeAlias(runtime: object, aliasId: string): void {
+  nativeIdsOf(runtime).delete(aliasId);
 }
 
-/** Is `aliasId` already a native clone registered in this process? */
-export function isNativeAlias(aliasId: string): boolean {
-  return nativeAliasIds().has(aliasId);
+/** Is `aliasId` a native clone registered in this exact `runtime`? */
+export function isNativeAlias(runtime: object, aliasId: string): boolean {
+  return nativeIdsOf(runtime).has(aliasId);
+}
+
+/**
+ * Note a session_start: its runtime becomes the candidate any reused-runtime
+ * registration would land in, and one more live session holds it.
+ */
+export function trackSessionRuntime(runtime: object): void {
+  const state = reuseState();
+  state.runtime = runtime;
+  state.liveSessions += 1;
+}
+
+/**
+ * Note a session_shutdown. The runtime is REUSED only when the last live
+ * session ends with reason "reload" — every other reason ("new", "resume",
+ * "fork", "quit") is followed by a fresh runtime, so the tracker is cleared
+ * and the next Phase 1 registers instead of skipping. A child session ending
+ * while its parent lives never clears anything.
+ */
+export function untrackSessionRuntime(reason: string | undefined): void {
+  const state = reuseState();
+  state.liveSessions = Math.max(0, state.liveSessions - 1);
+  if (state.liveSessions > 0) return;
+  if (reason !== "reload") state.runtime = undefined;
+}
+
+/**
+ * The factory-time skip decision for Phase 1: skip `aliasId` only when the
+ * runtime the registration is about to land in already holds its native
+ * clone. No tracked runtime (startup, fresh runtime ahead, unreachable
+ * internals) means REGISTER — the safe direction, since a wrong skip breaks
+ * scope resolution for the whole session while a wrong register only costs
+ * a re-clone at session_start.
+ */
+export function shouldSkipNativePhase1(aliasId: string): boolean {
+  const state = reuseState();
+  if (state.runtime === undefined) return false;
+  return isNativeAlias(state.runtime, aliasId);
 }
 
 // ---------------------------------------------------------------------------

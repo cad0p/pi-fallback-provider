@@ -34,14 +34,16 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
   buildNativeAliasProvider,
   forgetNativeAlias,
-  isNativeAlias,
   markNativeAlias,
   readAliasCache,
   readAuthEntryTypes,
   readAuthKeys,
   readModelsJsonSection,
   registerCachedAliases,
+  shouldSkipNativePhase1,
   syncAliases,
+  trackSessionRuntime,
+  untrackSessionRuntime,
   writeAliasCache,
 } from "./aliases";
 import type { CloneSourceModel, SyncAliasesResult } from "./aliases";
@@ -118,10 +120,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       readAuthTypes: () => readAuthEntryTypes(agentDir),
       readSection: (id) => readModelsJsonSection(agentDir, id, (m) => log.warn(m)),
       register: (aliasId, config) => pi.registerProvider(aliasId, config),
-      // A /reload re-runs this factory while the ModelRuntime keeps the native
+      // A reused runtime (/reload, in-process child session) keeps the native
       // clones Phase 2 registered: never overwrite one with the cached legacy
-      // config (that is what the OAuth stub is).
-      isNative: (aliasId) => isNativeAlias(aliasId),
+      // config (that is what the OAuth stub is). A fresh runtime (/new,
+      // /resume, /fork) has none, and Phase 1 must register there — the skip
+      // decision is per-runtime in aliases.ts §3c.
+      isNative: (aliasId) => shouldSkipNativePhase1(aliasId),
       warn: (m) => log.warn(m),
       debug: (m) => log.debug(m),
     });
@@ -182,10 +186,15 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // Phase 2 (multi-account): live-clone base catalogs into alias
   // providers and rewrite the MODELS-ONLY cache (prunes dead aliases).
   pi.on("session_start", async (_event, ctx) => {
+    // Track this session's runtime for the per-runtime Phase-1 skip decision
+    // (aliases.ts §3c): the factory cannot see the runtime its registrations
+    // will land in, so the answer is reconstructed from session lifecycles.
+    const runtime = runtimeOf(ctx);
+    if (runtime !== undefined) trackSessionRuntime(runtime);
     // The picker reports through a session's ui/model, and a headless session
     // (pi-subagents child, `pi -p`, SDK) shares the parent's ModelRuntime but
     // dies first. Prefer a UI session; fall back to a headless one only when
-    // this process has none (that is all `pi login` ever has).
+    // this process has none.
     if (ctx.hasUI || pickerCtx === undefined) pickerCtx = ctx;
     runAliasSync(ctx);
     installLoginPickerIfSupported(ctx);
@@ -193,8 +202,9 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
 
   // Reset the pre-announce banner on session switch, and drop the picker's
   // session reference so a finished session is never notified through.
-  pi.on("session_shutdown", async (_event, ctx) => {
+  pi.on("session_shutdown", async (event, ctx) => {
     if (pickerCtx === ctx) pickerCtx = undefined;
+    untrackSessionRuntime(event.reason);
     resetEpisodeStatus(ctx, episode, debug);
   });
 
@@ -213,12 +223,25 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     },
   });
 
+  /**
+   * The ModelRuntime behind a session's registry (TS-private field, same
+   * reach the login picker relies on). undefined when this pi build does not
+   * expose it — callers degrade toward REGISTERING aliases, the safe
+   * direction (a wrong skip breaks scope resolution; a wrong register only
+   * costs a re-clone).
+   */
+  function runtimeOf(ctx: ExtensionContext): object | undefined {
+    const runtime = (ctx.modelRegistry as unknown as { runtime?: unknown }).runtime;
+    return typeof runtime === "object" && runtime !== null ? runtime : undefined;
+  }
+
   // Phase-2 body shared by session_start and /fallback-refresh.
   // Post-bind registration takes effect immediately. Never throws — a
   // throwing session_start handler must not break session boot.
   function runAliasSync(ctx: ExtensionContext): SyncAliasesResult | undefined {
     try {
       const agentDir = getAgentDir();
+      const runtime = runtimeOf(ctx);
       const byProvider = new Map<string, CloneSourceModel[]>();
       for (const m of ctx.modelRegistry.getAll()) {
         const provider = (m as { provider?: unknown }).provider;
@@ -240,10 +263,10 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         ...(canCloneNative
           ? {
               getBaseProvider: (base: string) => ctx.modelRegistry.getProvider(base),
-              registerNative: (provider: Provider) => registerAliasNative(provider),
+              registerNative: (provider: Provider) => registerAliasNative(provider, runtime),
             }
           : {}),
-        unregister: (aliasId: string) => unregisterAliasNative(aliasId),
+        unregister: (aliasId: string) => unregisterAliasNative(aliasId, runtime),
         readPreviousAliasIds: () => Object.keys(readAliasCache(agentDir, (m) => log.warn(m))),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
         warn: (m) => log.warn(m),
@@ -360,10 +383,11 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         if (found === "unavailable") return undefined;
         return found !== undefined;
       },
-      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(lookup, aliasId, base),
+      ensureAliasRegistered: (aliasId, base) =>
+        ensureAliasProvider(lookup, aliasId, base, typeof runtime === "object" && runtime !== null ? runtime : undefined),
       unregisterAlias: (aliasId) => {
         try {
-          unregisterAliasNative(aliasId);
+          unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined);
         } catch (err) {
           log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
         }
@@ -385,6 +409,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     lookup: (providerId: string) => Provider | undefined | "unavailable",
     aliasId: string,
     base: string,
+    runtime: object | undefined,
   ): boolean {
     const existing = lookup(aliasId);
     if (existing === "unavailable") {
@@ -401,26 +426,28 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       // or (worse) be retargeted by hand onto an account that already exists.
       throw new Error(`cannot resolve base provider "${base}" for the native clone`);
     }
-    registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId));
+    registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId), runtime);
     log.debug(`Registered new account provider "${aliasId}" for the login`);
     return true;
   }
 
   /**
-   * Register a native alias clone and remember it, so a later /reload does not
-   * overwrite it with the cached legacy config (aliases.ts §3c).
+   * Register a native alias clone and remember it FOR THAT RUNTIME, so a
+   * later /reload does not overwrite it with the cached legacy config
+   * (aliases.ts §3c). Without the runtime object there is nothing to mark —
+   * registration still happens; only the Phase-1 skip degrades off.
    */
-  function registerAliasNative(provider: Provider): void {
+  function registerAliasNative(provider: Provider, runtime: object | undefined): void {
     pi.registerProvider(provider);
-    markNativeAlias(provider.id);
+    if (runtime !== undefined) markNativeAlias(runtime, provider.id);
   }
 
   /** Unregister a provider this extension owns and drop its marker. */
-  function unregisterAliasNative(aliasId: string): void {
+  function unregisterAliasNative(aliasId: string, runtime: object | undefined): void {
     try {
       pi.unregisterProvider(aliasId);
     } finally {
-      forgetNativeAlias(aliasId);
+      if (runtime !== undefined) forgetNativeAlias(runtime, aliasId);
     }
   }
 
