@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 - Keep the round-robin cursor per session (closes #31)
 - Clone promptCache into alias models (closes #33)
 - Clone alias models by spread-and-delete, not an allowlist (closes #35)
+- Account copies keep model names and offer only their own login method (closes #39, closes #40)
 
 ### 🚜 Refactor
 
