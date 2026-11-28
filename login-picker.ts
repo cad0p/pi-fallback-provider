@@ -203,6 +203,7 @@ export function parseNicknameInput(raw: string): ParsedInput<string | undefined>
 
 export type LoginPlan =
   | { kind: "passthrough"; reason: "alias-target" | "unknown-provider" | "no-matching-slot" }
+  | { kind: "refuse"; message: string }
   | { kind: "pick"; base: string; slots: AccountSlot[]; authTypes: Record<string, string> };
 
 export interface PlanLoginArgs {
@@ -241,6 +242,19 @@ export interface PlanLoginArgs {
 export function planLogin(args: PlanLoginArgs): LoginPlan {
   const parsedSelf = parseAliasId(args.providerId);
   if (parsedSelf !== null && args.baseProviderKnown(parsedSelf.base) !== false) {
+    // A login aimed straight at an account that stores the OTHER credential
+    // type would replace it (pi keeps one credential per id). The clone only
+    // offers its own method (#39), so this is defense in depth for any
+    // caller that names the alias directly.
+    const stored = args.authTypes[args.providerId];
+    if (stored !== undefined && stored !== args.type) {
+      return {
+        kind: "refuse",
+        message:
+          `Account "${args.providerId}" holds a different kind of credential; this login would replace it. ` +
+          `Use /login → ${parsedSelf.base} → "${ADD_NEW_OPTION_LABEL}" to add the account instead.`,
+      };
+    }
     return { kind: "passthrough", reason: "alias-target" };
   }
   // `undefined` (lookup unavailable) must not become a passthrough: pi stores
@@ -310,7 +324,7 @@ export interface LoginPickerDeps {
    * the retargeted login runs. Returns true when THIS call registered it (so a
    * failed login can unregister it again). Throws when that is impossible.
    */
-  ensureAliasRegistered(aliasId: string, base: string): boolean;
+  ensureAliasRegistered(aliasId: string, base: string, type: AuthType): boolean;
   /**
    * Drop a provider this extension registered — a clone whose first login was
    * cancelled or rejected, so a phantom account never reaches /login or /model.
@@ -559,9 +573,11 @@ async function runLogin(
 ): Promise<unknown> {
   const deps = state.deps;
   const passThrough = () => state.original(providerId, type, interaction, options);
-  // No dialog available (non-interactive caller): pi's login must still run.
+  // A caller with no dialog (headless / SDK) cannot be asked, but it can
+  // still be REFUSED: the cross-type alias check below runs for every caller
+  // (#39). Only the interactive pick is skipped without a dialog.
   const promptFn = (interaction as Partial<AuthInteraction> | null | undefined)?.prompt;
-  if (typeof promptFn !== "function") return passThrough();
+  const canPrompt = typeof promptFn === "function";
   let plan: LoginPlan;
   try {
     plan = planLogin({
@@ -580,6 +596,11 @@ async function runLogin(
     deps.debug?.(`Account picker passthrough for "${providerId}" (${plan.reason})`);
     return passThrough();
   }
+  if (plan.kind === "refuse") throw new Error(plan.message);
+  if (!canPrompt) {
+    deps.debug?.(`Account picker skipped for "${providerId}" (no dialog to ask in)`);
+    return passThrough();
+  }
   // Cancellation propagates unchanged: pi's caller maps its "Login cancelled"
   // rejection back to the provider picker, exactly like its own dialogs.
   const target = await chooseAccount(
@@ -592,7 +613,7 @@ async function runLogin(
   let registeredNow = false;
   if (target !== plan.base) {
     try {
-      registeredNow = deps.ensureAliasRegistered(target, plan.base);
+      registeredNow = deps.ensureAliasRegistered(target, plan.base, type);
     } catch (error) {
       throw new Error(`Could not prepare account "${target}" for login: ${errorMessage(error)}`);
     }

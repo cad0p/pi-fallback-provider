@@ -16,11 +16,12 @@ afterAll(() => {
 });
 
 
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 
 import {
   applyInheritance,
   buildAliasConfig,
+  aliasAuthFor,
   buildNativeAliasProvider,
   buildPhase1OAuthStub,
   forgetNativeAlias,
@@ -839,26 +840,43 @@ describe("buildNativeAliasProvider", () => {
     return [a, b];
   }
 
-  it("clones id and provider name with the existing alias naming", () => {
+  it("clones the id and names the provider after the base's DISPLAY name (#39)", () => {
     const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
     expect(clone.id).toBe("opencode-2");
-    expect(clone.name).toBe("opencode (2)");
+    expect(clone.name).toBe("opencode display (2)");
   });
 
-  it("uses the label override in the provider and model names", () => {
+  it("falls back to the base id when the base has no display name", () => {
+    const base = { ...fakeNativeProvider("opencode", liveCatalog()), name: "" } as unknown as Provider;
+    expect(buildNativeAliasProvider(base, "opencode-2").name).toBe("opencode (2)");
+  });
+
+  it("narrows the clone's auth to the slot's stored credential type (#39)", () => {
+    const base = withBothMethods(fakeNativeProvider("anthropic", liveCatalog()));
+    const keyClone = buildNativeAliasProvider(base, "anthropic-1-api", { authType: "api_key" });
+    expect(Object.keys(keyClone.auth)).toEqual(["apiKey"]);
+    expect(keyClone.auth.apiKey).toBe(base.auth.apiKey);
+    const oauthClone = buildNativeAliasProvider(base, "anthropic-2", { authType: "oauth" });
+    expect(Object.keys(oauthClone.auth)).toEqual(["oauth"]);
+    expect(oauthClone.auth.oauth).toBe(base.auth.oauth);
+    // The base itself is never mutated.
+    expect(Object.keys(base.auth).sort()).toEqual(["apiKey", "oauth"]);
+  });
+
+  it("uses the label override in the provider name only", () => {
     const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2", {
       label: "work",
     });
-    expect(clone.name).toBe("opencode (work)");
-    expect(clone.getModels()[0].name).toBe("Model A (work)");
+    expect(clone.name).toBe("opencode display (work)");
+    expect(clone.getModels()[0].name).toBe("Model A");
   });
 
-  it("re-tags models to the alias id and suffixes names with the account", () => {
+  it("re-tags models to the alias id and keeps the base model names unchanged (#40)", () => {
     const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2-work");
     const models = clone.getModels();
     expect(models.map((m) => m.id)).toEqual(["model-a", "model-b"]);
     expect(models.map((m) => m.provider)).toEqual(["opencode-2-work", "opencode-2-work"]);
-    expect(models.map((m) => m.name)).toEqual(["Model A (2-work)", "Model B (2-work)"]);
+    expect(models.map((m) => m.name)).toEqual(["Model A", "Model B"]);
   });
 
   it("shares the base auth object by identity (OAuth-capable, never copied)", () => {
@@ -895,7 +913,7 @@ describe("buildNativeAliasProvider", () => {
     const models = clone.getModels();
     expect(models).toHaveLength(3);
     expect(models[2].provider).toBe("opencode-2");
-    expect(models[2].name).toBe("Model C (2)");
+    expect(models[2].name).toBe("Model C");
   });
 
   it("re-tags getAllModels when the base has it, omits it otherwise", () => {
@@ -905,7 +923,7 @@ describe("buildNativeAliasProvider", () => {
     );
     const all = withAll.getAllModels?.() ?? [];
     expect(all.map((m) => m.provider)).toEqual(["opencode-2", "opencode-2"]);
-    expect(all.map((m) => m.name)).toEqual(["Model A (2)", "Model B (2)"]);
+    expect(all.map((m) => m.name)).toEqual(["Model A", "Model B"]);
 
     const without = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
     expect("getAllModels" in without).toBe(false);
@@ -960,15 +978,16 @@ describe("syncAliases native path", () => {
     expect(t.legacyRegistered).toEqual([]);
     expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
     const provider = t.nativeRegistered[0];
-    expect(provider.name).toBe("opencode (2)");
+    expect(provider.name).toBe("opencode display (2)");
+    // No credential types read → the base auth is kept unchanged.
     expect(provider.auth).toBe(t.baseProvider.auth);
     expect("refreshModels" in provider).toBe(false);
     expect(provider.getModels()[0].provider).toBe("opencode-2");
-    expect(provider.getModels()[0].name).toBe("Model A (2)");
+    expect(provider.getModels()[0].name).toBe("Model A");
     expect(t.warnings).toEqual([]);
   });
 
-  it("writes the cache with the alias's retagged, account-suffixed models", () => {
+  it("writes the cache with the alias's models under their original names (#40)", () => {
     const t = nativeDeps();
     syncAliases(t.deps);
     expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
@@ -977,7 +996,7 @@ describe("syncAliases native path", () => {
     expect(entry.account).toBe("2");
     expect(entry.models).toHaveLength(1);
     expect(entry.models[0].id).toBe("model-a");
-    expect(entry.models[0].name).toBe("Model A (2)");
+    expect(entry.models[0].name).toBe("Model A");
   });
 
   it("keeps the legacy path when the base provider does not resolve", () => {
@@ -1175,3 +1194,81 @@ describe("type derivation from pi's Model<Api>", () => {
     expect(withHeaders).toBeDefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// #39: one login method per alias clone
+// ---------------------------------------------------------------------------
+
+function withBothMethods(base: Provider): Provider {
+  return {
+    ...base,
+    auth: {
+      apiKey: base.auth.apiKey,
+      oauth: { name: "fake subscription" } as unknown as NonNullable<Provider["auth"]["oauth"]>,
+    },
+  } as Provider;
+}
+
+describe("aliasAuthFor", () => {
+  const base = withBothMethods(fakeNativeProvider("anthropic", [fakeModel("anthropic", "m")]));
+
+  it("keeps only the API-key method for an api_key slot, by identity", () => {
+    const auth = aliasAuthFor(base.auth, "api_key");
+    expect(auth).toEqual({ apiKey: base.auth.apiKey });
+    expect(auth.apiKey).toBe(base.auth.apiKey);
+  });
+
+  it("keeps only the OAuth method for an oauth slot, by identity", () => {
+    const auth = aliasAuthFor(base.auth, "oauth");
+    expect(auth).toEqual({ oauth: base.auth.oauth });
+    expect(auth.oauth).toBe(base.auth.oauth);
+  });
+
+  it("keeps the base auth unchanged for an unknown or missing type", () => {
+    expect(aliasAuthFor(base.auth, undefined)).toBe(base.auth);
+    expect(aliasAuthFor(base.auth, "something-new")).toBe(base.auth);
+  });
+
+  it("never narrows to a method the base does not offer (no empty auth)", () => {
+    const keyOnly = fakeNativeProvider("mistral", [fakeModel("mistral", "m")]);
+    expect(aliasAuthFor(keyOnly.auth, "oauth")).toBe(keyOnly.auth);
+  });
+});
+
+describe("syncAliases narrows native clones by stored credential type (#39)", () => {
+  function run(readAuthTypes: SyncAliasesDeps["readAuthTypes"]) {
+    const base = withBothMethods(fakeNativeProvider("anthropic", [fakeModel("anthropic", "m")]));
+    const nativeRegistered: Provider[] = [];
+    const deps: SyncAliasesDeps = {
+      readAuthKeys: () => ["anthropic", "anthropic-1-api", "anthropic-2"],
+      readAuthTypes,
+      getBaseModels: () => [],
+      readSection: () => undefined,
+      register: () => {
+        throw new Error("legacy path must not run");
+      },
+      getBaseProvider: (id) => (id === "anthropic" ? base : undefined),
+      registerNative: (provider) => {
+        nativeRegistered.push(provider);
+      },
+      writeCache: () => {},
+    };
+    syncAliases(deps);
+    return { base, byId: new Map(nativeRegistered.map((p) => [p.id, p])) };
+  }
+
+  it("lists an API-key account only under API keys and a subscription only under accounts", () => {
+    const { base, byId } = run(() => ({ anthropic: "oauth", "anthropic-1-api": "api_key", "anthropic-2": "oauth" }));
+    expect(byId.get("anthropic-1-api")!.auth).toEqual({ apiKey: base.auth.apiKey });
+    expect(byId.get("anthropic-2")!.auth).toEqual({ oauth: base.auth.oauth });
+  });
+
+  it("keeps the base auth when the credential types cannot be read", () => {
+    const { base, byId } = run(() => {
+      throw new Error("EACCES");
+    });
+    expect(byId.get("anthropic-1-api")!.auth).toBe(base.auth);
+    expect(byId.get("anthropic-2")!.auth).toBe(base.auth);
+  });
+});
+

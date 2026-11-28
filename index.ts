@@ -249,6 +249,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       const canCloneNative = typeof ctx.modelRegistry.getProvider === "function";
       return syncAliases({
         readAuthKeys: () => readAuthKeys(agentDir),
+        readAuthTypes: () => readAuthEntryTypes(agentDir),
         getBaseModels: (base) => byProvider.get(base) ?? [],
         readSection: (id) => readModelsJsonSection(agentDir, id, (msg) => log.warn(msg)),
         register: (aliasId, config) => pi.registerProvider(aliasId, config),
@@ -375,8 +376,14 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         if (found === "unavailable") return undefined;
         return found !== undefined;
       },
-      ensureAliasRegistered: (aliasId, base) =>
-        ensureAliasProvider(lookup, aliasId, base, typeof runtime === "object" && runtime !== null ? runtime : undefined),
+      ensureAliasRegistered: (aliasId, base, type) =>
+        ensureAliasProvider(
+          lookup,
+          aliasId,
+          base,
+          typeof runtime === "object" && runtime !== null ? runtime : undefined,
+          type,
+        ),
       unregisterAlias: (aliasId) => {
         try {
           unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined);
@@ -402,12 +409,22 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     aliasId: string,
     base: string,
     runtime: object | undefined,
+    authType?: string,
   ): boolean {
     const existing = lookup(aliasId);
     if (existing === "unavailable") {
       throw new Error("the provider registry cannot be queried in this session");
     }
-    if (existing !== undefined) return false;
+    // An existing copy that lacks the method of this login (its slot was
+    // logged out and is now re-added with the other credential type) is
+    // re-registered with that method; otherwise pi would reject the login as
+    // unsupported. Not reported as "registered now": a failed login must not
+    // unregister an account the user already had.
+    const lacksMethod =
+      existing !== undefined &&
+      ((authType === "api_key" && existing.auth.apiKey === undefined) ||
+        (authType === "oauth" && existing.auth.oauth === undefined));
+    if (existing !== undefined && !lacksMethod) return false;
     const baseProvider = lookup(base);
     if (baseProvider === "unavailable") {
       throw new Error("the provider registry cannot be queried in this session");
@@ -418,7 +435,13 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       // or (worse) be retargeted by hand onto an account that already exists.
       throw new Error(`cannot resolve base provider "${base}" for the native clone`);
     }
-    registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId), runtime);
+    // Only the method of the login in progress (#39); the post-login sync
+    // re-registers the clone from the type pi actually stored.
+    registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId, { authType }), runtime);
+    if (lacksMethod) {
+      log.debug(`Re-registered account provider "${aliasId}" for a ${authType} login`);
+      return false;
+    }
     log.debug(`Registered new account provider "${aliasId}" for the login`);
     return true;
   }
