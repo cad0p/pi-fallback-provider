@@ -43,9 +43,17 @@ type LoginCallSignature = (
   options?: LoginOptions,
 ) => Promise<unknown>;
 
-/** Assignments (never used): a signature change in either direction fails tsc. */
+/**
+ * Signature pins (never used): a parameter change in EITHER direction, or a
+ * narrower return type, fails tsc. `RuntimeLogin` is pi's real type, so this
+ * is not the tautology of comparing a hand-written alias with itself:
+ * `LoginCallSignature` is an independent spelling of the call the picker makes.
+ */
 const runtimeLoginFitsPickerCall: LoginCallSignature = null as unknown as RuntimeLogin;
-const pickerLoginFitsRuntimeCall: LoginCallSignature = null as unknown as LoginFn;
+const pickerParamsFitRuntimeParams: Parameters<RuntimeLogin> = null as unknown as Parameters<LoginFn>;
+const runtimeParamsFitPickerParams: Parameters<LoginFn> = null as unknown as Parameters<RuntimeLogin>;
+/** pi's `Promise<Credential>` is what the picker hands back untouched. */
+const runtimeReturnFitsPickerReturn: ReturnType<LoginFn> = null as unknown as ReturnType<RuntimeLogin>;
 
 /** pi must still accept a native Provider object on registerProvider. */
 const nativeRegistrationFits: Parameters<RegistryRuntime["registerNativeProvider"]>[0] =
@@ -156,5 +164,7 @@ function fakeRuntime(providers: Record<string, Provider> = {}) {
 // The values above exist only so tsc checks the assignments; keep the linter
 // (and a reader) from thinking they are live code.
 void runtimeLoginFitsPickerCall;
-void pickerLoginFitsRuntimeCall;
+void pickerParamsFitRuntimeParams;
+void runtimeParamsFitPickerParams;
+void runtimeReturnFitsPickerReturn;
 void nativeRegistrationFits;
