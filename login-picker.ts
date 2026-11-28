@@ -203,8 +203,13 @@ export interface PlanLoginArgs {
   type: AuthType;
   authKeys: readonly string[];
   authTypes: Record<string, string>;
-  /** Is `providerId` a provider pi knows (composed built-in or extension)? */
-  baseProviderKnown: (providerId: string) => boolean;
+  /**
+   * Is `providerId` a provider pi knows (composed built-in or extension)?
+   * `undefined` means the lookup itself is unavailable (no live session AND a
+   * pi build without `runtime.getProvider`): the caller must NOT read that as
+   * "unknown", or a login would pass through and overwrite an account.
+   */
+  baseProviderKnown: (providerId: string) => boolean | undefined;
 }
 
 /**
@@ -212,8 +217,10 @@ export interface PlanLoginArgs {
  *
  * Pass through when:
  *   - the provider id is itself an alias of a known base (`anthropic-2`):
- *     the caller already chose the slot;
- *   - pi does not know the provider id (nothing to clone from);
+ *     the caller already chose the slot (an alias id whose base cannot be
+ *     resolved also passes: the user picked that exact id);
+ *   - pi does not know the provider id (nothing to clone from) — only when the
+ *     lookup can actually answer; "cannot tell" keeps asking (fail closed);
  *   - pi's own entry (the bare base id) is empty AND no sibling slot of this
  *     base carries the credential type being used — the first login of an
  *     account creates pi's own entry and must not be interrupted.
@@ -226,10 +233,14 @@ export interface PlanLoginArgs {
  */
 export function planLogin(args: PlanLoginArgs): LoginPlan {
   const parsedSelf = parseAliasId(args.providerId);
-  if (parsedSelf !== null && args.baseProviderKnown(parsedSelf.base)) {
+  if (parsedSelf !== null && args.baseProviderKnown(parsedSelf.base) !== false) {
     return { kind: "passthrough", reason: "alias-target" };
   }
-  if (!args.baseProviderKnown(args.providerId)) {
+  // `undefined` (lookup unavailable) must not become a passthrough: pi stores
+  // one credential per provider id, so a blind pass-through is how a
+  // subscription gets overwritten. Ask, and let the Add path fail loudly if
+  // the provider cannot be registered.
+  if (args.baseProviderKnown(args.providerId) === false) {
     return { kind: "passthrough", reason: "unknown-provider" };
   }
   const slots = collectSlots({
@@ -275,13 +286,19 @@ export interface LoginPickerDeps {
   readAuthKeys(): readonly string[];
   /** auth.json entry id → credential `type` ("oauth" / "api_key"). Never values. */
   readAuthTypes(): Record<string, string>;
-  /** Is `providerId` a provider pi knows? (`modelRegistry.getProvider`) */
-  baseProviderKnown(providerId: string): boolean;
+  /**
+   * Is `providerId` a provider pi knows? Answered from the ModelRuntime
+   * captured in the patch, so it stays correct when the owning session (and
+   * its ctx) is gone; `undefined` = the lookup is unavailable (see
+   * `PlanLoginArgs.baseProviderKnown`).
+   */
+  baseProviderKnown(providerId: string): boolean | undefined;
   /**
    * Make pi recognize `aliasId`: register the native clone of `base` before
-   * the retargeted login runs. Throws when that is impossible.
+   * the retargeted login runs. Returns true when THIS call registered it (so a
+   * failed login can unregister it again). Throws when that is impossible.
    */
-  ensureAliasRegistered(aliasId: string, base: string): void;
+  ensureAliasRegistered(aliasId: string, base: string): boolean;
   /**
    * Post-success hook: rewrite the alias model cache and tell the user which
    * `enabledModels` pattern to add. Never edits settings.json.
@@ -402,6 +419,18 @@ interface PatchState {
 }
 
 export type InstallLoginPickerResult = "installed" | "refreshed" | "unsupported";
+
+/**
+ * Is the patch already installed on this runtime? `index.ts` uses it to refuse
+ * a DEPS REFRESH from a headless session (a subagent child shares the parent
+ * runtime but its ctx dies with the child), while still allowing the first
+ * install — `pi login` has no UI session and needs the guard too.
+ */
+export function isLoginPickerInstalled(runtime: unknown): boolean {
+  const target = runtime as Record<PropertyKey, unknown> | null | undefined;
+  if (target === null || target === undefined || typeof target !== "object") return false;
+  return (target[PATCH_KEY] as PatchState | undefined) !== undefined;
+}
 
 /**
  * Wrap `runtime.login` exactly once.

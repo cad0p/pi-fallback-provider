@@ -50,7 +50,12 @@ import {
   resetEpisodeStatus,
 } from "./boundary";
 import type { BoundaryDeps } from "./boundary";
-import { enabledModelsHint, enabledModelsModelRef, installLoginPicker } from "./login-picker";
+import {
+  enabledModelsHint,
+  enabledModelsModelRef,
+  installLoginPicker,
+  isLoginPickerInstalled,
+} from "./login-picker";
 import type { LoginPickerDeps, LoginSuccessInfo } from "./login-picker";
 
 // ---------------------------------------------------------------------------
@@ -170,7 +175,11 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // Phase 2 (multi-account): live-clone base catalogs into alias
   // providers and rewrite the MODELS-ONLY cache (prunes dead aliases).
   pi.on("session_start", async (_event, ctx) => {
-    pickerCtx = ctx;
+    // The picker reports through a session's ui/model, and a headless session
+    // (pi-subagents child, `pi -p`, SDK) shares the parent's ModelRuntime but
+    // dies first. Prefer a UI session; fall back to a headless one only when
+    // this process has none (that is all `pi login` ever has).
+    if (ctx.hasUI || pickerCtx === undefined) pickerCtx = ctx;
     runAliasSync(ctx);
     installLoginPickerIfSupported(ctx);
   });
@@ -268,8 +277,17 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       }
       return;
     }
+    // A headless session must never REPLACE an installed picker's deps: the
+    // deps hold this session's ui/model closures, and they outlive it (a child
+    // session ends long before the parent's /login). The first install is
+    // allowed from any session — `pi login` only has a headless one, and the
+    // provider lookup below no longer depends on a live ctx either way.
+    if (!ctx.hasUI && isLoginPickerInstalled(runtime)) {
+      log.debug("Headless session: keeping the installed /login account picker");
+      return;
+    }
     try {
-      const result = installLoginPicker({ runtime, deps: loginPickerDeps() });
+      const result = installLoginPicker({ runtime, deps: loginPickerDeps(runtime) });
       log.debug(`Login account picker: ${result}`);
     } catch (err) {
       // A throwing session_start handler must not break session boot; /login
@@ -283,7 +301,29 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * KEYS + credential TYPES only (never values), and a missing/unreadable
    * file degrades to "no slots", i.e. plain pi login.
    */
-  function loginPickerDeps(): LoginPickerDeps {
+  function loginPickerDeps(runtime: unknown): LoginPickerDeps {
+    // Providers are resolved through the ModelRuntime captured in the patch
+    // FIRST, then the live session's registry. The runtime outlives every
+    // session, so the overwrite guard keeps working after the session that
+    // installed the picker is gone (a subagent child used to strand it here).
+    const resolveProvider = (providerId: string): Provider | undefined => {
+      const fromRuntime = (runtime as { getProvider?: unknown } | undefined)?.getProvider;
+      if (typeof fromRuntime === "function") {
+        try {
+          return (fromRuntime as (id: string) => Provider | undefined).call(runtime, providerId);
+        } catch (err) {
+          log.debug(`runtime.getProvider("${providerId}") failed: ${err}`);
+        }
+      }
+      const registry = pickerCtx?.modelRegistry;
+      if (!registry || typeof registry.getProvider !== "function") return undefined;
+      try {
+        return registry.getProvider(providerId);
+      } catch (err) {
+        log.debug(`modelRegistry.getProvider("${providerId}") failed: ${err}`);
+        return undefined;
+      }
+    };
     return {
       readAuthKeys: () => {
         try {
@@ -303,10 +343,15 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       },
       baseProviderKnown: (providerId) => {
         const registry = pickerCtx?.modelRegistry;
-        if (!registry || typeof registry.getProvider !== "function") return false;
-        return registry.getProvider(providerId) !== undefined;
+        const lookupAvailable =
+          typeof (runtime as { getProvider?: unknown } | undefined)?.getProvider === "function" ||
+          (registry !== undefined && typeof registry.getProvider === "function");
+        // "Cannot tell" must not read as "unknown": the picker would pass the
+        // login through and overwrite the account it was meant to protect.
+        if (!lookupAvailable) return undefined;
+        return resolveProvider(providerId) !== undefined;
       },
-      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(aliasId, base),
+      ensureAliasRegistered: (aliasId, base) => ensureAliasProvider(resolveProvider, aliasId, base),
       afterLoginSuccess: (info) => refreshAliasesAfterLogin(info),
       warn: (message) => log.warn(message),
       debug: (message) => log.debug(message),
@@ -320,18 +365,22 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * clone is impossible, so the caller can report it instead of letting pi
    * fail with "Unknown provider".
    */
-  function ensureAliasProvider(aliasId: string, base: string): void {
-    const ctx = pickerCtx;
-    if (!ctx) throw new Error("no active session");
-    const registry = ctx.modelRegistry;
-    if (typeof registry.getProvider !== "function") {
-      throw new Error("this pi build cannot resolve native providers");
+  function ensureAliasProvider(
+    resolve: (providerId: string) => Provider | undefined,
+    aliasId: string,
+    base: string,
+  ): boolean {
+    if (resolve(aliasId) !== undefined) return false;
+    const baseProvider = resolve(base);
+    if (baseProvider === undefined) {
+      // Fail closed: without the base there is nothing to clone, and letting
+      // pi run the login on an id it cannot resolve would either fail anyway
+      // or (worse) be retargeted by hand onto an account that already exists.
+      throw new Error(`cannot resolve base provider "${base}" for the native clone`);
     }
-    if (registry.getProvider(aliasId) !== undefined) return;
-    const baseProvider = registry.getProvider(base);
-    if (baseProvider === undefined) throw new Error(`unknown base provider "${base}"`);
     pi.registerProvider(buildNativeAliasProvider(baseProvider, aliasId));
     log.debug(`Registered new account provider "${aliasId}" for the login`);
+    return true;
   }
 
   /**

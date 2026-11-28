@@ -74,8 +74,8 @@ function fakeDeps(over: Partial<LoginPickerDeps> = {}) {
   const deps = {
     readAuthKeys: vi.fn<() => readonly string[]>(() => ["anthropic", "anthropic-2"]),
     readAuthTypes: vi.fn<() => Record<string, string>>(() => ({ anthropic: "api_key", "anthropic-2": "api_key" })),
-    baseProviderKnown: vi.fn<(providerId: string) => boolean>(() => true),
-    ensureAliasRegistered: vi.fn<(aliasId: string, base: string) => void>(),
+    baseProviderKnown: vi.fn<(providerId: string) => boolean | undefined>(() => true),
+    ensureAliasRegistered: vi.fn<(aliasId: string, base: string) => boolean>(() => false),
     afterLoginSuccess: vi.fn<LoginPickerDeps["afterLoginSuccess"]>(),
     warn: vi.fn<(message: string) => void>(),
     debug: vi.fn<(message: string) => void>(),
@@ -89,6 +89,13 @@ function fakeDeps(over: Partial<LoginPickerDeps> = {}) {
 }
 
 const CANCEL = () => new Error("Login cancelled");
+
+/** Install the patch on a fresh fake runtime (the object pi's ModelRuntime is). */
+function patched(deps: LoginPickerDeps, credential?: unknown) {
+  const fake = fakeRuntime(credential);
+  expect(installLoginPicker({ runtime: fake.runtime, deps })).toBe("installed");
+  return fake;
+}
 
 // ---------------------------------------------------------------------------
 // Slots
@@ -475,18 +482,15 @@ describe("installLoginPicker", () => {
 });
 
 describe("patched login", () => {
-  function patched(deps: LoginPickerDeps, credential?: unknown) {
-    const fake = fakeRuntime(credential);
-    expect(installLoginPicker({ runtime: fake.runtime, deps })).toBe("installed");
-    return fake;
-  }
-
   it("retargets an Add-new login at the alias id and registers it first", async () => {
     const deps = fakeDeps();
     const { runtime, calls, credential } = patched(deps);
     const { interaction } = scripted([ADD_NEW_OPTION_ID, "2", "api"]);
     const order: string[] = [];
-    deps.ensureAliasRegistered.mockImplementation((aliasId) => order.push(`register:${aliasId}`));
+    deps.ensureAliasRegistered.mockImplementation((aliasId) => {
+      order.push(`register:${aliasId}`);
+      return true;
+    });
     deps.afterLoginSuccess.mockImplementation((info) => order.push(`after:${String(info.aliasId)}`));
 
     await expect(runtime.login("anthropic", "api_key", interaction)).resolves.toBe(credential);
@@ -611,6 +615,87 @@ describe("patched login", () => {
     expect(deps.afterLoginSuccess).not.toHaveBeenCalled();
   });
 });
+
+describe("fail-closed provider resolution", () => {
+  // index.ts resolves providers through the ModelRuntime captured in the patch
+  // (falling back to the live session's registry). A headless pi-subagents
+  // child shares that runtime, and its session ends long before the parent's
+  // /login, so the guard must not depend on a live session.
+
+  function withRuntimeLookup(providers: Record<string, unknown>, session: { live: boolean }) {
+    return fakeDeps({
+      baseProviderKnown: (providerId) => {
+        if (providers[providerId] !== undefined) return true;
+        // The session fallback dies with its session; "cannot tell" is
+        // undefined, never false.
+        return session.live ? false : undefined;
+      },
+    });
+  }
+
+  it("still picks after the session that installed the deps is gone", async () => {
+    const session = { live: true };
+    const deps = withRuntimeLookup({ anthropic: {}, "anthropic-2": {} }, session);
+    const { runtime, calls } = patched(deps);
+    session.live = false;
+    const { interaction } = scripted(["anthropic-2"]);
+    await runtime.login("anthropic", "api_key", interaction);
+    expect(calls.map((call) => call.providerId)).toEqual(["anthropic-2"]);
+  });
+
+  it("does not read 'cannot tell' as 'unknown provider'", () => {
+    // The regression this guards: when the lookup went away, planLogin used to
+    // pass through, so an API-key login overwrote a stored subscription.
+    expect(
+      planLogin({
+        providerId: "anthropic",
+        type: "api_key",
+        authKeys: ["anthropic"],
+        authTypes: { anthropic: "oauth" },
+        baseProviderKnown: () => undefined,
+      }),
+    ).toMatchObject({ kind: "pick" });
+  });
+
+  it("treats any alias id as an alias target when the base cannot be resolved", () => {
+    expect(
+      planLogin({
+        providerId: "anthropic-2",
+        type: "api_key",
+        authKeys: ["anthropic", "anthropic-2"],
+        authTypes: { anthropic: "api_key", "anthropic-2": "api_key" },
+        baseProviderKnown: () => undefined,
+      }),
+    ).toEqual({ kind: "passthrough", reason: "alias-target" });
+  });
+
+  it("fails loudly instead of overwriting when an Add cannot be prepared", async () => {
+    const deps = fakeDeps({
+      baseProviderKnown: () => undefined,
+      ensureAliasRegistered: () => {
+        throw new Error('cannot resolve base provider "anthropic" for the native clone');
+      },
+    });
+    const { runtime, calls } = patched(deps);
+    const { interaction } = scripted([ADD_NEW_OPTION_ID, "3", ""]);
+    await expect(runtime.login("anthropic", "api_key", interaction)).rejects.toThrow(
+      /Could not prepare account "anthropic-3" for login: cannot resolve base provider/,
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("still refuses to overwrite pi's own entry when only the picker survives", async () => {
+    // No provider knowledge at all: the base slot's oauth type still forces a
+    // question, and Replace 1 (an explicit choice) is the only way through.
+    const deps = fakeDeps({ baseProviderKnown: () => undefined });
+    const { runtime, calls } = patched(deps);
+    const { prompts, interaction } = scripted(["anthropic"]);
+    await runtime.login("anthropic", "api_key", interaction);
+    expect(prompts).toHaveLength(1);
+    expect(calls.map((call) => call.providerId)).toEqual(["anthropic"]);
+  });
+});
+
 
 // ---------------------------------------------------------------------------
 // Credential hygiene
