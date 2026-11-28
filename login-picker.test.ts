@@ -316,6 +316,22 @@ describe("planLogin", () => {
     ).toEqual({ kind: "pick", base: "anthropic", slots: [], authTypes: { anthropic: "oauth" } });
   });
 
+  it("asks when pi's own entry exists with no readable credential type", () => {
+    // An older auth.json, a hand edit, or a credential kind pi grew later:
+    // readAuthEntryTypes() copies only string `type` fields, so the key is
+    // present but unknown. The id still holds SOMETHING — passing through
+    // would overwrite it blind.
+    expect(
+      planLogin({
+        providerId: "anthropic",
+        type: "api_key",
+        authKeys: ["anthropic"],
+        authTypes: {},
+        baseProviderKnown: known(["anthropic"]),
+      }),
+    ).toEqual({ kind: "pick", base: "anthropic", slots: [], authTypes: {} });
+  });
+
   it("asks once a slot of that base and type exists", () => {
     const plan = planLogin({
       providerId: "anthropic",

@@ -256,7 +256,12 @@ export function planLogin(args: PlanLoginArgs): LoginPlan {
     authKeys: args.authKeys,
     authTypes: args.authTypes,
   });
-  const baseOccupied = args.authKeys.includes(args.providerId) && args.authTypes[args.providerId] !== undefined;
+  // A present entry counts even when its stored type is missing or one we do
+  // not know (an older auth.json, a hand edit, a credential kind pi grew
+  // later): the id holds SOMETHING, and passing through would overwrite it.
+  // Fail closed — the picker then offers Add new with only same-type slots
+  // listed, which is the whole point.
+  const baseOccupied = args.authKeys.includes(args.providerId);
   if (slots.length === 0 && !baseOccupied) return { kind: "passthrough", reason: "no-matching-slot" };
   return { kind: "pick", base: args.providerId, slots, authTypes: args.authTypes };
 }
