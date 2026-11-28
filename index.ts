@@ -33,6 +33,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import {
   readAliasCache,
+  readAuthEntryTypes,
   readAuthKeys,
   readModelsJsonSection,
   registerCachedAliases,
@@ -87,6 +88,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     registerCachedAliases({
       readCache: () => readAliasCache(agentDir, (m) => log.warn(m)),
       readAuthKeys: () => readAuthKeys(agentDir),
+      readAuthTypes: () => readAuthEntryTypes(agentDir),
       readSection: (id) => readModelsJsonSection(agentDir, id, (m) => log.warn(m)),
       register: (aliasId, config) => pi.registerProvider(aliasId, config),
       warn: (m) => log.warn(m),

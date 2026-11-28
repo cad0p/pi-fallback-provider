@@ -96,6 +96,19 @@ export type CloneSourceModel = Model<Api>;
  */
 export type AliasModelDef = Omit<Model<Api>, "provider" | "headers">;
 
+/**
+ * Legacy `ProviderConfig.oauth` shape for the Phase-1 stub. Structurally
+ * assignable to pi's own `oauth` config (parameter types are wide enough
+ * for contravariance; the rejecting methods return `Promise<never>`), so
+ * index.ts registers the config without a cast.
+ */
+export interface AliasOAuthStubConfig {
+  name: string;
+  login: (callbacks: unknown) => Promise<never>;
+  refreshToken: (credentials: unknown, signal: AbortSignal) => Promise<never>;
+  getApiKey: (credentials: { access: string }) => string;
+}
+
 /** Provider-level config built for `pi.registerProvider(aliasId, config)`. */
 export interface AliasProviderConfig {
   name?: string;
@@ -105,6 +118,41 @@ export interface AliasProviderConfig {
   authHeader?: boolean;
   compat?: Record<string, unknown>;
   models?: AliasModelDef[];
+  oauth?: AliasOAuthStubConfig;
+}
+
+/**
+ * OAuth stub for the Phase-1 legacy registration of an OAuth-credentialed
+ * sibling slot. WHY it exists: pi counts a provider as configured for an
+ * oauth credential only when the provider carries SOME oauth auth
+ * (`checkProviderAuth` short-circuits on credential type + presence, no
+ * network). Without it the composed generic api-key auth reads
+ * `credential.key` — which an oauth credential lacks — so pi treats the
+ * alias as unconfigured at scope-resolution time (BEFORE session_start)
+ * and drops `enabledModels`/`--models` entries for it.
+ *
+ * The stub never performs a flow: Phase 2 replaces the whole registration
+ * with the native clone at session_start, before any request. `login` and
+ * `refreshToken` therefore reject with a clear error; `getApiKey` still
+ * extracts the access token, so even a request that somehow ran through
+ * the pre-session registration would carry the stored token. Credential
+ * values are never copied, logged or persisted here — the functions close
+ * over nothing but the alias id.
+ */
+export function buildPhase1OAuthStub(aliasId: string, name: string): AliasOAuthStubConfig {
+  const unavailable = (what: string): string =>
+    `OAuth ${what} for alias "${aliasId}" is not available in the pre-session registration; ` +
+    `pi-fallback-provider replaces it with the full provider at session start.`;
+  return {
+    name,
+    login: async () => {
+      throw new Error(unavailable("login"));
+    },
+    refreshToken: async () => {
+      throw new Error(unavailable("token refresh"));
+    },
+    getApiKey: (credentials) => credentials.access,
+  };
 }
 
 function deepClone<T>(value: T): T {
@@ -470,9 +518,34 @@ export function readAuthKeys(agentDir: string): string[] {
   return Object.keys(JSON.parse(raw));
 }
 
+/**
+ * Read auth.json as a key → credential-type map (`"oauth"` / `"api_key"`).
+ * Only the `type` field of each entry is copied out — never any credential
+ * value. Entries without a string `type` are omitted. Throws on
+ * missing/malformed file, same as readAuthKeys.
+ */
+export function readAuthEntryTypes(agentDir: string): Record<string, string> {
+  const raw = readFileSync(join(agentDir, "auth.json"), "utf-8");
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const type = (value as { type?: unknown } | null)?.type;
+    if (typeof type === "string") out[key] = type;
+  }
+  return out;
+}
+
 export interface Phase1Deps {
   readCache: () => Record<string, AliasCacheEntry>;
   readAuthKeys: () => string[];
+  /**
+   * Optional key → credential-type map (auth.json `type` fields only).
+   * When present, aliases whose stored credential is OAuth get an oauth
+   * stub on their legacy registration so pi counts them as configured at
+   * scope-resolution time (see buildPhase1OAuthStub). Absent or throwing →
+   * no stubs, same behavior as before.
+   */
+  readAuthTypes?: () => Record<string, string>;
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
   warn?: WarnFn;
@@ -515,6 +588,14 @@ export function registerCachedAliases(deps: Phase1Deps): string[] {
     );
     return [];
   }
+  // Credential types are best-effort: a throwing read degrades to no
+  // oauth stubs (the pre-fix behavior) rather than breaking Phase 1.
+  let authTypes: Record<string, string> = {};
+  try {
+    authTypes = deps.readAuthTypes?.() ?? {};
+  } catch (err) {
+    debug(`Could not read auth entry types, oauth aliases register without the stub: ${err}`);
+  }
   const registered: string[] = [];
   for (const [aliasId, entry] of Object.entries(cache)) {
     const parsed = parseAliasId(aliasId);
@@ -529,6 +610,9 @@ export function registerCachedAliases(deps: Phase1Deps): string[] {
     const api = uniformApi(models);
     if (api !== undefined) rebuilt.api = api;
     const config = applyInheritance(rebuilt, deps.readSection(base), deps.readSection(aliasId));
+    if (authTypes[aliasId] === "oauth") {
+      config.oauth = buildPhase1OAuthStub(aliasId, config.name ?? aliasId);
+    }
     try {
       deps.register(aliasId, config);
       registered.push(aliasId);

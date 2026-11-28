@@ -9,9 +9,11 @@ import {
   applyInheritance,
   buildAliasConfig,
   buildNativeAliasProvider,
+  buildPhase1OAuthStub,
   groupSiblings,
   parseAliasId,
   readAliasCache,
+  readAuthEntryTypes,
   readModelsJsonSection,
   registerCachedAliases,
   syncAliases,
@@ -416,6 +418,46 @@ describe("alias model cache", () => {
   });
 });
 
+describe("readAuthEntryTypes", () => {
+  it("maps keys to credential types without exposing any credential value", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "secret-access", refresh: "secret-refresh", expires: 1 },
+        "anthropic-2": { type: "oauth", access: "secret-access-2", refresh: "secret-refresh-2", expires: 2 },
+        opencode: { type: "api_key", key: "secret-key" },
+        broken: { noType: true },
+      }),
+    );
+    // Exact equality is the shape pin; the serialized map must never
+    // carry the credential VALUES (all marked "secret-" above). The type
+    // strings themselves legitimately contain "key"/"access" as substrings.
+    expect(readAuthEntryTypes(dir)).toEqual({ anthropic: "oauth", "anthropic-2": "oauth", opencode: "api_key" });
+    expect(JSON.stringify(readAuthEntryTypes(dir))).not.toContain("secret");
+  });
+
+  it("throws on a missing file (callers translate to warn + skip)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    expect(() => readAuthEntryTypes(dir)).toThrow();
+  });
+});
+
+describe("buildPhase1OAuthStub", () => {
+  it("login and refreshToken reject with a session-start error naming the alias", async () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.name).toBe("anthropic (2)");
+    await expect(stub.login({})).rejects.toThrow(/not available in the pre-session registration/);
+    await expect(stub.login({})).rejects.toThrow(/anthropic-2/);
+    await expect(stub.refreshToken({}, new AbortController().signal)).rejects.toThrow(/session start/);
+  });
+
+  it("getApiKey extracts the access token (never stores it)", () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.getApiKey({ access: "token-value" })).toBe("token-value");
+  });
+});
+
 describe("registerCachedAliases (Phase 1)", () => {
   const cached: Record<string, AliasCacheEntry> = {
     "opencode-2": {
@@ -495,6 +537,42 @@ describe("registerCachedAliases (Phase 1)", () => {
     expect(registerCachedAliases(t.deps)).toEqual([]);
     expect(t.registered).toEqual([]);
     expect(t.warnings).toHaveLength(1);
+  });
+
+  it("adds the oauth stub to aliases whose stored credential type is oauth", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "oauth" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as {
+      name: string;
+      oauth?: { name: string; login: () => Promise<never>; getApiKey: (c: { access: string }) => string };
+    };
+    expect(config.oauth).toBeDefined();
+    expect(config.oauth!.name).toBe("opencode (2)");
+    expect(config.oauth!.getApiKey({ access: "access-token" })).toBe("access-token");
+    // The stub carries no credential material of its own.
+    expect(JSON.stringify(config)).not.toContain("access-token");
+  });
+
+  it("leaves api_key-typed aliases without an oauth block", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "api_key" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as Record<string, unknown>;
+    expect("oauth" in config).toBe(false);
+  });
+
+  it("registers without the stub when readAuthTypes is absent or throws", () => {
+    const absent = deps();
+    expect(registerCachedAliases(absent.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (absent.registered[0].config as Record<string, unknown>)).toBe(false);
+
+    const throwing = deps({
+      readAuthTypes: () => {
+        throw new SyntaxError("bad auth.json");
+      },
+    });
+    expect(registerCachedAliases(throwing.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (throwing.registered[0].config as Record<string, unknown>)).toBe(false);
+    expect(throwing.warnings).toEqual([]);
   });
 });
 
