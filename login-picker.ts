@@ -433,6 +433,44 @@ async function askNickname(interaction: PromptSession): Promise<string | undefin
 }
 
 // ---------------------------------------------------------------------------
+// §5b. Which session owns the picker (pure)
+// ---------------------------------------------------------------------------
+
+/**
+ * Which session OWNS the picker — one question, asked on every session_start.
+ *
+ * The deps a patched login runs with belong to exactly one session: they
+ * report through its `ui`/`model` and resolve providers through its registry
+ * as a last resort. That makes "who owns the picker" and "whose deps are
+ * installed" the same decision, which is why this is one predicate and not
+ * two — an earlier split (a separate "which ctx do I report through" flag)
+ * left the deps half untestable, since both policies happened to agree.
+ *
+ * The rules, both about a session that dies before the login it enabled:
+ *
+ *   - the FIRST session always takes the picker, whatever its kind: a
+ *     prompt-capable caller may have no UI session at all, and the overwrite
+ *     guard must be alive there too;
+ *   - after that, only a UI session may take it over. A headless session
+ *     (pi-subagents child, `pi -p`, SDK) shares the parent's ModelRuntime but
+ *     ends long before the parent's /login, so letting it own the deps would
+ *     hand the picker a dead ctx.
+ */
+export interface PickerSession {
+  /** pi's `ctx.hasUI`: the session can show dialogs and notifications. */
+  hasUI: boolean;
+}
+
+/** May `candidate` take the picker over (install, or refresh its deps)? */
+export function shouldTakeOverPicker(
+  candidate: PickerSession,
+  alreadyInstalled: boolean,
+): boolean {
+  if (!alreadyInstalled) return true;
+  return candidate.hasUI;
+}
+
+// ---------------------------------------------------------------------------
 // §6. Runtime patch (idempotent)
 // ---------------------------------------------------------------------------
 

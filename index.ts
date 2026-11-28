@@ -60,6 +60,7 @@ import {
   enabledModelsModelRef,
   installLoginPicker,
   isLoginPickerInstalled,
+  shouldTakeOverPicker,
 } from "./login-picker";
 import type { LoginPickerDeps, LoginSuccessInfo } from "./login-picker";
 
@@ -100,11 +101,9 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   let fallbackCursor = 0;
 
   // /login account picker state. The ModelRuntime (and the patch installed on
-  // it) outlives a session and /reload, so the patch cannot close over one
-  // ctx: every callback reads `pickerCtx` at call time and session_start swaps
-  // in the live session's closures.
-  /** Session whose ui / model / registry the login picker reports through. */
-  let pickerCtx: ExtensionContext | undefined;
+  // it) outlives a session and /reload, so the patch cannot be rebuilt per
+  // session: session_start installs the deps of the session that owns it (see
+  // shouldTakeOverPicker), and those deps carry that session's ctx.
   /** Delay before the post-login enabledModels hint (see refreshAliasesAfterLogin). */
   const LOGIN_HINT_DELAY_MS = 750;
 
@@ -191,19 +190,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // will land in, so the answer is reconstructed from session lifecycles.
     const runtime = runtimeOf(ctx);
     if (runtime !== undefined) trackSessionRuntime(runtime);
-    // The picker reports through a session's ui/model, and a headless session
-    // (pi-subagents child, `pi -p`, SDK) shares the parent's ModelRuntime but
-    // dies first. Prefer a UI session; fall back to a headless one only when
-    // this process has none.
-    if (ctx.hasUI || pickerCtx === undefined) pickerCtx = ctx;
     runAliasSync(ctx);
     installLoginPickerIfSupported(ctx);
   });
 
-  // Reset the pre-announce banner on session switch, and drop the picker's
-  // session reference so a finished session is never notified through.
+  // Reset the pre-announce banner on session switch.
   pi.on("session_shutdown", async (event, ctx) => {
-    if (pickerCtx === ctx) pickerCtx = undefined;
     untrackSessionRuntime(event.reason);
     resetEpisodeStatus(ctx, episode, debug);
   });
@@ -309,17 +301,16 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       }
       return;
     }
-    // A headless session must never REPLACE an installed picker's deps: the
-    // deps hold this session's ui/model closures, and they outlive it (a child
-    // session ends long before the parent's /login). The first install is
-    // allowed from any session — `pi login` only has a headless one, and the
-    // provider lookup below no longer depends on a live ctx either way.
-    if (!ctx.hasUI && isLoginPickerInstalled(runtime)) {
+    // A headless session must never TAKE OVER an installed picker: the deps
+    // hold the owning session's ui/model closures, and a child session ends
+    // long before the parent's /login. The first install is allowed from any
+    // session (see shouldTakeOverPicker).
+    if (!shouldTakeOverPicker(ctx, isLoginPickerInstalled(runtime))) {
       log.debug("Headless session: keeping the installed /login account picker");
       return;
     }
     try {
-      const result = installLoginPicker({ runtime, deps: loginPickerDeps(runtime) });
+      const result = installLoginPicker({ runtime, deps: loginPickerDeps(runtime, ctx) });
       log.debug(`Login account picker: ${result}`);
     } catch (err) {
       // A throwing session_start handler must not break session boot; /login
@@ -329,13 +320,14 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   }
 
   /**
-   * Live deps for one call of the patched login. auth.json reads are
-   * KEYS + credential TYPES only (never values), and a missing/unreadable
-   * file degrades to "no slots", i.e. plain pi login.
+   * Live deps for one call of the patched login, bound to the session that
+   * owns the picker. auth.json reads are KEYS + credential TYPES only (never
+   * values), and a missing/unreadable file degrades to "no slots", i.e. plain
+   * pi login.
    */
-  function loginPickerDeps(runtime: unknown): LoginPickerDeps {
+  function loginPickerDeps(runtime: unknown, owner: ExtensionContext): LoginPickerDeps {
     // Providers are resolved through the ModelRuntime captured in the patch
-    // FIRST, then the live session's registry. The runtime outlives every
+    // FIRST, then the owning session's registry. The runtime outlives every
     // session, so the overwrite guard keeps working after the session that
     // installed the picker is gone (a subagent child used to strand it here).
     // "unavailable" is distinct from "not found": a lookup that could not run
@@ -351,7 +343,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
           log.debug(`runtime.getProvider("${providerId}") failed: ${err}`);
         }
       }
-      const registry = pickerCtx?.modelRegistry;
+      const registry = owner.modelRegistry;
       if (!registry || typeof registry.getProvider !== "function") return "unavailable";
       try {
         return registry.getProvider(providerId);
@@ -392,7 +384,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
           log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
         }
       },
-      afterLoginSuccess: (info) => refreshAliasesAfterLogin(info),
+      afterLoginSuccess: (info) => refreshAliasesAfterLogin(info, owner),
       warn: (message) => log.warn(message),
       debug: (message) => log.debug(message),
     };
@@ -462,14 +454,21 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * pi's showStatus replaces the previous status line, so an immediate notify
    * is swallowed within the same tick — verified in the login dialog.
    */
-  function refreshAliasesAfterLogin(info: LoginSuccessInfo): void {
-    const ctx = pickerCtx;
-    if (!ctx) return;
-    const synced = runAliasSync(ctx);
+  function refreshAliasesAfterLogin(info: LoginSuccessInfo, ctx: ExtensionContext): void {
+    // The owning session can already be gone (a login that outlived its
+    // session): reading through a stale ctx throws inside pi's getters, so
+    // both reads are guarded and the cache rewrite keeps its own try/catch.
+    let synced: SyncAliasesResult | undefined;
+    let currentModelId: string | undefined;
+    try {
+      currentModelId = ctx.model?.id;
+      synced = runAliasSync(ctx);
+    } catch (err) {
+      log.debug(`Alias refresh after login could not run: ${err}`);
+    }
     if (info.aliasId === undefined) return;
     const aliasId = info.aliasId;
     const hint = enabledModelsHint(aliasId);
-    const currentModelId = ctx.model?.id;
     const example =
       currentModelId === undefined || currentModelId === ""
         ? ""

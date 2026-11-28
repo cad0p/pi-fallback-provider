@@ -20,6 +20,7 @@ import {
   parseAccountInput,
   parseNicknameInput,
   planLogin,
+  shouldTakeOverPicker,
   usedAccountNumbers,
 } from "./login-picker";
 import type { LoginPickerDeps } from "./login-picker";
@@ -825,6 +826,22 @@ describe("credential hygiene", () => {
 // ---------------------------------------------------------------------------
 // enabledModels hint
 // ---------------------------------------------------------------------------
+
+describe("shouldTakeOverPicker (§5b)", () => {
+  it("lets the first session of any kind take the picker", () => {
+    // A prompt-capable caller may have no UI session at all; the overwrite
+    // guard has to be alive there too.
+    expect(shouldTakeOverPicker({ hasUI: false }, false)).toBe(true);
+    expect(shouldTakeOverPicker({ hasUI: true }, false)).toBe(true);
+  });
+
+  it("hands a live picker to a UI session only", () => {
+    // A pi-subagents child shares the parent runtime but dies first, so its
+    // deps would outlive it and leave the picker reporting to a dead ctx.
+    expect(shouldTakeOverPicker({ hasUI: false }, true)).toBe(false);
+    expect(shouldTakeOverPicker({ hasUI: true }, true)).toBe(true);
+  });
+});
 
 describe("enabledModels hints", () => {
   it("names the account pattern and a concrete model entry", () => {
