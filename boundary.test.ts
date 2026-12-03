@@ -1122,6 +1122,56 @@ describe("createBoundaryHandler — inter-attempt delay", () => {
     expect(stopWatching).toHaveBeenCalledTimes(1);
   });
 
+  it("still switches when the watcher cannot be installed", async () => {
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      watchCancel: () => {
+        throw new Error("install boom");
+      },
+    });
+    const ctx = readyContext();
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    // A throwing install is not an abort: the wait still happened, the switch
+    // still lands.
+    await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toMatchObject({
+      continue: true,
+    });
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(deps.debug).toHaveBeenCalledWith(
+      expect.stringContaining("could not watch for a cancel"),
+    );
+  });
+
+  it("still switches and cleans up when the watcher disposer throws", async () => {
+    const controller = new AbortController();
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      watchCancel: () => () => {
+        throw new Error("dispose boom");
+      },
+    });
+    const ctx = readyContext();
+    ctx.signal = controller.signal;
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toMatchObject({
+      continue: true,
+    });
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    // The host-signal bridge is removed even when the disposer threw.
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(deps.debug).toHaveBeenCalledWith(
+      expect.stringContaining("cancel watcher disposal failed"),
+    );
+  });
+
   it("does not install a watcher when there is nothing to wait for", async () => {
     const watchCancel = vi.fn(() => () => {});
     const deps = makeDeps({

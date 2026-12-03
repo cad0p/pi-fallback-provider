@@ -86,10 +86,11 @@ export interface BoundaryContextLike {
     getAvailable(): Array<{ provider: string; id: string }>;
   };
   /**
-   * Run abort signal where the host provides one. pi 1.1.0 clears the agent
-   * run (`activeRun`) before `agent_before_settle`, so this is `undefined`
-   * there and the inter-attempt wait runs to completion; pi still drops the
-   * continuation afterwards via its own boundary-abort check.
+   * Run abort signal where the host provides one. pi clears the agent run
+   * (`activeRun`) before `agent_before_settle`, so this is `undefined` there
+   * (earendil-works/pi#10928) — the inter-attempt wait is cancelled by
+   * {@link BoundaryDeps.watchCancel} instead. pi still drops the continuation
+   * of an aborted run via its own boundary-abort check.
    */
   signal?: AbortSignal;
   hasUI: boolean;
@@ -534,6 +535,13 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
             cancelled = true;
             wait.abort();
           }) ?? (() => {});
+      } catch (err) {
+        // A host that cannot install its watcher must not lose the switch: a
+        // throwing install is not an abort. The wait still runs, uncancellable.
+        deps.debug(`could not watch for a cancel: ${err}`);
+        stopWatching = () => {};
+      }
+      try {
         await (deps.sleep ?? sleepAbortable)(delayMs, wait.signal);
       } catch (err) {
         // Host abort or user cancel: settle without switching. The failed
@@ -544,7 +552,12 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         clearStatus(ctx, deps.debug);
         return undefined;
       } finally {
-        stopWatching();
+        try {
+          stopWatching();
+        } catch (err) {
+          // A throwing disposer must not skip the switch or the bridge cleanup.
+          deps.debug(`cancel watcher disposal failed: ${err}`);
+        }
         ctx.signal?.removeEventListener("abort", bridgeHostSignal);
       }
       if (cancelled) {

@@ -37,8 +37,9 @@ terminal error
   second cycle waits the base (2s) and each further switch doubles the wait
   (`… → 4s → 8s`, capped at 60s), so a quota window is paced instead of
   hammered at provider speed. Escape stops a waiting switch at once and no
-  model is switched after it; `/fallback-cancel` does the same in modes with
-  no terminal key (RPC, print, subagent children). See
+  model is switched after it; `/fallback-cancel` does the same in sessions with
+  no terminal key (RPC hosts and in-process child sessions — print mode takes
+  one prompt and exits, so a wait there runs to completion). See
   [Configuration](#configuration)
 - **Appends nothing** — the failed attempt is omitted from future model
   context via an append-only `context_edit`; a `continue` message is never
@@ -109,8 +110,11 @@ double-Escape tree/fork when idle — and no model is switched afterwards. The
 key is matched with pi's own parser, so arrow keys, `alt+<key>`, and Kitty
 CSI-u sequences pi would not read as Escape are ignored here too.
 
-Modes without a terminal key use `/fallback-cancel`; it stops the same wait,
-and pi then settles the run. Neither path commits a context edit: the failed
+Sessions without a terminal key can send `/fallback-cancel`; it stops the same
+wait, and pi then settles the run. Print mode (`pi -p`) takes a single prompt
+and exits, so nothing can be injected into a running wait there — keep
+`PI_FALLBACK_MAX_DELAY_MS` low if that matters to your host. Neither path
+commits a context edit: the failed
 attempt stays in the transcript, exactly as it does after a normal Escape
 abort, and pi-ai never replays it — `transformMessages` skips every assistant
 message whose `stopReason` is `error` or `aborted` (`pi-ai`
