@@ -38,8 +38,9 @@ terminal error
   (`… → 4s → 8s`, capped at 60s), so a quota window is paced instead of
   hammered at provider speed. Escape stops a waiting switch at once and no
   model is switched after it; `/fallback-cancel` does the same in sessions with
-  no terminal key (RPC hosts and in-process child sessions — print mode takes
-  one prompt and exits, so a wait there runs to completion). See
+  no terminal key (RPC hosts and in-process child sessions). Print mode runs its
+  prompts serially with no concurrent input channel, so a wait there runs to
+  completion. See
   [Configuration](#configuration)
 - **Appends nothing** — the failed attempt is omitted from future model
   context via an append-only `context_edit`; a `continue` message is never
@@ -112,10 +113,10 @@ CSI-u sequences pi would not read as Escape are ignored here too, as are key
 *release* events (pi drops those before the editor as well).
 
 Sessions without a terminal key can send `/fallback-cancel`; it stops the same
-wait, and pi then settles the run. Print mode (`pi -p`) takes a single prompt
-and exits, so nothing can be injected into a running wait there — keep
-`PI_FALLBACK_MAX_DELAY_MS` low if that matters to your host. Neither path
-commits a context edit: the failed
+wait, and pi then settles the run. Print mode (`pi -p`) takes its prompts
+serially and exposes no concurrent input channel, so nothing can reach a wait
+that is already running — keep `PI_FALLBACK_MAX_DELAY_MS` low if that matters
+to your host. Neither path commits a context edit: the failed
 attempt stays in the transcript, exactly as it does after a normal Escape
 abort, and pi-ai never replays it — `transformMessages` skips every assistant
 message whose `stopReason` is `error` or `aborted` (`pi-ai`

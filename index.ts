@@ -101,8 +101,9 @@ let pickerUnsupportedNotified = false;
  * same way pi drops them before the focused editor.
  *
  * Only the TUI exposes raw terminal input; RPC sessions use
- * `/fallback-cancel`, and print mode (`pi -p`) takes one prompt and exits, so
- * a wait there runs to completion. Returns an unsubscribe function.
+ * `/fallback-cancel`. Print mode runs its prompts serially with no concurrent
+ * input channel, so a wait there runs to completion. Returns an unsubscribe
+ * function.
  */
 export function watchEscapeKey(
   ctx: ExtensionContext,
@@ -279,9 +280,9 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   });
 
   // Escape hatch for sessions with no terminal key to watch (RPC hosts, or
-  // any host that can submit a prompt; print mode is single-shot and cannot
-  // reach a running wait): stop the wait so the run settles now and no model
-  // switch happens after it.
+  // any host that can submit a prompt; print mode runs its prompts serially and
+  // has no concurrent input channel, so it cannot reach a running wait): stop
+  // the wait so the run settles now and no model switch happens after it.
   pi.registerCommand("fallback-cancel", {
     description: "Stop the fallback switch waiting between attempts (same as Escape)",
     handler: async (_args, ctx) => {

@@ -229,10 +229,13 @@ describe("Escape stops the waiting switch (TUI)", () => {
     await tick();
     expect(pi.ui.listeners[0]("\x1b[27;1:3u")).toBeUndefined();
     await tick();
-    expect(pi.switched).toHaveLength(2); // still waiting
+    // Still waiting: a spurious cancel would have returned the handler, and the
+    // disposer runs on every exit path, so this is the sharp signal.
+    expect(pi.ui.unsubscribed).toBe(0);
 
     pi.ui.listeners[0]("\x1b[27u"); // the press
     await expect(pending).resolves.toBeUndefined();
+    expect(pi.ui.unsubscribed).toBe(1);
     expect(pi.switched).toHaveLength(2);
   });
 
