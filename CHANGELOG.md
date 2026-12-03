@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - Clone alias models by spread-and-delete, not an allowlist (closes #35)
 - Account copies keep model names and offer only their own login method (closes #39, closes #40)
 - Escape stops a waiting fallback switch and never switches after it (closes #42)
+- Skip the phase-2 alias sync when a fingerprint of its inputs is unchanged (closes #44)
 
 ### 🚜 Refactor
 
