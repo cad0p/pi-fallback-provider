@@ -108,7 +108,8 @@ watches the key (it never consumes or rewrites terminal input), so pi still
 handles the same Escape — aborting the run, dismissing a dialog, or the
 double-Escape tree/fork when idle — and no model is switched afterwards. The
 key is matched with pi's own parser, so arrow keys, `alt+<key>`, and Kitty
-CSI-u sequences pi would not read as Escape are ignored here too.
+CSI-u sequences pi would not read as Escape are ignored here too, as are key
+*release* events (pi drops those before the editor as well).
 
 Sessions without a terminal key can send `/fallback-cancel`; it stops the same
 wait, and pi then settles the run. Print mode (`pi -p`) takes a single prompt

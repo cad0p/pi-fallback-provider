@@ -221,6 +221,21 @@ describe("Escape stops the waiting switch (TUI)", () => {
     expect(pi.ui.unsubscribed).toBe(1);
   });
 
+  it("ignores a Kitty key *release* for Escape, like pi does", async () => {
+    const { pi, ctx } = harness({ mode: "tui" });
+    await reachWaitingBoundary(pi, ctx);
+
+    const pending = pi.fire(errorEvent(), ctx);
+    await tick();
+    expect(pi.ui.listeners[0]("\x1b[27;1:3u")).toBeUndefined();
+    await tick();
+    expect(pi.switched).toHaveLength(2); // still waiting
+
+    pi.ui.listeners[0]("\x1b[27u"); // the press
+    await expect(pending).resolves.toBeUndefined();
+    expect(pi.switched).toHaveLength(2);
+  });
+
   it("accepts the Kitty encoding of Escape too", async () => {
     const { pi, ctx } = harness({ mode: "tui" });
     await reachWaitingBoundary(pi, ctx);
@@ -315,8 +330,8 @@ describe("watchEscapeKey", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["\x1b[A", "\x1bOP", "\x1ba", "\x1b\r", "a", "\x1b[27;5u"])(
-    "ignores %j (pi would not read it as Escape)",
+  it.each(["\x1b[A", "\x1bOP", "\x1ba", "\x1b\r", "a", "\x1b[27;5u", "\x1b[27;1:3u"])(
+    "ignores %j (pi would not read it as Escape, or drops it)",
     (data) => {
       const recorder = recording();
       const onCancel = vi.fn();

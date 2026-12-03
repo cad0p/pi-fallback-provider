@@ -30,7 +30,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { matchesKey } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 import {
   buildNativeAliasProvider,
@@ -97,10 +97,12 @@ let pickerUnsupportedNotified = false;
  * Keys are matched with pi's own matcher, so a byte stream pi would not read as
  * Escape is ignored here too: arrow keys and other CSI/SS3 sequences,
  * alt+<key>, plain text, and (positively) the Kitty/modifyOtherKeys encodings
- * a modern terminal sends for Escape.
+ * a modern terminal sends for Escape. Key *release* events are skipped, the
+ * same way pi drops them before the focused editor.
  *
- * Only the TUI exposes raw terminal input; RPC/print sessions use
- * `/fallback-cancel` or wait the delay out. Returns an unsubscribe function.
+ * Only the TUI exposes raw terminal input; RPC sessions use
+ * `/fallback-cancel`, and print mode (`pi -p`) takes one prompt and exits, so
+ * a wait there runs to completion. Returns an unsubscribe function.
  */
 export function watchEscapeKey(
   ctx: ExtensionContext,
@@ -114,7 +116,9 @@ export function watchEscapeKey(
   try {
     return subscribe.call(ctx.ui, (data) => {
       try {
-        if (matchesKey(data, "escape")) onCancel();
+        // pi drops key releases before the focused editor; never act on a
+        // release pi would not have handled as Escape.
+        if (matchesKey(data, "escape") && !isKeyRelease(data)) onCancel();
       } catch (err) {
         // A throwing terminal listener would break input for the whole TUI.
         debug(`Escape watcher failed: ${err}`);
@@ -274,9 +278,10 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     },
   });
 
-  // Escape hatch for the modes with no terminal key to watch (RPC, print,
-  // pi-subagents children): stop the wait so the run settles now and no model
-  // switch happens after the abort.
+  // Escape hatch for sessions with no terminal key to watch (RPC hosts, or
+  // any host that can submit a prompt; print mode is single-shot and cannot
+  // reach a running wait): stop the wait so the run settles now and no model
+  // switch happens after it.
   pi.registerCommand("fallback-cancel", {
     description: "Stop the fallback switch waiting between attempts (same as Escape)",
     handler: async (_args, ctx) => {
