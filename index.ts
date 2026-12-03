@@ -32,22 +32,31 @@ import type {
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
 import {
   buildNativeAliasProvider,
+  cachePath,
+  computePhase2Key,
   forgetNativeAlias,
+  isNativeAlias,
   markNativeAlias,
+  PHASE2_RUNTIME_KEY,
+  phase2ClonesPresent,
   readAliasCache,
   readAuthEntryTypes,
   readAuthKeys,
   readModelsJsonSection,
   registerCachedAliases,
+  runKeyedPhase2,
   shouldSkipNativePhase1,
   syncAliases,
   trackSessionRuntime,
   untrackSessionRuntime,
   writeAliasCache,
 } from "./aliases";
-import type { CloneSourceModel, SyncAliasesResult } from "./aliases";
+import type { CloneSourceModel, Phase2KeyDeps, Phase2PresenceDeps, SyncAliasesResult } from "./aliases";
 import {
   buildDelayPolicy,
   createBoundaryHandler,
@@ -86,6 +95,23 @@ const log = {
  * and /fork, and the warning must not repeat on each of them.
  */
 let pickerUnsupportedNotified = false;
+
+/**
+ * Extension package version, a component of the Phase-2 fingerprint: the sync
+ * semantics can change across releases while the runtime survives (/reload
+ * reloads the extension modules into the same runtime), so a key written by
+ * another release must never compare equal. Read once from the package's own
+ * manifest; "unknown" still versions the key, just coarsely.
+ */
+const EXTENSION_VERSION = ((): string => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf-8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && pkg.version !== "") return pkg.version;
+  } catch {
+    // fall through to the coarse constant
+  }
+  return "unknown";
+})();
 
 /**
  * Call `onCancel` when the user presses Escape in the TUI, WITHOUT changing
@@ -248,13 +274,19 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
 
   // Phase 2 (multi-account): live-clone base catalogs into alias
   // providers and rewrite the MODELS-ONLY cache (prunes dead aliases).
+  // Fingerprint-gated: a session_start whose inputs are unchanged since the
+  // last successful sync on this runtime skips the sync entirely — every
+  // in-process child session shares the parent's runtime, and re-registering
+  // the same clones into it costs a quadratic model-snapshot rebuild per
+  // child. /fallback-refresh and the post-login refresh below always run the
+  // full sync.
   pi.on("session_start", async (_event, ctx) => {
     // Track this session's runtime for the per-runtime Phase-1 skip decision
     // (aliases.ts §3c): the factory cannot see the runtime its registrations
     // will land in, so the answer is reconstructed from session lifecycles.
     const runtime = runtimeOf(ctx);
     if (runtime !== undefined) trackSessionRuntime(runtime);
-    runAliasSync(ctx);
+    runAliasSyncKeyed(ctx, runtime);
     installLoginPickerIfSupported(ctx);
   });
 
@@ -308,6 +340,168 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     return typeof runtime === "object" && runtime !== null ? runtime : undefined;
   }
 
+  /**
+   * Provider lookup for the fingerprint/gate: the runtime's own
+   * `getProvider` first (the object the clones live in), then the session
+   * registry's. undefined on a legacy pi build — the legacy fallback paths
+   * in computePhase2Key/phase2ClonesPresent take over there.
+   */
+  function providerLookup(ctx: ExtensionContext, runtime: object | undefined): ((id: string) => Provider | undefined) | undefined {
+    const fromRuntime = (runtime as { getProvider?: unknown } | undefined)?.getProvider;
+    if (typeof fromRuntime === "function") {
+      return (id) => (fromRuntime as (id: string) => Provider | undefined).call(runtime, id);
+    }
+    const fromRegistry = ctx.modelRegistry.getProvider;
+    if (typeof fromRegistry === "function") {
+      return (id) => fromRegistry.call(ctx.modelRegistry, id);
+    }
+    return undefined;
+  }
+
+  /** Live registry models grouped by provider id — the legacy catalog source. */
+  function modelsByProvider(ctx: ExtensionContext): Map<string, CloneSourceModel[]> {
+    const byProvider = new Map<string, CloneSourceModel[]>();
+    for (const m of ctx.modelRegistry.getAll()) {
+      const provider = (m as { provider?: unknown }).provider;
+      if (typeof provider !== "string") continue;
+      const list = byProvider.get(provider) ?? [];
+      list.push(m);
+      byProvider.set(provider, list);
+    }
+    return byProvider;
+  }
+
+  /** Fingerprint deps over the live session: every input re-read per session_start. */
+  function phase2KeyDeps(ctx: ExtensionContext, runtime: object, agentDir: string): Phase2KeyDeps {
+    const getProvider = providerLookup(ctx, runtime);
+    return {
+      readAuthKeys: () => readAuthKeys(agentDir),
+      readAuthTypes: () => readAuthEntryTypes(agentDir),
+      getProviderType: typeof ctx.modelRegistry.getProvider,
+      extensionVersion: EXTENSION_VERSION,
+      readModelsJsonBytes: () => {
+        try {
+          return readFileSync(join(agentDir, "models.json"));
+        } catch {
+          return undefined;
+        }
+      },
+      statCacheFile: () => {
+        try {
+          const st = statSync(cachePath(agentDir), { bigint: true });
+          return { size: st.size, mtimeNs: st.mtimeNs, ino: st.ino };
+        } catch {
+          return undefined;
+        }
+      },
+      ...(getProvider !== undefined ? { getProvider } : {}),
+      getBaseModels: (base) => modelsByProvider(ctx).get(base) ?? [],
+    };
+  }
+
+  /**
+   * Is `aliasId` still pi's NATIVE registration? The registry's
+   * `getRegisteredNativeProvider` first, then the runtime's native-provider
+   * map directly (TS-private, same reach as the runtime field itself).
+   * undefined when neither exists — the gate then fails closed into the
+   * full sync. Needed because pi's legacy `registerProvider(id, config)`
+   * deletes the native entry while `getProvider` keeps resolving the
+   * legacy-composed provider, so a catalog lookup cannot detect the
+   * overwrite of a native clone.
+   */
+  function nativeRegistrationProbe(ctx: ExtensionContext, runtime: object): ((id: string) => boolean) | undefined {
+    const registry = ctx.modelRegistry as unknown as { getRegisteredNativeProvider?: unknown };
+    if (typeof registry.getRegisteredNativeProvider === "function") {
+      return (id) => {
+        try {
+          return (registry.getRegisteredNativeProvider as (id: string) => unknown).call(ctx.modelRegistry, id) !== undefined;
+        } catch {
+          return false;
+        }
+      };
+    }
+    const map = (runtime as { nativeExtensionProviders?: unknown }).nativeExtensionProviders;
+    if (map !== null && typeof map === "object" && typeof (map as { has?: unknown }).has === "function") {
+      return (id) => {
+        try {
+          return (map as { has: (id: string) => boolean }).has(id);
+        } catch {
+          return false;
+        }
+      };
+    }
+    return undefined;
+  }
+
+  /** Clone-presence gate deps: native markers + live registration on this runtime. */
+  function phase2PresenceDeps(ctx: ExtensionContext, runtime: object): Phase2PresenceDeps {
+    const getProvider = providerLookup(ctx, runtime);
+    const isRegisteredNative = nativeRegistrationProbe(ctx, runtime);
+    // Legacy probe state, built lazily and only on a legacy pi (no getProvider):
+    // one scan of the registry catalog shared by every alias id.
+    let legacyProviderIds: Set<string> | undefined;
+    return {
+      ...(getProvider !== undefined ? { getProvider } : {}),
+      ...(isRegisteredNative !== undefined ? { isRegisteredNative } : {}),
+      isNative: (aliasId) => isNativeAlias(runtime, aliasId),
+      hasLegacyRegistration: (aliasId) => {
+        if (legacyProviderIds === undefined) {
+          legacyProviderIds = new Set<string>();
+          try {
+            for (const m of ctx.modelRegistry.getAll()) {
+              const provider = (m as { provider?: unknown }).provider;
+              if (typeof provider === "string") legacyProviderIds.add(provider);
+            }
+          } catch {
+            // an unreadable registry simply finds nothing — presence fails,
+            // which degrades to the full sync
+          }
+        }
+        return legacyProviderIds.has(aliasId);
+      },
+    };
+  }
+
+  /**
+   * session_start Phase-2 entry: fingerprint-gated sync. The key lives on
+   * the runtime object; without a reachable runtime there is nowhere to
+   * store it, so the full sync always runs (today's behavior). Never throws.
+   */
+  function runAliasSyncKeyed(ctx: ExtensionContext, runtime: object | undefined): void {
+    try {
+      if (runtime === undefined) {
+        runAliasSync(ctx);
+        return;
+      }
+      const agentDir = getAgentDir();
+      const keyDeps = phase2KeyDeps(ctx, runtime, agentDir);
+      const presence = phase2PresenceDeps(ctx, runtime);
+      const store = runtime as unknown as Record<symbol, string | undefined>;
+      runKeyedPhase2({
+        computeKey: () => computePhase2Key(keyDeps),
+        clonesPresent: () => {
+          let keys: string[];
+          try {
+            keys = readAuthKeys(agentDir);
+          } catch {
+            return false;
+          }
+          return phase2ClonesPresent(presence, keys);
+        },
+        getStoredKey: () => store[PHASE2_RUNTIME_KEY],
+        setStoredKey: (key) => {
+          store[PHASE2_RUNTIME_KEY] = key;
+        },
+        sync: () => runAliasSync(ctx),
+        debug: (m) => log.debug(m),
+      });
+    } catch (err) {
+      // A throwing session_start handler must not break session boot; the
+      // worst case of a failed gate is the full sync it replaces.
+      log.warn(`Alias sync failed: ${err}`);
+    }
+  }
+
   // Phase-2 body shared by session_start and /fallback-refresh.
   // Post-bind registration takes effect immediately. Never throws — a
   // throwing session_start handler must not break session boot.
@@ -315,14 +509,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     try {
       const agentDir = getAgentDir();
       const runtime = runtimeOf(ctx);
-      const byProvider = new Map<string, CloneSourceModel[]>();
-      for (const m of ctx.modelRegistry.getAll()) {
-        const provider = (m as { provider?: unknown }).provider;
-        if (typeof provider !== "string") continue;
-        const list = byProvider.get(provider) ?? [];
-        list.push(m);
-        byProvider.set(provider, list);
-      }
+      const byProvider = modelsByProvider(ctx);
       // Native alias clones need pi to expose the composed base provider;
       // the native pi.registerProvider(provider) overload landed together
       // with it, so getProvider is the feature detect. Older pi / missing
