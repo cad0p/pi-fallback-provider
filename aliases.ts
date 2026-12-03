@@ -12,7 +12,7 @@
  * suffixes (e.g. `opencode-personal`) are NOT recognized.
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -613,9 +613,52 @@ export function readAliasCache(
 }
 
 /**
+ * JSON with every object key sorted recursively (arrays keep order, undefined
+ * object fields are dropped like JSON.stringify drops them). Two structures
+ * with the same content serialize identically regardless of key insertion
+ * order — the comparison unit for the content-addressed cache write.
+ */
+function canonicalSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalSerialize).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalSerialize(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Sanitize a parsed cache file's `aliases` section exactly like the write
+ * path sanitizes new content. undefined when any entry is malformed — the
+ * caller then treats the file as not comparable and writes.
+ */
+function sanitizeCacheAliases(parsed: unknown): Record<string, AliasCacheEntry> | undefined {
+  if (parsed === null || typeof parsed !== "object") return undefined;
+  const aliases = (parsed as { aliases?: unknown }).aliases;
+  if (aliases === null || typeof aliases !== "object") return undefined;
+  const out: Record<string, AliasCacheEntry> = {};
+  for (const [aliasId, entry] of Object.entries(aliases as Record<string, unknown>)) {
+    if (!isCacheEntry(entry)) return undefined;
+    out[aliasId] = { base: entry.base, account: entry.account, models: entry.models.map(sanitizeModel) };
+  }
+  return out;
+}
+
+/**
  * Write the alias model cache atomically (unique tmp + rename). Models are
  * sanitized through `CLONE_DENYLIST`, so even a caller-passed `apiKey`
  * (or any other secret/extra) never reaches disk.
+ *
+ * Content-addressed: when the existing file already holds the same sanitized
+ * `aliases` (compared canonically, key order and `updatedAt` aside), the write
+ * is SKIPPED entirely. Every session used to rewrite the file with identical
+ * content, churning its mtime in every process — the Phase-2 fingerprint keys
+ * on the file's stat, so a write-on-change file is what lets two processes
+ * sharing one agentDir agree that nothing changed instead of ping-ponging.
+ * Any doubt (missing, corrupt, version mismatch, unreadable) writes, the safe
+ * direction: an extra write only costs one more sync, never a stale cache.
  */
 export function writeAliasCache(
   agentDir: string,
@@ -630,12 +673,22 @@ export function writeAliasCache(
       models: entry.models.map(sanitizeModel),
     };
   }
+  const dest = cachePath(agentDir);
+  const nextJson = canonicalSerialize(sanitized);
+  try {
+    const parsed = JSON.parse(readFileSync(dest, "utf-8")) as Partial<AliasCacheFile>;
+    if (parsed?.version === ALIAS_CACHE_VERSION) {
+      const existing = sanitizeCacheAliases(parsed);
+      if (existing !== undefined && canonicalSerialize(existing) === nextJson) return;
+    }
+  } catch {
+    // Missing/corrupt/unreadable file — fall through and write.
+  }
   const file: AliasCacheFile = {
     version: ALIAS_CACHE_VERSION,
     updatedAt: opts?.now ? opts.now() : new Date().toISOString(),
     aliases: sanitized,
   };
-  const dest = cachePath(agentDir);
   // Unique per writer: every session that loads the extension syncs aliases on
   // session_start (including subagent sessions), so a shared `${dest}.tmp`
   // would let one writer rename the file another is still writing — an ENOENT
@@ -977,6 +1030,274 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
   }
   debug(`Alias sync: ${registered.length} registered, ${skipped.length} skipped`);
   return { registered, skipped, aborted: false };
+}
+
+// ---------------------------------------------------------------------------
+// §7b. Phase-2 fingerprint key — skip the sync when nothing it reads changed
+// ---------------------------------------------------------------------------
+
+/**
+ * Schema version of the fingerprint, one of the key components next to the
+ * extension package version: bump it when the key composition or the sync
+ * semantics change without a version bump (a runtime key written under other
+ * semantics must never compare equal).
+ */
+export const PHASE2_SCHEMA = 1;
+
+/**
+ * Where the last successful sync's key lives: ON the ModelRuntime object it
+ * synced into. A fresh runtime (`/new`, `/resume`, `/fork`, a new process)
+ * holds no key and always syncs once — registrations cannot survive into it,
+ * so neither does the skip. `Symbol.for` so a re-evaluated module (/reload
+ * reloads extension modules while the runtime survives) still reads it.
+ */
+export const PHASE2_RUNTIME_KEY = Symbol.for("pi-fallback-provider.phase2-key");
+
+export interface Phase2KeyDeps {
+  /** auth.json keys (never values). The key is re-read every session_start. */
+  readAuthKeys: () => string[];
+  /** auth.json key → credential type (never values); unreadable → empty map. */
+  readAuthTypes?: () => Record<string, string>;
+  /** `typeof ctx.modelRegistry.getProvider` — separates pi builds (native vs legacy path). */
+  getProviderType: string;
+  /** Extension package version — separates sync semantics across releases. */
+  extensionVersion: string;
+  /** Raw models.json bytes, or undefined when the file is absent/unreadable. */
+  readModelsJsonBytes: () => string | Buffer | undefined;
+  /** Stat of the alias cache file, or undefined when absent/unreadable. */
+  statCacheFile: () => { size: bigint | number; mtimeNs: bigint | number; ino: bigint | number } | undefined;
+  /**
+   * Composed-provider lookup on the target runtime/registry (pi builds with
+   * `getProvider`). Absent on legacy pi: base catalogs are then fingerprinted
+   * from `getBaseModels` instead. Base object IDENTITY is unusable here —
+   * every provider refresh recomposes it — so the fingerprint uses content.
+   */
+  getProvider?: (id: string) => Provider | undefined;
+  /** Legacy-path catalog source (`ctx.modelRegistry.getAll()` grouped by provider). */
+  getBaseModels?: (base: string) => readonly CloneSourceModel[];
+}
+
+/**
+ * Content fingerprint of one base provider: its sorted chat-model ids (+count)
+ * — and the all-models ids when the provider exposes them, since the clone
+ * copies those too — plus `baseUrl` and `api`. Model FIELDS are not hashed:
+ * a remote catalog change that keeps the same ids is the accepted residual
+ * documented in the design (covered by /fallback-refresh or the next id
+ * change). `[base, 0]` marks a base the lookup cannot resolve; a sync that
+ * skips it stores no key anyway, so that state can never freeze the skip.
+ */
+function fingerprintBaseProvider(base: string, deps: Phase2KeyDeps): string {
+  if (deps.getProvider !== undefined) {
+    let provider: Provider | undefined;
+    try {
+      provider = deps.getProvider(base);
+    } catch {
+      provider = undefined;
+    }
+    if (provider === undefined) return JSON.stringify([base, 0]);
+    let ids: string[] = [];
+    try {
+      ids = provider.getModels().map((m) => m.id).sort();
+    } catch {
+      ids = [];
+    }
+    let allIds: string[] = [];
+    try {
+      allIds = provider.getAllModels?.().map((m) => m.id).sort() ?? [];
+    } catch {
+      allIds = [];
+    }
+    // `api` is not in the pi-ai Provider type typed here but a composed
+    // provider may carry it; record whatever string is there.
+    const api = (provider as { api?: unknown }).api;
+    return JSON.stringify([base, 1, ids, ids.length, allIds, provider.baseUrl ?? "", typeof api === "string" ? api : ""]);
+  }
+  // Legacy pi (no composed-provider lookup): the registry catalog is what the
+  // legacy registration clones, so its ids fingerprint the same input.
+  let ids: string[] = [];
+  try {
+    ids = (deps.getBaseModels?.(base) ?? []).map((m) => m.id).sort();
+  } catch {
+    ids = [];
+  }
+  return JSON.stringify([base, 2, ids, ids.length]);
+}
+
+/**
+ * The Phase-2 fingerprint: one sha1 over everything `syncAliases` reads,
+ * such that an equal key PROVES a re-sync would redo exactly what the last
+ * successful sync did. Coverage per input:
+ *
+ *   - auth.json keys + credential types: sorted `key:type` pairs — a new
+ *     alias is a new key, a removed alias a missing one, a login-method
+ *     change a changed type;
+ *   - the target runtime: not in the string at all — the key is STORED on
+ *     the runtime object, so a fresh runtime simply has no key;
+ *   - base composed providers: per base in the sibling groups, the content
+ *     fingerprint above;
+ *   - models.json: sha1 of the raw bytes (or `-` when absent);
+ *   - the alias cache file: `size.mtimeNs.ino` (or `-`) — stable across
+ *     processes because writeAliasCache is content-addressed now;
+ *   - extension code + this schema: version string + PHASE2_SCHEMA;
+ *   - the pi build's native/legacy capability: getProviderType.
+ *
+ * Clone presence is deliberately NOT in the string: it is a gate
+ * (phase2ClonesPresent), because a stably-absent clone must force a full
+ * sync every time, while as a key component it could freeze into the
+ * stored key and never heal. Returns undefined when auth.json cannot be
+ * read at all — never skip when the primary input is unknown.
+ */
+export function computePhase2Key(deps: Phase2KeyDeps): string | undefined {
+  let keys: string[];
+  try {
+    keys = deps.readAuthKeys();
+  } catch {
+    return undefined;
+  }
+  let types: Record<string, string> = {};
+  try {
+    types = deps.readAuthTypes?.() ?? {};
+  } catch {
+    types = {};
+  }
+  const authEntries = keys.map((key) => `${key}:${types[key] ?? ""}`).sort();
+  let modelsJsonPart = "-";
+  try {
+    const bytes = deps.readModelsJsonBytes();
+    if (bytes !== undefined) modelsJsonPart = createHash("sha1").update(bytes).digest("hex");
+  } catch {
+    modelsJsonPart = "-";
+  }
+  let cachePart = "-";
+  try {
+    const st = deps.statCacheFile();
+    if (st !== undefined) cachePart = `${st.size}.${st.mtimeNs}.${st.ino}`;
+  } catch {
+    cachePart = "-";
+  }
+  const bases: string[] = [];
+  for (const base of [...groupSiblings(keys).keys()].sort()) {
+    bases.push(fingerprintBaseProvider(base, deps));
+  }
+  const payload = JSON.stringify([
+    PHASE2_SCHEMA,
+    deps.extensionVersion,
+    deps.getProviderType,
+    authEntries,
+    modelsJsonPart,
+    cachePart,
+    bases,
+  ]);
+  return createHash("sha1").update(payload).digest("hex");
+}
+
+export interface Phase2PresenceDeps {
+  /**
+   * Composed-provider lookup (pi with `getProvider`). When present, every
+   * alias must be a live NATIVE clone: marked by this extension for this
+   * runtime AND still registered — an external `unregisterProvider` or a
+   * legacy overwrite must never survive the gate.
+   */
+  getProvider?: (id: string) => Provider | undefined;
+  isNative?: (aliasId: string) => boolean;
+  /** Legacy-pi presence probe: the alias has models in the registry catalog. */
+  hasLegacyRegistration?: (aliasId: string) => boolean;
+}
+
+/**
+ * Gate for the fingerprint skip: are all the clones auth.json says should
+ * exist actually present on the runtime? Any false forces a full sync even
+ * when the key matches. This covers the mutations the fingerprint cannot
+ * see: an external `unregisterProvider` and a Phase-1 legacy overwrite —
+ * both leave every file input unchanged.
+ */
+export function phase2ClonesPresent(deps: Phase2PresenceDeps, authKeys: readonly string[]): boolean {
+  const ids: string[] = [];
+  for (const group of groupSiblings([...authKeys]).values()) ids.push(...group);
+  for (const aliasId of ids) {
+    if (deps.getProvider !== undefined) {
+      if (deps.isNative?.(aliasId) !== true) return false;
+      let provider: Provider | undefined;
+      try {
+        provider = deps.getProvider(aliasId);
+      } catch {
+        return false;
+      }
+      if (provider === undefined) return false;
+    } else if (deps.hasLegacyRegistration?.(aliasId) !== true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface KeyedPhase2Deps {
+  /** Compute the fingerprint. MUST run before `sync` (see runKeyedPhase2). */
+  computeKey: () => string | undefined;
+  /** Clone-presence gate over current auth.json. */
+  clonesPresent: () => boolean;
+  getStoredKey: () => string | undefined;
+  setStoredKey: (key: string) => void;
+  /** The full sync (syncAliases wired). */
+  sync: () => SyncAliasesResult | undefined;
+  debug?: WarnFn;
+}
+
+export interface KeyedPhase2Outcome {
+  result: SyncAliasesResult | undefined;
+  /** True when the sync was skipped because the stored key matched and the gate passed. */
+  keySkip: boolean;
+}
+
+/**
+ * The session_start Phase-2 entry: skip `syncAliases` entirely when the key
+ * over everything it reads equals the key stored on the runtime after the
+ * last successful sync. The key is computed BEFORE the sync and stored only
+ * after a sync that was not aborted and skipped nothing — so inputs mutating
+ * during the sync (or a partial sync) mismatch next session and re-sync,
+ * while an unchanged world converges to zero registration work per session.
+ * `/fallback-refresh` and the post-login refresh do NOT go through here:
+ * they always run the full sync. Every failure direction is towards syncing,
+ * never towards skipping: an unreadable input or a throwing probe degrades
+ * to the full sync, never to a stale skip.
+ */
+export function runKeyedPhase2(deps: KeyedPhase2Deps): KeyedPhase2Outcome {
+  const debug = deps.debug ?? (() => {});
+  let key: string | undefined;
+  try {
+    key = deps.computeKey();
+  } catch {
+    key = undefined;
+  }
+  let present = false;
+  if (key !== undefined) {
+    try {
+      present = deps.clonesPresent();
+    } catch {
+      present = false;
+    }
+  }
+  if (key !== undefined && present) {
+    let stored: string | undefined;
+    try {
+      stored = deps.getStoredKey();
+    } catch {
+      stored = undefined;
+    }
+    if (stored !== undefined && stored === key) {
+      debug("Phase-2 inputs unchanged since the last successful sync; skipping alias sync");
+      return { result: undefined, keySkip: true };
+    }
+  }
+  const result = deps.sync();
+  if (key !== undefined && result !== undefined && result.aborted === false && result.skipped.length === 0) {
+    try {
+      deps.setStoredKey(key);
+    } catch {
+      // Best effort: losing the key costs one full sync next session.
+    }
+  }
+  return { result, keySkip: false };
 }
 
 // ---------------------------------------------------------------------------
