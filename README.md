@@ -36,17 +36,18 @@ terminal error
   immediate (every account is tried once back-to-back); the first switch of the
   second cycle waits the base (2s) and each further switch doubles the wait
   (`… → 4s → 8s`, capped at 60s), so a quota window is paced instead of
-  hammered at provider speed. pi 1.1.0 exposes no run signal at the settle
-  boundary, so an ESC during a wait stops the re-issue but the current wait
-  completes first (bounded by the cap). See [Configuration](#configuration)
+  hammered at provider speed. Escape stops a waiting switch at once and no
+  model is switched after it; `/fallback-cancel` does the same in modes with
+  no terminal key (RPC, print, subagent children). See
+  [Configuration](#configuration)
 - **Appends nothing** — the failed attempt is omitted from future model
   context via an append-only `context_edit`; a `continue` message is never
   injected
 - **Aborts are not triggers** — `"aborted"` (ESC) turns never start a
   fallback. ESC during pi's retry backoff cancels that retry, but the
-  settlement boundary still switches models; only the re-issue can be dropped
-  by an abort during the boundary itself, and pi commits the context edit
-  before checking that abort
+  settlement boundary still switches models. Pressing Escape again while a
+  switch waits stops that wait, so pi's abort has nothing left to cancel and
+  no model is switched after it
 - **Scoped ordering** — when `enabledModels` is configured, cycles through
   that list in order
 
@@ -98,6 +99,31 @@ or disable it with:
 PI_FALLBACK_DELAY_MS=500 pi
 PI_FALLBACK_DELAY_MS=0 pi
 ```
+
+### Cancelling a wait
+
+While a switch waits between attempts, **Escape** stops it: the extension only
+watches the key (it never consumes or rewrites terminal input), so pi still
+handles the same Escape — aborting the run, dismissing a dialog, or the
+double-Escape tree/fork when idle — and no model is switched afterwards. The
+key is matched with pi's own parser, so arrow keys, `alt+<key>`, and Kitty
+CSI-u sequences pi would not read as Escape are ignored here too.
+
+Modes without a terminal key use `/fallback-cancel`; it stops the same wait,
+and pi then settles the run. Neither path commits a context edit: the failed
+attempt stays in the transcript, exactly as it does after a normal Escape
+abort, and pi-ai never replays it — `transformMessages` skips every assistant
+message whose `stopReason` is `error` or `aborted` (`pi-ai`
+`dist/api/transform-messages.js`), partial content included. The omission draft
+only exists to make the projected tail continuable when the extension asks for
+a continuation.
+
+pi itself exposes no abort signal at this boundary, so the wait cannot be
+cancelled from the extension API
+([earendil-works/pi#10928](https://github.com/earendil-works/pi/issues/10928),
+still open in 1.7.0). Without Escape or `/fallback-cancel`, an RPC or headless
+session waits the delay out; keep `PI_FALLBACK_MAX_DELAY_MS` low if that
+matters to your host.
 
 ## Manual alias refresh
 

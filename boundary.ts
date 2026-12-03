@@ -136,6 +136,19 @@ export interface BoundaryDeps {
   delay: FallbackDelayPolicy;
   /** Injectable abortable sleep for tests; defaults to {@link sleepAbortable}. */
   sleep?(ms: number, signal?: AbortSignal): Promise<void>;
+  /**
+   * Watch for a user request to stop the pending switch — Escape in the TUI,
+   * `/fallback-cancel` anywhere — so the inter-attempt wait stops at once
+   * instead of running to completion.
+   *
+   * pi leaves `ctx.signal` undefined at this boundary (the agent run ended
+   * before `agent_before_settle`; earendil-works/pi#10928), so without this
+   * hook a 60 s backoff is 60 s of an unresponsive Escape. The watcher must
+   * only *observe* the key: the host keeps handling it exactly as before.
+   *
+   * Returns a disposer, called on every exit path.
+   */
+  watchCancel?(ctx: BoundaryContextLike, onCancel: () => void): () => void;
 }
 
 /** Boundary handler return shape: drafts to commit and whether to continue. */
@@ -498,19 +511,45 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     }
 
     // Pace repeated fallbacks: the first full pass over the scoped models is
-    // immediate, then exponential backoff capped by the policy. pi 1.1.0 has no
-    // run signal at this boundary, so the wait completes even when the user
-    // aborts; pi then drops the continuation via its own boundary-abort check
-    // (BoundaryContextLike.signal).
+    // immediate, then exponential backoff capped by the policy. One abort
+    // point covers both ways out of the wait: the host signal when pi provides
+    // one (it does not at this boundary today, earendil-works/pi#10928) and a
+    // user cancel request, so Escape stops the wait instead of the whole
+    // backoff running behind a frozen UI. pi still drops the continuation of an
+    // aborted run via its own boundary-abort check.
     const delayMs = fallbackDelayMs(deps.delay, deps.episode.switches, scoped.length);
     if (delayMs > 0) {
       deps.debug(
         `inter-attempt delay ${delayMs}ms after ${deps.episode.switches} fallback switch(es) (cycle length ${scoped.length})`,
       );
+      const wait = new AbortController();
+      const bridgeHostSignal = (): void => wait.abort();
+      if (ctx.signal?.aborted) wait.abort();
+      else ctx.signal?.addEventListener("abort", bridgeHostSignal, { once: true });
+      let cancelled = false;
+      let stopWatching: () => void = () => {};
       try {
-        await (deps.sleep ?? sleepAbortable)(delayMs, ctx.signal);
+        stopWatching =
+          deps.watchCancel?.(ctx, () => {
+            cancelled = true;
+            wait.abort();
+          }) ?? (() => {});
+        await (deps.sleep ?? sleepAbortable)(delayMs, wait.signal);
       } catch (err) {
-        deps.debug(`inter-attempt delay aborted: ${err}`);
+        // Host abort or user cancel: settle without switching. The failed
+        // attempt stays in context (no draft) exactly like an aborted run.
+        deps.debug(
+          cancelled ? "fallback switch cancelled by the user" : `inter-attempt delay aborted: ${err}`,
+        );
+        clearStatus(ctx, deps.debug);
+        return undefined;
+      } finally {
+        stopWatching();
+        ctx.signal?.removeEventListener("abort", bridgeHostSignal);
+      }
+      if (cancelled) {
+        // Cancelled after the wait had already resolved.
+        deps.debug("fallback switch cancelled by the user");
         clearStatus(ctx, deps.debug);
         return undefined;
       }
