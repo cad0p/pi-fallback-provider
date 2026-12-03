@@ -30,6 +30,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 import {
   buildNativeAliasProvider,
@@ -86,6 +87,51 @@ const log = {
  */
 let pickerUnsupportedNotified = false;
 
+/**
+ * Call `onCancel` when the user presses Escape in the TUI, WITHOUT changing
+ * what Escape does: the listener returns `undefined` (never `{ consume: true }`,
+ * never rewritten data), so pi's own handler still runs afterwards — abort
+ * while streaming, double-escape tree/fork while the editor is empty, or
+ * dismiss whatever dialog has focus.
+ *
+ * Keys are matched with pi's own matcher, so a byte stream pi would not read as
+ * Escape is ignored here too: arrow keys and other CSI/SS3 sequences,
+ * alt+<key>, plain text, and (positively) the Kitty/modifyOtherKeys encodings
+ * a modern terminal sends for Escape. Key *release* events are skipped, the
+ * same way pi drops them before the focused editor.
+ *
+ * Only the TUI exposes raw terminal input; RPC sessions use
+ * `/fallback-cancel`. Print mode runs its prompts serially with no concurrent
+ * input channel, so a wait there runs to completion. Returns an unsubscribe
+ * function.
+ */
+export function watchEscapeKey(
+  ctx: ExtensionContext,
+  onCancel: () => void,
+  debug: (...args: unknown[]) => void,
+): () => void {
+  const noop = (): void => {};
+  if (ctx.mode !== "tui") return noop;
+  const subscribe = ctx.ui?.onTerminalInput;
+  if (typeof subscribe !== "function") return noop;
+  try {
+    return subscribe.call(ctx.ui, (data) => {
+      try {
+        // pi drops key releases before the focused editor; never act on a
+        // release pi would not have handled as Escape.
+        if (matchesKey(data, "escape") && !isKeyRelease(data)) onCancel();
+      } catch (err) {
+        // A throwing terminal listener would break input for the whole TUI.
+        debug(`Escape watcher failed: ${err}`);
+      }
+      return undefined;
+    });
+  } catch (err) {
+    debug(`Could not watch Escape: ${err}`);
+    return noop;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Extension
 // ---------------------------------------------------------------------------
@@ -99,6 +145,13 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // sessions advanced each other's round-robin.
   /** Position cursor in this session's scoped-models array for round-robin. */
   let fallbackCursor = 0;
+
+  /**
+   * Cancel the fallback switch that is currently waiting between attempts, if
+   * any. Set only while a boundary handler sits in its inter-attempt delay, so
+   * `/fallback-cancel` and the TUI Escape watcher share one entry point.
+   */
+  let cancelPendingSwitch: (() => void) | undefined;
 
   // /login account picker state. The ModelRuntime (and the patch installed on
   // it) outlives a session and /reload, so the patch cannot be rebuilt per
@@ -150,6 +203,17 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     debug,
     episode,
     delay: buildDelayPolicy(process.env),
+    // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
+    // wait is cancelled by observing the user's own interrupt instead.
+    watchCancel: (boundaryCtx, onCancel) => {
+      const ctx = boundaryCtx as unknown as ExtensionContext;
+      cancelPendingSwitch = onCancel;
+      const stopWatchingEscape = watchEscapeKey(ctx, onCancel, debug);
+      return () => {
+        stopWatchingEscape();
+        if (cancelPendingSwitch === onCancel) cancelPendingSwitch = undefined;
+      };
+    },
   };
 
   const onBoundary = createBoundaryHandler(boundaryDeps);
@@ -212,6 +276,23 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       } else {
         ctx.ui.notify(`Refreshed ${result.registered.length} alias provider(s).`, "info");
       }
+    },
+  });
+
+  // Escape hatch for sessions with no terminal key to watch (RPC hosts, or
+  // any host that can submit a prompt; print mode runs its prompts serially and
+  // has no concurrent input channel, so it cannot reach a running wait): stop
+  // the wait so the run settles now and no model switch happens after it.
+  pi.registerCommand("fallback-cancel", {
+    description: "Stop the fallback switch waiting between attempts (same as Escape)",
+    handler: async (_args, ctx) => {
+      const cancel = cancelPendingSwitch;
+      if (!cancel) {
+        if (ctx.hasUI) ctx.ui.notify("No fallback switch is waiting.", "info");
+        return;
+      }
+      cancel();
+      if (ctx.hasUI) ctx.ui.notify("Fallback switch cancelled.", "info");
     },
   });
 

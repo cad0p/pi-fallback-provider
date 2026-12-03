@@ -891,7 +891,9 @@ describe("createBoundaryHandler — inter-attempt delay", () => {
 
     const result = await createBoundaryHandler(deps)(event, ctx);
 
-    expect(deps.sleep).toHaveBeenCalledWith(2_000, ctx.signal);
+    // The wait gets its own signal: the host signal (when pi provides one) and
+    // a user cancel both abort it.
+    expect(deps.sleep).toHaveBeenCalledWith(2_000, expect.any(AbortSignal));
     expect(deps.debug).toHaveBeenCalledWith(
       "inter-attempt delay 2000ms after 2 fallback switch(es) (cycle length 2)",
     );
@@ -966,7 +968,7 @@ describe("createBoundaryHandler — inter-attempt delay", () => {
 
     await createBoundaryHandler(deps)(event, ctx);
 
-    expect(deps.sleep).toHaveBeenCalledWith(60_000, ctx.signal);
+    expect(deps.sleep).toHaveBeenCalledWith(60_000, expect.any(AbortSignal));
   });
 
   it("disables the wait when the policy base is zero", async () => {
@@ -1007,6 +1009,186 @@ describe("createBoundaryHandler — inter-attempt delay", () => {
     );
   });
 
+  it("stops the wait on a user cancel request and never switches", async () => {
+    vi.useFakeTimers();
+    try {
+      let cancel: (() => void) | undefined;
+      const stopWatching = vi.fn();
+      const deps = makeDeps({
+        episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+        watchCancel: (_ctx, onCancel) => {
+          cancel = onCancel;
+          return stopWatching;
+        },
+      });
+      const ctx = readyContext();
+      const event = makeEvent({
+        context: { contextEntries: [tailError("e1")], canContinue: false },
+      });
+
+      const pending = createBoundaryHandler(deps)(event, ctx);
+      await vi.advanceTimersByTimeAsync(500); // inside the 2s wait
+      expect(cancel).toBeDefined();
+      cancel?.();
+      await expect(pending).resolves.toBeUndefined();
+
+      expect(deps.setModel).not.toHaveBeenCalled();
+      expect(deps.episode.switches).toBe(2);
+      expect(deps.debug).toHaveBeenCalledWith("fallback switch cancelled by the user");
+      expect(ctx.ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, undefined);
+      expect(stopWatching).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("settles without switching when the cancel lands as the wait resolves", async () => {
+    let finish: (() => void) | undefined;
+    let cancel: (() => void) | undefined;
+    const deps = makeDeps({
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      sleep: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      ),
+      watchCancel: (_ctx, onCancel) => {
+        cancel = onCancel;
+        return () => {};
+      },
+    });
+    const ctx = readyContext();
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    const pending = createBoundaryHandler(deps)(event, ctx);
+    await Promise.resolve(); // reach the wait
+    cancel?.(); // cancel, but the injected sleep ignores the signal
+    finish?.();
+    await expect(pending).resolves.toBeUndefined();
+
+    expect(deps.setModel).not.toHaveBeenCalled();
+  });
+
+  it("hands the boundary ctx to the watcher and disposes it after a switch", async () => {
+    const stopWatching = vi.fn();
+    const watchCancel = vi.fn(() => stopWatching);
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      watchCancel,
+    });
+    const ctx = readyContext();
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toMatchObject({
+      continue: true,
+    });
+
+    expect(watchCancel).toHaveBeenCalledWith(ctx, expect.any(Function));
+    expect(stopWatching).toHaveBeenCalledTimes(1);
+  });
+
+  it("disposes the watcher when the host signal aborts the wait", async () => {
+    const stopWatching = vi.fn();
+    const controller = new AbortController();
+    const deps = makeDeps({
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      sleep: vi.fn(
+        (_ms: number, signal?: AbortSignal) =>
+          new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new DelayAbortedError()), { once: true });
+          }),
+      ),
+      watchCancel: () => stopWatching,
+    });
+    const ctx = readyContext();
+    ctx.signal = controller.signal;
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    const pending = createBoundaryHandler(deps)(event, ctx);
+    await Promise.resolve();
+    controller.abort();
+    await expect(pending).resolves.toBeUndefined();
+
+    expect(deps.setModel).not.toHaveBeenCalled();
+    expect(stopWatching).toHaveBeenCalledTimes(1);
+  });
+
+  it("still switches when the watcher cannot be installed", async () => {
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      watchCancel: () => {
+        throw new Error("install boom");
+      },
+    });
+    const ctx = readyContext();
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    // A throwing install is not an abort: the wait still happened, the switch
+    // still lands.
+    await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toMatchObject({
+      continue: true,
+    });
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(deps.debug).toHaveBeenCalledWith(
+      expect.stringContaining("could not watch for a cancel"),
+    );
+  });
+
+  it("still switches and cleans up when the watcher disposer throws", async () => {
+    const controller = new AbortController();
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      episode: { attempts: 3, firstErrorAt: 0, switches: 2 },
+      watchCancel: () => () => {
+        throw new Error("dispose boom");
+      },
+    });
+    const ctx = readyContext();
+    ctx.signal = controller.signal;
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toMatchObject({
+      continue: true,
+    });
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    // The host-signal bridge is removed even when the disposer threw.
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(deps.debug).toHaveBeenCalledWith(
+      expect.stringContaining("cancel watcher disposal failed"),
+    );
+  });
+
+  it("does not install a watcher when there is nothing to wait for", async () => {
+    const watchCancel = vi.fn(() => () => {});
+    const deps = makeDeps({
+      sleep: vi.fn(async () => {}),
+      watchCancel,
+      episode: { attempts: 2, firstErrorAt: 0, switches: 1 },
+    });
+    const ctx = readyContext();
+    const event = makeEvent({
+      context: { contextEntries: [tailError("e1")], canContinue: false },
+    });
+
+    await createBoundaryHandler(deps)(event, ctx);
+
+    expect(watchCancel).not.toHaveBeenCalled();
+  });
+
   it("still waits when candidates exist but every switch fails", async () => {
     const deps = makeDeps({
       sleep: vi.fn(async () => {}),
@@ -1020,7 +1202,7 @@ describe("createBoundaryHandler — inter-attempt delay", () => {
 
     await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toBeUndefined();
 
-    expect(deps.sleep).toHaveBeenCalledWith(2_000, ctx.signal);
+    expect(deps.sleep).toHaveBeenCalledWith(2_000, expect.any(AbortSignal));
     expect(deps.episode.switches).toBe(2);
   });
 
