@@ -775,7 +775,7 @@ describe("syncAliases (Phase 2)", () => {
   it("clones live models per sibling, skips non-numeric suffixes, writes cache", () => {
     const t = deps();
     const result = syncAliases(t.deps);
-    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
     expect(t.registered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
     const config = t.registered[0].config as { name: string; models: Array<Record<string, unknown>> };
     expect(config.name).toBe("opencode (2)");
@@ -974,7 +974,7 @@ describe("syncAliases native path", () => {
   it("registers native clones (auth identity, retagged+renamed) instead of legacy configs", () => {
     const t = nativeDeps();
     const result = syncAliases(t.deps);
-    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
     expect(t.legacyRegistered).toEqual([]);
     expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
     const provider = t.nativeRegistered[0];
@@ -1047,7 +1047,7 @@ describe("syncAliases native path", () => {
     let baseModelsAsked = false;
     const deps = { ...t.deps, getBaseModels: () => ((baseModelsAsked = true), []) } as SyncAliasesDeps;
     const result = syncAliases(deps);
-    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
     expect(t.legacyRegistered).toEqual([]);
     expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
     expect(baseModelsAsked).toBe(false);
@@ -1064,7 +1064,7 @@ describe("syncAliases native path", () => {
       unregister: (aliasId) => unregistered.push(aliasId),
     });
     const result = syncAliases(t.deps);
-    expect(result).toEqual({ registered: [], skipped: ["opencode-2", "opencode-2-work"], aborted: false });
+    expect(result).toEqual({ registered: [], skipped: ["opencode-2", "opencode-2-work"], aborted: false, cacheWriteFailed: false });
     expect(unregistered).toEqual(["opencode-2", "opencode-2-work"]);
     expect(t.legacyRegistered).toEqual([]);
     expect(t.warnings).toHaveLength(1);

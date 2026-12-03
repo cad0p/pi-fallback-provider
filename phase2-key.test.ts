@@ -13,7 +13,7 @@
  * Nothing outside a temp agent dir is read or written.
  */
 
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -52,7 +52,14 @@ function baseProvider(id: string, catalog: Array<Model<Api>>): Provider {
 }
 
 interface FakeRuntime {
+  /** The composed catalog — what pi's getProvider resolves (natives AND legacy-composed). */
   providers: Map<string, Provider>;
+  /**
+   * pi's nativeExtensionProviders: ONLY native registrations. pi's legacy
+   * `registerProvider(id, config)` deletes the native entry for the id while
+   * the composed catalog keeps resolving it — the overwrite the gate must catch.
+   */
+  nativeProviders: Map<string, Provider>;
   getProvider: (id: string) => Provider | undefined;
   login: (...args: unknown[]) => Promise<unknown>;
 }
@@ -62,6 +69,7 @@ function fakeRuntime(baseCatalogs: Record<string, Array<Model<Api>>>): FakeRunti
   for (const [id, catalog] of Object.entries(baseCatalogs)) providers.set(id, baseProvider(id, catalog));
   return {
     providers,
+    nativeProviders: new Map<string, Provider>(),
     getProvider: (id) => providers.get(id),
     login: async () => ({ type: "api_key" }),
   };
@@ -101,12 +109,15 @@ function fakePi(runtime: FakeRuntime): FakePi {
       registerProvider: (providerOrId: Provider | string, config?: { models?: Array<Model<Api>> }) => {
         if (typeof providerOrId === "string") {
           // Legacy ProviderConfig path: pi composes a provider whose catalog
-          // is the config's models, re-tagged to the alias id.
+          // is the config's models, re-tagged to the alias id — and DELETES
+          // the native registration for the id (model-runtime.js:710).
           const id = providerOrId;
           const models = (config?.models ?? []).map((m) => ({ ...m, provider: id }));
+          runtime.nativeProviders.delete(id);
           runtime.providers.set(id, baseProvider(id, models as Array<Model<Api>>));
           registered.push(id);
         } else {
+          runtime.nativeProviders.set(providerOrId.id, providerOrId);
           runtime.providers.set(providerOrId.id, providerOrId);
           registered.push(providerOrId.id);
         }
@@ -114,6 +125,7 @@ function fakePi(runtime: FakeRuntime): FakePi {
       },
       unregisterProvider: (id: string) => {
         unregistered.push(id);
+        runtime.nativeProviders.delete(id);
         runtime.providers.delete(id);
       },
       registerCommand: (name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
@@ -126,8 +138,10 @@ function fakePi(runtime: FakeRuntime): FakePi {
   return state;
 }
 
-/** The slice of ctx the session_start path touches, cast at the boundary. */
-function fakeCtx(runtime: FakeRuntime): ExtensionContext {
+/** The slice of ctx the session_start path touches, cast at the boundary.
+ * legacy: a pi without getProvider — the legacy registration path. */
+function fakeCtx(runtime: FakeRuntime, opts?: { legacy?: boolean }): ExtensionContext {
+  const legacy = opts?.legacy === true;
   return {
     hasUI: false,
     mode: "print",
@@ -136,8 +150,20 @@ function fakeCtx(runtime: FakeRuntime): ExtensionContext {
     scopedModels: [],
     modelRegistry: {
       runtime,
-      getAll: () => [] as Array<never>,
-      getProvider: (id: string) => runtime.getProvider(id),
+      getAll: () =>
+        [...runtime.providers.values()].flatMap((p) => {
+          try {
+            return p.getModels();
+          } catch {
+            return [];
+          }
+        }),
+      ...(legacy
+        ? {}
+        : {
+            getProvider: (id: string) => runtime.getProvider(id),
+            getRegisteredNativeProvider: (id: string) => runtime.nativeProviders.get(id),
+          }),
       find: () => undefined,
     },
     ui: { notify: () => {} },
@@ -364,6 +390,27 @@ describe("phase-2 fingerprint skip", () => {
     expect(h.runtime.providers.has("anthropic-2")).toBe(true);
   });
 
+  // 7b. A legacy overwrite of the clone — pi's registerProvider(id, config)
+  // deletes the native entry while the composed catalog keeps resolving —
+  // forces the full sync even though the extension's native marker survives.
+  // (Review finding F1: marker + getProvider alone cannot tell the overwrite.)
+  it("re-syncs when a clone is overwritten by a legacy registration", async () => {
+    const h = harness();
+    await converge(h);
+    // An external/Phase-1 legacy registration over the native clone: pi
+    // deletes the native entry but the extension's marker is not pi's to
+    // clear — exactly the state the gate must not skip past.
+    (h.pi.api as { registerProvider: (id: string, config: unknown) => void }).registerProvider("anthropic-2", { models: [] });
+    expect(h.runtime.nativeProviders.has("anthropic-2")).toBe(false);
+    expect(h.runtime.providers.has("anthropic-2")).toBe(true);
+    h.pi.registered.length = 0;
+
+    await sessionStart(h);
+
+    expect(h.pi.registered).toContain("anthropic-2");
+    expect(h.runtime.nativeProviders.has("anthropic-2")).toBe(true);
+  });
+
   // 8. A fresh runtime has no key and always syncs once, identical files or not.
   it("syncs on a fresh runtime even with identical files", async () => {
     const h = harness();
@@ -403,6 +450,32 @@ describe("phase-2 fingerprint skip", () => {
     await sessionStart(h);
     // No key was stored, so the second session syncs again instead of skipping.
     expect(h.pi.registered).toContain("anthropic-2");
+  });
+
+  // 9b. A failed cache write is not a successful sync: no key is stored, so
+  // the write is retried instead of freezing into a permanent skip. (Review
+  // finding: writeCache failure is non-fatal inside syncAliases but must
+  // block key storage.)
+  it("stores no key when the cache write fails, and retries next session", async () => {
+    const h = harness();
+    writeAuth(twoAccountAuth());
+    // Make the agent dir unwritable: the atomic tmp+rename cannot create its
+    // tmp file, so writeAliasCache throws inside the otherwise successful sync.
+    chmodSync(agentDir, 0o555);
+    try {
+      await sessionStart(h);
+      expect(h.pi.registered).toContain("anthropic-2");
+      expect((h.runtime as unknown as Record<symbol, unknown>)[PHASE2_RUNTIME_KEY]).toBeUndefined();
+    } finally {
+      chmodSync(agentDir, 0o755);
+    }
+
+    // Writable again: the very next session re-syncs (no skip) and now the
+    // key lands — proving the failed write did not freeze into a skip.
+    h.pi.registered.length = 0;
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-2");
+    expect((h.runtime as unknown as Record<symbol, unknown>)[PHASE2_RUNTIME_KEY]).toBeTypeOf("string");
   });
 
   // 10. /fallback-refresh and the post-login refresh always run the full sync.
@@ -510,6 +583,58 @@ describe("phase-2 fingerprint skip", () => {
     expect(writes.every((sessionIndex) => sessionIndex <= 2)).toBe(true);
     // Sessions 3..10 all skip (index 2 is runtime1's convergence sync).
     expect(skipLike.slice(3)).toEqual([true, true, true, true, true, true, true]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Legacy pi (no getProvider): the legacy fingerprint/presence paths
+// ---------------------------------------------------------------------------
+
+describe("phase-2 fingerprint skip on a legacy pi", () => {
+  function legacyHarness(): Harness {
+    const models = catalog();
+    const runtime = fakeRuntime({ anthropic: models });
+    // A legacy pi exposes no getProvider anywhere.
+    delete (runtime as Partial<FakeRuntime>).getProvider;
+    const pi = fakePi(runtime);
+    piFallbackProvider(pi.api as never);
+    const ctx = fakeCtx(runtime, { legacy: true });
+    return { runtime, pi, ctx, models };
+  }
+
+  it("skips unchanged sessions and re-syncs on a new alias", async () => {
+    const h = legacyHarness();
+    writeAuth(twoAccountAuth());
+    // First sync registers the legacy config; convergence round follows.
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-2");
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-2");
+    h.pi.registered.length = 0;
+
+    await sessionStart(h);
+    expect(h.pi.registered).toEqual([]);
+
+    writeAuth({
+      ...twoAccountAuth(),
+      "anthropic-3": { type: "api_key", key: "dummy3" },
+    });
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-3");
+  });
+
+  it("re-syncs when a legacy registration disappears from the catalog", async () => {
+    const h = legacyHarness();
+    writeAuth(twoAccountAuth());
+    await sessionStart(h);
+    await sessionStart(h);
+    h.pi.registered.length = 0;
+    // External unregister: the legacy config's models leave the catalog,
+    // so the legacy presence probe fails even though no file input changed.
+    h.runtime.providers.delete("anthropic-2");
+
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-2");
   });
 });
 

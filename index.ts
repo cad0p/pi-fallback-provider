@@ -399,14 +399,50 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     };
   }
 
+  /**
+   * Is `aliasId` still pi's NATIVE registration? The registry's
+   * `getRegisteredNativeProvider` first, then the runtime's native-provider
+   * map directly (TS-private, same reach as the runtime field itself).
+   * undefined when neither exists — the gate then fails closed into the
+   * full sync. Needed because pi's legacy `registerProvider(id, config)`
+   * deletes the native entry while `getProvider` keeps resolving the
+   * legacy-composed provider, so a catalog lookup cannot detect the
+   * overwrite of a native clone.
+   */
+  function nativeRegistrationProbe(ctx: ExtensionContext, runtime: object): ((id: string) => boolean) | undefined {
+    const registry = ctx.modelRegistry as unknown as { getRegisteredNativeProvider?: unknown };
+    if (typeof registry.getRegisteredNativeProvider === "function") {
+      return (id) => {
+        try {
+          return (registry.getRegisteredNativeProvider as (id: string) => unknown).call(ctx.modelRegistry, id) !== undefined;
+        } catch {
+          return false;
+        }
+      };
+    }
+    const map = (runtime as { nativeExtensionProviders?: unknown }).nativeExtensionProviders;
+    if (map !== null && typeof map === "object" && typeof (map as { has?: unknown }).has === "function") {
+      return (id) => {
+        try {
+          return (map as { has: (id: string) => boolean }).has(id);
+        } catch {
+          return false;
+        }
+      };
+    }
+    return undefined;
+  }
+
   /** Clone-presence gate deps: native markers + live registration on this runtime. */
   function phase2PresenceDeps(ctx: ExtensionContext, runtime: object): Phase2PresenceDeps {
     const getProvider = providerLookup(ctx, runtime);
+    const isRegisteredNative = nativeRegistrationProbe(ctx, runtime);
     // Legacy probe state, built lazily and only on a legacy pi (no getProvider):
     // one scan of the registry catalog shared by every alias id.
     let legacyProviderIds: Set<string> | undefined;
     return {
       ...(getProvider !== undefined ? { getProvider } : {}),
+      ...(isRegisteredNative !== undefined ? { isRegisteredNative } : {}),
       isNative: (aliasId) => isNativeAlias(runtime, aliasId),
       hasLegacyRegistration: (aliasId) => {
         if (legacyProviderIds === undefined) {

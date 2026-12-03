@@ -887,6 +887,13 @@ export interface SyncAliasesResult {
   registered: string[];
   skipped: string[];
   aborted: boolean;
+  /**
+   * The cache rewrite failed (it is non-fatal to registration, but it IS a
+   * sync output). The Phase-2 key must not be stored after such a sync: the
+   * failed write leaves the file untouched, so the cache-stat component is
+   * unchanged and the skip would never retry the write.
+   */
+  cacheWriteFailed?: boolean;
 }
 
 /**
@@ -1009,9 +1016,11 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
       }
     }
   }
+  let cacheWriteFailed = false;
   try {
     deps.writeCache(cache);
   } catch (err) {
+    cacheWriteFailed = true;
     warn(`Could not write alias model cache: ${err}`);
   }
   // Release providers whose auth.json slot disappeared. Ids still present in
@@ -1029,7 +1038,7 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
     }
   }
   debug(`Alias sync: ${registered.length} registered, ${skipped.length} skipped`);
-  return { registered, skipped, aborted: false };
+  return { registered, skipped, aborted: false, cacheWriteFailed };
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,11 +1203,21 @@ export function computePhase2Key(deps: Phase2KeyDeps): string | undefined {
 export interface Phase2PresenceDeps {
   /**
    * Composed-provider lookup (pi with `getProvider`). When present, every
-   * alias must be a live NATIVE clone: marked by this extension for this
-   * runtime AND still registered — an external `unregisterProvider` or a
-   * legacy overwrite must never survive the gate.
+   * alias must be a live NATIVE clone — see isRegisteredNative.
    */
   getProvider?: (id: string) => Provider | undefined;
+  /**
+   * Is `aliasId` still registered as a NATIVE provider with pi
+   * (`modelRegistry.getRegisteredNativeProvider` / the runtime's native
+   * provider map)? This is the liveness check that survives the overwrite
+   * case: pi's legacy `registerProvider(id, config)` DELETES the native
+   * entry while `getProvider` keeps returning the legacy-composed provider,
+   * so marker+catalog presence alone cannot tell a live native clone from
+   * the legacy registration that replaced it. When the probe is unavailable
+   * the gate fails — the safe direction (today's full sync).
+   */
+  isRegisteredNative?: (aliasId: string) => boolean;
+  /** This extension's own marker: the clone was registered for THIS runtime. */
   isNative?: (aliasId: string) => boolean;
   /** Legacy-pi presence probe: the alias has models in the registry catalog. */
   hasLegacyRegistration?: (aliasId: string) => boolean;
@@ -1217,6 +1236,7 @@ export function phase2ClonesPresent(deps: Phase2PresenceDeps, authKeys: readonly
   for (const aliasId of ids) {
     if (deps.getProvider !== undefined) {
       if (deps.isNative?.(aliasId) !== true) return false;
+      if (deps.isRegisteredNative?.(aliasId) !== true) return false;
       let provider: Provider | undefined;
       try {
         provider = deps.getProvider(aliasId);
@@ -1290,7 +1310,13 @@ export function runKeyedPhase2(deps: KeyedPhase2Deps): KeyedPhase2Outcome {
     }
   }
   const result = deps.sync();
-  if (key !== undefined && result !== undefined && result.aborted === false && result.skipped.length === 0) {
+  if (
+    key !== undefined &&
+    result !== undefined &&
+    result.aborted === false &&
+    result.skipped.length === 0 &&
+    result.cacheWriteFailed !== true
+  ) {
     try {
       deps.setStoredKey(key);
     } catch {
