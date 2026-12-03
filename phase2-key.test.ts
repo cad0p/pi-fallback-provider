@@ -59,7 +59,7 @@ interface FakeRuntime {
    * `registerProvider(id, config)` deletes the native entry for the id while
    * the composed catalog keeps resolving it — the overwrite the gate must catch.
    */
-  nativeProviders: Map<string, Provider>;
+  nativeExtensionProviders: Map<string, Provider>;
   getProvider: (id: string) => Provider | undefined;
   login: (...args: unknown[]) => Promise<unknown>;
 }
@@ -69,7 +69,7 @@ function fakeRuntime(baseCatalogs: Record<string, Array<Model<Api>>>): FakeRunti
   for (const [id, catalog] of Object.entries(baseCatalogs)) providers.set(id, baseProvider(id, catalog));
   return {
     providers,
-    nativeProviders: new Map<string, Provider>(),
+    nativeExtensionProviders: new Map<string, Provider>(),
     getProvider: (id) => providers.get(id),
     login: async () => ({ type: "api_key" }),
   };
@@ -113,11 +113,11 @@ function fakePi(runtime: FakeRuntime): FakePi {
           // the native registration for the id (model-runtime.js:710).
           const id = providerOrId;
           const models = (config?.models ?? []).map((m) => ({ ...m, provider: id }));
-          runtime.nativeProviders.delete(id);
+          runtime.nativeExtensionProviders.delete(id);
           runtime.providers.set(id, baseProvider(id, models as Array<Model<Api>>));
           registered.push(id);
         } else {
-          runtime.nativeProviders.set(providerOrId.id, providerOrId);
+          runtime.nativeExtensionProviders.set(providerOrId.id, providerOrId);
           runtime.providers.set(providerOrId.id, providerOrId);
           registered.push(providerOrId.id);
         }
@@ -125,7 +125,7 @@ function fakePi(runtime: FakeRuntime): FakePi {
       },
       unregisterProvider: (id: string) => {
         unregistered.push(id);
-        runtime.nativeProviders.delete(id);
+        runtime.nativeExtensionProviders.delete(id);
         runtime.providers.delete(id);
       },
       registerCommand: (name: string, spec: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
@@ -162,7 +162,7 @@ function fakeCtx(runtime: FakeRuntime, opts?: { legacy?: boolean }): ExtensionCo
         ? {}
         : {
             getProvider: (id: string) => runtime.getProvider(id),
-            getRegisteredNativeProvider: (id: string) => runtime.nativeProviders.get(id),
+            getRegisteredNativeProvider: (id: string) => runtime.nativeExtensionProviders.get(id),
           }),
       find: () => undefined,
     },
@@ -401,14 +401,34 @@ describe("phase-2 fingerprint skip", () => {
     // deletes the native entry but the extension's marker is not pi's to
     // clear — exactly the state the gate must not skip past.
     (h.pi.api as { registerProvider: (id: string, config: unknown) => void }).registerProvider("anthropic-2", { models: [] });
-    expect(h.runtime.nativeProviders.has("anthropic-2")).toBe(false);
+    expect(h.runtime.nativeExtensionProviders.has("anthropic-2")).toBe(false);
     expect(h.runtime.providers.has("anthropic-2")).toBe(true);
     h.pi.registered.length = 0;
 
     await sessionStart(h);
 
     expect(h.pi.registered).toContain("anthropic-2");
-    expect(h.runtime.nativeProviders.has("anthropic-2")).toBe(true);
+    expect(h.runtime.nativeExtensionProviders.has("anthropic-2")).toBe(true);
+  });
+
+  // 7c. The probe fallback: a registry without getRegisteredNativeProvider
+  // reaches into the runtime's nativeExtensionProviders map (pi's real
+  // property name) — the overwrite is still caught.
+  it("falls back to the runtime native-provider map when the registry lacks the accessor", async () => {
+    const h = harness();
+    // Strip the typed accessor: the probe must use the runtime map instead.
+    const registry = h.ctx.modelRegistry as unknown as Record<string, unknown>;
+    delete registry.getRegisteredNativeProvider;
+    await converge(h);
+
+    await sessionStart(h);
+    expect(h.pi.registered).toEqual([]);
+
+    // Legacy overwrite: still detected through the map fallback alone.
+    (h.pi.api as { registerProvider: (id: string, config: unknown) => void }).registerProvider("anthropic-2", { models: [] });
+    await sessionStart(h);
+    expect(h.pi.registered).toContain("anthropic-2");
+    expect(h.runtime.nativeExtensionProviders.has("anthropic-2")).toBe(true);
   });
 
   // 8. A fresh runtime has no key and always syncs once, identical files or not.
