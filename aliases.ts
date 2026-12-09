@@ -754,10 +754,13 @@ export interface Phase1Deps {
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
   /**
-   * Report each successful registration with the base provider its config was
-   * built from (the cache entry's `base`, which wins over the parsed id).
-   * index.ts publishes this as the `pi-fallback-provider:aliases` map, so no
-   * consumer has to re-parse alias ids.
+   * Report each alias this function registers — a `register` call that did
+   * not throw — with the base provider its config was built from: the cache
+   * entry's `base`, which wins over the parsed id. "Registered" is the
+   * extension's own registration, not a pi acknowledgement: while the
+   * extension loads, `pi.registerProvider` only queues the config, and pi's
+   * `bindCore` can still reject it. index.ts publishes the report as the
+   * `pi-fallback-provider:aliases` map, so no consumer re-parses alias ids.
    */
   onRegistered?: (aliasId: string, base: string) => void;
   /**
@@ -864,8 +867,10 @@ export interface SyncAliasesDeps {
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
   /**
-   * Report each successful registration with the base provider it clones (the
-   * sibling group's base). index.ts publishes this as the
+   * Report each alias this sync registers — a `register`/`registerNative`
+   * call that did not throw — with the base provider it clones (the sibling
+   * group's base). Like Phase1Deps, this reports the registration the sync
+   * made, nothing more. index.ts publishes it as the
    * `pi-fallback-provider:aliases` map.
    */
   onRegistered?: (aliasId: string, base: string) => void;

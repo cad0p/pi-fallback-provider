@@ -91,14 +91,17 @@ interface FakeRuntime {
   login: (...args: unknown[]) => Promise<unknown>;
 }
 
-function fakeRuntime(bases: Record<string, Array<Model<Api>>>): FakeRuntime {
+function fakeRuntime(
+  bases: Record<string, Array<Model<Api>>>,
+  login: (...args: unknown[]) => Promise<unknown> = async () => ({ type: "api_key" }),
+): FakeRuntime {
   const providers = new Map<string, Provider>();
   for (const [id, catalog] of Object.entries(bases)) providers.set(id, baseProvider(id, catalog));
   return {
     providers,
     nativeExtensionProviders: new Map<string, Provider>(),
     getProvider: (id) => providers.get(id),
-    login: async () => ({ type: "api_key" }),
+    login,
   };
 }
 
@@ -253,8 +256,8 @@ interface Harness {
 }
 
 /** Factory + one base provider (`opencode-go`) with a live catalog. */
-function harness(): Harness {
-  const runtime = fakeRuntime({ "opencode-go": [fakeModel("opencode-go", "deepseek-v4.1-flash")] });
+function harness(opts?: { login?: (...args: unknown[]) => Promise<unknown> }): Harness {
+  const runtime = fakeRuntime({ "opencode-go": [fakeModel("opencode-go", "deepseek-v4.1-flash")] }, opts?.login);
   const bus = fakeBus();
   const pi = fakePi(runtime, bus);
   piFallbackProvider(pi.api as never);
@@ -294,6 +297,23 @@ describe("emission after Phase-1 registration", () => {
     expect(h.bus.emissions).toHaveLength(1);
     expect(h.bus.emissions[0].channel).toBe(ALIASES_EVENT);
     expect(Object.keys(h.bus.emissions[0].data as Record<string, unknown>)).toEqual(["aliases"]);
+  });
+
+  it("keeps publishing an alias Phase 1 skipped because its native clone is live", async () => {
+    writeAuth(["opencode-go", "opencode-go-2"]);
+    writeCachedAliases({ "opencode-go-2": "opencode-go" });
+    const h = harness();
+    // session_start marks the native clone for this runtime and tracks it, so
+    // the next factory run lands in a runtime that already holds the clone.
+    await sessionStart(h);
+
+    // /reload: Phase 1 must NOT re-register its cached config over the live
+    // clone — and the map must still name the alias, which is registered.
+    const second = fakePi(h.runtime, h.bus);
+    piFallbackProvider(second.api as never);
+
+    expect(second.registered).toEqual([]);
+    expect(publishedMaps(h.bus).at(-1)).toEqual({ "opencode-go-2": "opencode-go" });
   });
 
   it("takes the base from the registration, not from re-parsing the alias id", () => {
@@ -392,6 +412,36 @@ describe("login-created account", () => {
       "opencode-go-2": "opencode-go",
       "opencode-go-3": "opencode-go",
     });
+  });
+
+  it("publishes the rollback of a failed login, exactly once without the alias", async () => {
+    writeAuth(["opencode-go", "opencode-go-2"]);
+    writeCachedAliases({ "opencode-go-2": "opencode-go" });
+    const h = harness({
+      login: async () => {
+        throw new Error("Login cancelled");
+      },
+    });
+    await sessionStart(h);
+    const before = publishedMaps(h.bus).length;
+
+    const replies = [ADD_NEW_OPTION_ID, "3", ""];
+    const interaction = {
+      prompt: async (): Promise<string> => {
+        const next = replies.shift();
+        if (next === undefined) throw new Error("scripted interaction ran out of replies");
+        return next;
+      },
+      notify: () => {},
+    };
+    await expect(h.runtime.login("opencode-go", "api_key", interaction)).rejects.toThrow("Login cancelled");
+
+    // The rollback drops the slot this login registered: consumers must stop
+    // resolving a provider pi no longer has.
+    expect(h.pi.unregistered).toContain("opencode-go-3");
+    const after = publishedMaps(h.bus).slice(before);
+    expect(after.filter((map) => !("opencode-go-3" in map))).toHaveLength(1);
+    expect(after.at(-1)).toEqual({ "opencode-go-2": "opencode-go" });
   });
 });
 

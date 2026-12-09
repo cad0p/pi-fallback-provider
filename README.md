@@ -352,7 +352,8 @@ Emitted:
   same-set re-registration publishes nothing;
 - when `/login` creates an account slot mid-session, right away: that
   pre-registration happens before the post-login sync, which would find the
-  alias already mapped and publish nothing;
+  alias already mapped and publish nothing — and again when a failed or
+  cancelled login rolls that slot back;
 - whenever `pi-fallback-provider:aliases:request` arrives (no payload).
 
 `pi.events` keeps no history, so a consumer loaded later subscribes at load

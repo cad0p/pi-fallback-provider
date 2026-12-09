@@ -150,9 +150,13 @@ function recordAliasProvider(aliasId: string, base: string): boolean {
   return true;
 }
 
-/** Record a provider this extension dropped: the map never names a dead alias. */
-function forgetAliasProvider(aliasId: string): void {
-  aliasEventState().bases.delete(aliasId);
+/**
+ * Record a provider this extension dropped: the map never names a dead alias.
+ * Returns whether the map actually changed, symmetric with
+ * `recordAliasProvider`, so a caller that drops outside a sync can publish.
+ */
+function forgetAliasProvider(aliasId: string): boolean {
+  return aliasEventState().bases.delete(aliasId);
 }
 
 /** Publish the map as it stands. Consumers read every payload as the whole state. */
@@ -753,7 +757,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         ),
       unregisterAlias: (aliasId) => {
         try {
-          unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined);
+          // A rolled-back login (failed or cancelled): the slot this call
+          // registered is gone, so publish the map without it — otherwise a
+          // consumer keeps resolving the alias of a provider pi no longer has.
+          if (unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined)) {
+            emitAliasMap(pi.events);
+          }
         } catch (err) {
           log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
         }
@@ -840,11 +849,16 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * session_start re-registers the slot and re-marks it. The published alias
    * map follows the same rule: a provider that may still be live keeps its
    * entry until pi actually dropped it.
+   *
+   * Returns whether the published map dropped the id, so a caller that
+   * unregisters outside a sync (`/login` rollback) can emit; the sync itself
+   * publishes once, through its set-change check in `runAliasSync`.
    */
-  function unregisterAliasNative(aliasId: string, runtime: object | undefined): void {
+  function unregisterAliasNative(aliasId: string, runtime: object | undefined): boolean {
     pi.unregisterProvider(aliasId);
-    forgetAliasProvider(aliasId);
+    const dropped = forgetAliasProvider(aliasId);
     if (runtime !== undefined) forgetNativeAlias(runtime, aliasId);
+    return dropped;
   }
 
   /**
