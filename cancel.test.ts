@@ -65,6 +65,9 @@ function harness(options: { mode: "tui" | "rpc" }): { pi: Harness; ctx: Extensio
     },
     registerProvider: () => {},
     unregisterProvider: () => {},
+    // pi.events: the alias map is published here; this file asserts the
+    // fallback/cancel wiring, not the event contract.
+    events: { emit: () => {}, on: () => () => {} },
     registerCommand: (name: string, command: Command) => {
       commands.set(name, command);
     },

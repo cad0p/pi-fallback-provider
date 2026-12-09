@@ -96,6 +96,83 @@ const log = {
  */
 let pickerUnsupportedNotified = false;
 
+// ---------------------------------------------------------------------------
+// Public event contract: alias provider id -> base provider id
+// ---------------------------------------------------------------------------
+
+/**
+ * Cross-extension contract (README § "Per-model settings on alias models"):
+ * the map of every alias provider this extension has registered to the base
+ * provider it was cloned from. Always the full current map — `{}` when no
+ * alias is registered — never a delta.
+ */
+const ALIASES_EVENT = "pi-fallback-provider:aliases";
+
+/**
+ * Ask for the map now. `pi.events` keeps no history, so a consumer that
+ * loaded after Phase 1 asks instead of waiting for the next re-emission.
+ */
+const ALIASES_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
+
+const ALIAS_EVENT_STATE = Symbol.for("pi-fallback-provider.alias-event-state");
+
+interface AliasEventState {
+  /**
+   * Alias provider id -> base provider id for every alias provider this
+   * PROCESS registered and has not dropped since. Process-wide because the
+   * registrations are: `/reload` re-evaluates this module while the
+   * providers stay registered, and a child session's factory must publish
+   * the whole map, not only the handles it registered itself. Filled where a
+   * registration is made, with the base that config or clone was built
+   * from — never by re-parsing an alias id.
+   */
+  bases: Map<string, string>;
+}
+
+function aliasEventState(): AliasEventState {
+  const store = globalThis as unknown as Record<symbol, AliasEventState | undefined>;
+  const existing = store[ALIAS_EVENT_STATE];
+  if (existing !== undefined) return existing;
+  const created: AliasEventState = { bases: new Map() };
+  store[ALIAS_EVENT_STATE] = created;
+  return created;
+}
+
+/**
+ * Record a registration, against the base its config or clone was built from.
+ * Returns whether the map actually changed, so a caller that registers outside
+ * a sync can publish just then.
+ */
+function recordAliasProvider(aliasId: string, base: string): boolean {
+  const bases = aliasEventState().bases;
+  if (bases.get(aliasId) === base) return false;
+  bases.set(aliasId, base);
+  return true;
+}
+
+/**
+ * Record a provider this extension dropped: the map never names a dead alias.
+ * Returns whether the map actually changed, symmetric with
+ * `recordAliasProvider`, so a caller that drops outside a sync can publish.
+ */
+function forgetAliasProvider(aliasId: string): boolean {
+  return aliasEventState().bases.delete(aliasId);
+}
+
+/** Publish the map as it stands. Consumers read every payload as the whole state. */
+function emitAliasMap(events: ExtensionAPI["events"]): void {
+  events.emit(ALIASES_EVENT, { aliases: Object.fromEntries(aliasEventState().bases) });
+}
+
+/** Order-independent signature: a changed set OR a changed base differs. */
+function aliasMapSignature(): string {
+  const bases = aliasEventState().bases;
+  return [...bases.keys()]
+    .sort()
+    .map((aliasId) => `${aliasId}=${bases.get(aliasId)}`)
+    .join("\n");
+}
+
 /**
  * Extension package version, a component of the Phase-2 fingerprint: the sync
  * semantics can change across releases while the runtime survives (/reload
@@ -165,6 +242,13 @@ export function watchEscapeKey(
 export default function piFallbackProvider(pi: ExtensionAPI) {
   log.debug("Loading extension");
 
+  // Answer `:request` for the alias map: `pi.events` keeps no history, so a
+  // consumer loaded later asks on its own `session_start`. The API object and
+  // its bus subscription are per factory call (pi unsubscribes it on session
+  // replacement and /reload), so this subscribes every time — like any other
+  // extension hook.
+  pi.events.on(ALIASES_REQUEST_EVENT, () => emitAliasMap(pi.events));
+
   // Per-session state. pi caches this module but calls the factory once per session: at
   // startup, on /new, /resume, /fork and /reload, and for every in-process child session
   // (pi-subagents). A module-level cursor was shared by all of them, so concurrent
@@ -204,12 +288,17 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       // /resume, /fork) has none, and Phase 1 must register there — the skip
       // decision is per-runtime in aliases.ts §3c.
       isNative: (aliasId) => shouldSkipNativePhase1(aliasId),
+      onRegistered: recordAliasProvider,
       warn: (m) => log.warn(m),
       debug: (m) => log.debug(m),
     });
   } catch (err) {
     log.warn(`Alias Phase-1 registration failed: ${err}`);
   }
+
+  // Publish what Phase 1 registered: a consumer only ever learns the map from
+  // an emission or from asking, and this is the emission its load misses.
+  emitAliasMap(pi.events);
 
   const debug = (...args: unknown[]) => log.debug(...args);
 
@@ -502,10 +591,23 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     }
   }
 
+  /**
+   * Phase-2 entry shared by session_start, /fallback-refresh and the
+   * post-login refresh: run the sync, then publish the alias map when the
+   * registered set (or a base) changed. A same-set re-registration is not a
+   * change and emits nothing; the fingerprint skip skips both.
+   */
+  function runAliasSync(ctx: ExtensionContext): SyncAliasesResult | undefined {
+    const before = aliasMapSignature();
+    const result = syncAliasProviders(ctx);
+    if (aliasMapSignature() !== before) emitAliasMap(pi.events);
+    return result;
+  }
+
   // Phase-2 body shared by session_start and /fallback-refresh.
   // Post-bind registration takes effect immediately. Never throws — a
   // throwing session_start handler must not break session boot.
-  function runAliasSync(ctx: ExtensionContext): SyncAliasesResult | undefined {
+  function syncAliasProviders(ctx: ExtensionContext): SyncAliasesResult | undefined {
     try {
       const agentDir = getAgentDir();
       const runtime = runtimeOf(ctx);
@@ -530,6 +632,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         unregister: (aliasId: string) => unregisterAliasNative(aliasId, runtime),
         readPreviousAliasIds: () => Object.keys(readAliasCache(agentDir, (m) => log.warn(m))),
         writeCache: (aliases) => writeAliasCache(agentDir, aliases),
+        onRegistered: recordAliasProvider,
         warn: (m) => log.warn(m),
         debug: (m) => log.debug(m),
       });
@@ -654,7 +757,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
         ),
       unregisterAlias: (aliasId) => {
         try {
-          unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined);
+          // A rolled-back login (failed or cancelled): the slot this call
+          // registered is gone, so publish the map without it — otherwise a
+          // consumer keeps resolving the alias of a provider pi no longer has.
+          if (unregisterAliasNative(aliasId, typeof runtime === "object" && runtime !== null ? runtime : undefined)) {
+            emitAliasMap(pi.events);
+          }
         } catch (err) {
           log.warn(`Could not unregister account provider "${aliasId}": ${err}`);
         }
@@ -706,6 +814,11 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // Only the method of the login in progress (#39); the post-login sync
     // re-registers the clone from the type pi actually stored.
     registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId, { authType }), runtime);
+    // pi can resolve the alias from here on, so publish it NOW: the post-login
+    // sync runs with the alias already in the map, its set-change check finds
+    // nothing new, and a consumer would only learn about the account when it
+    // asks.
+    if (recordAliasProvider(aliasId, base)) emitAliasMap(pi.events);
     if (lacksMethod) {
       log.debug(`Re-registered account provider "${aliasId}" for a ${authType} login`);
       return false;
@@ -733,11 +846,19 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
    * cleared marker would let Phase 1 register the cached legacy config over
    * it — the downgrade (and OAuth stub) this marker exists to prevent. A
    * marker that outlives a provider is the benign direction: the next
-   * session_start re-registers the slot and re-marks it.
+   * session_start re-registers the slot and re-marks it. The published alias
+   * map follows the same rule: a provider that may still be live keeps its
+   * entry until pi actually dropped it.
+   *
+   * Returns whether the published map dropped the id, so a caller that
+   * unregisters outside a sync (`/login` rollback) can emit; the sync itself
+   * publishes once, through its set-change check in `runAliasSync`.
    */
-  function unregisterAliasNative(aliasId: string, runtime: object | undefined): void {
+  function unregisterAliasNative(aliasId: string, runtime: object | undefined): boolean {
     pi.unregisterProvider(aliasId);
+    const dropped = forgetAliasProvider(aliasId);
     if (runtime !== undefined) forgetNativeAlias(runtime, aliasId);
+    return dropped;
   }
 
   /**
