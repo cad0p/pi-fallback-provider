@@ -25,6 +25,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import piFallbackProvider from "./index";
 import { untrackSessionRuntime, writeAliasCache } from "./aliases";
+import { ADD_NEW_OPTION_ID } from "./login-picker";
 import type { AliasCacheEntry, AliasModelDef } from "./aliases";
 import { fakeModel } from "./test-fakes";
 
@@ -361,6 +362,40 @@ describe("emission after a Phase-2 sync", () => {
 });
 
 // ---------------------------------------------------------------------------
+// /login: an account created by the picker is a registration outside a sync
+// ---------------------------------------------------------------------------
+
+describe("login-created account", () => {
+  it("publishes the new alias right away, exactly once", async () => {
+    writeAuth(["opencode-go", "opencode-go-2"]);
+    writeCachedAliases({ "opencode-go-2": "opencode-go" });
+    const h = harness();
+    // session_start installs the /login account picker on the runtime.
+    await sessionStart(h);
+    const before = publishedMaps(h.bus).length;
+
+    const replies = [ADD_NEW_OPTION_ID, "3", ""];
+    const interaction = {
+      prompt: async (): Promise<string> => {
+        const next = replies.shift();
+        if (next === undefined) throw new Error("scripted interaction ran out of replies");
+        return next;
+      },
+      notify: () => {},
+    };
+    await h.runtime.login("opencode-go", "api_key", interaction);
+
+    // The post-login sync re-registers what auth.json holds and would see no
+    // change; the emission must come from the registration itself.
+    expect(publishedMaps(h.bus)).toHaveLength(before + 1);
+    expect(publishedMaps(h.bus).at(-1)).toEqual({
+      "opencode-go-2": "opencode-go",
+      "opencode-go-3": "opencode-go",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Catch-up request
 // ---------------------------------------------------------------------------
 
@@ -381,11 +416,13 @@ describe("catch-up request", () => {
     });
   });
 
-  it("binds the request listener once per bus, not once per session", () => {
+  it("subscribes on every factory call, so a session replacement is still answered", () => {
     writeCachedAliases({ "opencode-go-2": "opencode-go" });
     const h = harness();
-    // A second factory call (a /new or child session) must not stack another
-    // listener: one request, one answer.
+    // pi's extension loader unsubscribes the session's bus subscriptions on
+    // session replacement and /reload, so the first factory's listener is
+    // gone: the next factory call has to subscribe again.
+    h.bus.handlers.clear();
     const second = fakePi(h.runtime, h.bus);
     piFallbackProvider(second.api as never);
     const before = publishedMaps(h.bus).length;
@@ -393,6 +430,7 @@ describe("catch-up request", () => {
     h.bus.emit(ALIASES_REQUEST_EVENT, undefined);
 
     expect(publishedMaps(h.bus)).toHaveLength(before + 1);
+    expect(publishedMaps(h.bus).at(-1)).toEqual({ "opencode-go-2": "opencode-go" });
   });
 
   it("publishes the process-wide map, not just this session's registrations", () => {

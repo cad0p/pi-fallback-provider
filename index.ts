@@ -127,22 +127,27 @@ interface AliasEventState {
    * from — never by re-parsing an alias id.
    */
   bases: Map<string, string>;
-  /** The bus a `:request` listener is already bound to (one per bus). */
-  bus: ExtensionAPI["events"] | undefined;
 }
 
 function aliasEventState(): AliasEventState {
   const store = globalThis as unknown as Record<symbol, AliasEventState | undefined>;
   const existing = store[ALIAS_EVENT_STATE];
   if (existing !== undefined) return existing;
-  const created: AliasEventState = { bases: new Map(), bus: undefined };
+  const created: AliasEventState = { bases: new Map() };
   store[ALIAS_EVENT_STATE] = created;
   return created;
 }
 
-/** Record a registration, against the base its config or clone was built from. */
-function recordAliasProvider(aliasId: string, base: string): void {
-  aliasEventState().bases.set(aliasId, base);
+/**
+ * Record a registration, against the base its config or clone was built from.
+ * Returns whether the map actually changed, so a caller that registers outside
+ * a sync can publish just then.
+ */
+function recordAliasProvider(aliasId: string, base: string): boolean {
+  const bases = aliasEventState().bases;
+  if (bases.get(aliasId) === base) return false;
+  bases.set(aliasId, base);
+  return true;
 }
 
 /** Record a provider this extension dropped: the map never names a dead alias. */
@@ -162,17 +167,6 @@ function aliasMapSignature(): string {
     .sort()
     .map((aliasId) => `${aliasId}=${bases.get(aliasId)}`)
     .join("\n");
-}
-
-/**
- * Install the catch-up listener once per bus: `pi.events` has no replay, so a
- * consumer loaded later emits `:request` on its own `session_start`.
- */
-function bindAliasRequests(events: ExtensionAPI["events"]): void {
-  const state = aliasEventState();
-  if (state.bus === events) return;
-  state.bus = events;
-  events.on(ALIASES_REQUEST_EVENT, () => emitAliasMap(events));
 }
 
 /**
@@ -244,9 +238,12 @@ export function watchEscapeKey(
 export default function piFallbackProvider(pi: ExtensionAPI) {
   log.debug("Loading extension");
 
-  // Answer `:request` for the alias map (once per bus, not once per session:
-  // pi calls this factory for every /new, /resume, /fork and child session).
-  bindAliasRequests(pi.events);
+  // Answer `:request` for the alias map: `pi.events` keeps no history, so a
+  // consumer loaded later asks on its own `session_start`. The API object and
+  // its bus subscription are per factory call (pi unsubscribes it on session
+  // replacement and /reload), so this subscribes every time — like any other
+  // extension hook.
+  pi.events.on(ALIASES_REQUEST_EVENT, () => emitAliasMap(pi.events));
 
   // Per-session state. pi caches this module but calls the factory once per session: at
   // startup, on /new, /resume, /fork and /reload, and for every in-process child session
@@ -808,9 +805,11 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // Only the method of the login in progress (#39); the post-login sync
     // re-registers the clone from the type pi actually stored.
     registerAliasNative(buildNativeAliasProvider(baseProvider, aliasId, { authType }), runtime);
-    // pi can resolve the alias from here on, so publish its base now instead
-    // of waiting for the post-login sync.
-    recordAliasProvider(aliasId, base);
+    // pi can resolve the alias from here on, so publish it NOW: the post-login
+    // sync runs with the alias already in the map, its set-change check finds
+    // nothing new, and a consumer would only learn about the account when it
+    // asks.
+    if (recordAliasProvider(aliasId, base)) emitAliasMap(pi.events);
     if (lacksMethod) {
       log.debug(`Re-registered account provider "${aliasId}" for a ${authType} login`);
       return false;

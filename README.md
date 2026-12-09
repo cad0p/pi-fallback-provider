@@ -350,6 +350,9 @@ Emitted:
 - after every **Phase 2** sync that changes the registered set
   (`session_start`, `/fallback-refresh`, the post-login refresh) — a
   same-set re-registration publishes nothing;
+- when `/login` creates an account slot mid-session, right away: that
+  pre-registration happens before the post-login sync, which would find the
+  alias already mapped and publish nothing;
 - whenever `pi-fallback-provider:aliases:request` arrives (no payload).
 
 `pi.events` keeps no history, so a consumer loaded later subscribes at load
