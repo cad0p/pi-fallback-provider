@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - Fallback via settle-boundary context edits (closes #14)
 - Banner episode count and paced fallback switches (closes #21)
 - Several accounts per provider, picked inside pi's /login (closes #37)
+- Publish the alias-to-base map on pi.events (closes #26)
 
 ### 🐛 Bug Fixes
 
