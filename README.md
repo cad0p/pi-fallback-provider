@@ -312,6 +312,67 @@ Limitations (all by design, matching pi's provider composition):
    an alias can only diverge via a counter-`modelOverrides` entry (which
    itself transfers to all clones of that base).
 
+### Per-model settings on alias models
+
+Alias providers register their models under the alias id
+(`opencode-go-2/deepseek-v4.1-flash`), so a setting keyed by
+`provider/modelId` only reaches the provider id it names. Two cases:
+
+- **pi's `compaction.modelOverrides`** — still exact, and **not covered** by
+  this extension. pi builds the lookup key as `${model.provider}/${model.id}`
+  and looks it up verbatim (`settings-manager.js`,
+  `getCompactionTokenSetting`), and the extension API can neither write
+  settings nor hook that lookup (`getSettings()` returns a copy;
+  `session_before_compact` fires after `shouldCompact`). Covering it needs
+  a base-provider link on alias registrations in **pi core**; it stays out of
+  scope here, and this extension never mirrors keys into `settings.json`.
+- **Other extensions** — covered by the event contract below, for any
+  extension that resolves per-model settings the same way (for example
+  pi-tree-navigator's `modelOverrides["<provider>/<modelId>"]`).
+
+#### `pi-fallback-provider:aliases` (public contract)
+
+Event on `pi.events`. Payload:
+
+```json
+{ "aliases": { "opencode-go-2": "opencode-go", "opencode-go-2-work": "opencode-go" } }
+```
+
+`aliases` maps every alias provider id this extension currently has
+registered (account copies included) to the base provider id it clones. Every
+payload is the **full current map** — `{}` when no alias is registered —
+never a delta. Entries are recorded where a registration is made, with the
+base that config or clone was built from.
+
+Emitted:
+
+- after **Phase 1** registers the cached alias providers (extension load);
+- after every **Phase 2** sync that changes the registered set
+  (`session_start`, `/fallback-refresh`, the post-login refresh) — a
+  same-set re-registration publishes nothing;
+- whenever `pi-fallback-provider:aliases:request` arrives (no payload).
+
+`pi.events` keeps no history, so a consumer loaded later subscribes at load
+and asks once on its own `session_start`:
+
+```ts
+const aliasBases = new Map<string, string>();
+pi.events.on("pi-fallback-provider:aliases", (data) => {
+  aliasBases.clear();
+  for (const [aliasId, base] of Object.entries((data as { aliases: Record<string, string> }).aliases)) {
+    aliasBases.set(aliasId, base);
+  }
+});
+pi.on("session_start", () => {
+  pi.events.emit("pi-fallback-provider:aliases:request", undefined);
+});
+```
+
+Lookup rule for consumers: try the exact `provider/modelId` key first; only
+when there is no exact entry **and** the provider is in the alias map, retry
+`<base>/modelId`. An alias-specific key therefore still wins over the base
+one.
+
 ### Compatibility with pi internals
 
 The `/login` account picker wraps `ModelRuntime.login`, reached through

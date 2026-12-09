@@ -754,6 +754,13 @@ export interface Phase1Deps {
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
   /**
+   * Report each successful registration with the base provider its config was
+   * built from (the cache entry's `base`, which wins over the parsed id).
+   * index.ts publishes this as the `pi-fallback-provider:aliases` map, so no
+   * consumer has to re-parse alias ids.
+   */
+  onRegistered?: (aliasId: string, base: string) => void;
+  /**
    * Is `aliasId` already a live native clone in this process? When it is, the
    * cached legacy config is NOT re-registered over it (see §3c).
    */
@@ -832,6 +839,7 @@ export function registerCachedAliases(deps: Phase1Deps): string[] {
     }
     try {
       deps.register(aliasId, config);
+      deps.onRegistered?.(aliasId, base);
       registered.push(aliasId);
     } catch (err) {
       warn(`Failed to register cached alias "${aliasId}": ${err}`);
@@ -855,6 +863,12 @@ export interface SyncAliasesDeps {
   getBaseModels: (base: string) => CloneSourceModel[];
   readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
   register: (aliasId: string, config: AliasProviderConfig) => void;
+  /**
+   * Report each successful registration with the base provider it clones (the
+   * sibling group's base). index.ts publishes this as the
+   * `pi-fallback-provider:aliases` map.
+   */
+  onRegistered?: (aliasId: string, base: string) => void;
   /**
    * Optional native-path deps (pi >= the version exposing them — feature-
    * detected in index.ts). `getBaseProvider` returns the live COMPOSED
@@ -989,6 +1003,7 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
         if (nativeProvider !== undefined && registerNative !== undefined) {
           const provider = buildNativeAliasProvider(nativeProvider, aliasId, { authType: authTypes[aliasId] });
           registerNative(provider);
+          deps.onRegistered?.(aliasId, base);
           registered.push(aliasId);
           // The cache keeps the alias's own models (base names unchanged)
           // so the Phase-1 legacy registration next launch shows the
@@ -1007,6 +1022,7 @@ export function syncAliases(deps: SyncAliasesDeps): SyncAliasesResult {
             deps.readSection(aliasId),
           );
           deps.register(aliasId, config);
+          deps.onRegistered?.(aliasId, base);
           registered.push(aliasId);
           cache[aliasId] = { base, account, models: config.models ?? [] };
         }

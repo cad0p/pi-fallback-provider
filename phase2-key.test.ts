@@ -133,6 +133,7 @@ function fakePi(runtime: FakeRuntime): FakePi {
       },
       setModel: async () => true,
       setThinkingLevel: () => {},
+      events: { emit: () => {}, on: () => () => {} },
     },
   };
   return state;

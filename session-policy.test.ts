@@ -101,6 +101,7 @@ function fakePi(): FakePi {
     registerCommand: () => {},
     setModel: async () => true,
     setThinkingLevel: () => {},
+    events: { emit: () => {}, on: () => () => {} },
   };
   return { handlers, registered, unregistered, failUnregister, api };
 }
