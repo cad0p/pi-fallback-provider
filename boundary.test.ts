@@ -1857,8 +1857,10 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     const file = restFilePath(d);
     writeRestFile(file, { a: Date.UTC(2027, 0, 1), b: Date.UTC(2027, 0, 2) }, () => {});
     const deps = makeDeps({ rests: createRestStore(file, () => {}), now: () => NOW });
+    // The failure that closes this turn names the same date the file holds, so
+    // the message's time is the earliest rest and not a default hour.
     const ctx = makeContext({
-      branch: [errored("quota exceeded")],
+      branch: [errored(QUOTA)],
       scopedModels: scoped(["a/m1", "b/m2"]),
       available: ["a/m1", "b/m2"],
     });
