@@ -123,6 +123,19 @@ describe("reset time parsing", () => {
 
   it("parses a clock time with UTC (Anthropic usage limit)", () => {
     expect(parseResetAt("You've hit your limit · resets 5pm (UTC)", now)).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    // The shape a spent monthly plan really sends (Mistral, 402, 2026-12-22): a
+    // calendar date, a clock and a zone, with no "T" and no "at". An account that
+    // is out until January must rest until January, not for the default hour.
+    expect(
+      parseResetAt(
+        'Mistral API error (402): {"message":"Your plan\'s monthly included Vibe usage is used up · resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going."}',
+        now,
+      ),
+    ).toBe(Date.UTC(2027, 0, 1, 0, 0, 0));
+    expect(parseResetAt("resets at 2027-01-01", now)).toBe(Date.UTC(2027, 0, 1));
+    expect(parseResetAt("resets on 2027-03-05 09:30 UTC", now)).toBe(Date.UTC(2027, 2, 5, 9, 30));
+    // A date already gone names no usable future time.
+    expect(parseResetAt("resets 2020-01-01 00:00 UTC", now)).toBeUndefined();
     expect(parseResetAt("You've hit your limit · resets 5pm (UTC)", Date.UTC(2026, 11, 22, 18, 0, 0))).toBe(
       Date.UTC(2026, 11, 23, 17, 0, 0),
     );
