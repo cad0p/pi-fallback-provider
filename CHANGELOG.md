@@ -35,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - *(release)* Publish the pc archive beside every release (closes #57)
 - *(pack)* Pack-pc.sh refuses an archive that misses a module (closes #59)
 - *(rests)* One rest file per account, ruled by the provider’s own reset (closes #63)
+- *(offline)* The network is nobody's account, and an outage no longer carries the hop delay (closes #65)
 
 ### 🚜 Refactor
 
