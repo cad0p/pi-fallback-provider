@@ -27,12 +27,21 @@ describe("resting accounts", () => {
     expect(isResting({ "anthropic-2": Number.NaN }, "anthropic-2", 100)).toBe(false);
   });
 
-  it("markResting sets a future rest and refuses a past one", () => {
+  it("markResting keeps the later of two times and never shortens a rest", () => {
     const resting: Record<string, number> = {};
     expect(markResting(resting, "anthropic-2", 500, 100)).toBe(true);
     expect(resting["anthropic-2"]).toBe(500);
-    expect(markResting(resting, "anthropic-2", 100, 100)).toBe(false);
-    expect(resting["anthropic-2"]).toBeUndefined();
+    // A dateless limit an hour out must not shorten a monthly quota at 500
+    // (owner review, 2026-12-22).
+    expect(markResting(resting, "anthropic-2", 200, 100)).toBe(true);
+    expect(resting["anthropic-2"]).toBe(500);
+    // A later time wins.
+    expect(markResting(resting, "anthropic-2", 900, 100)).toBe(true);
+    expect(resting["anthropic-2"]).toBe(900);
+    // A time not in the future adds nothing and clears nothing; clearing is
+    // clearResting's own job.
+    expect(markResting(resting, "anthropic-2", 100, 100)).toBe(true);
+    expect(resting["anthropic-2"]).toBe(900);
     expect(markResting(resting, "anthropic-3", 50, 100)).toBe(false);
     expect(resting["anthropic-3"]).toBeUndefined();
     expect(markResting(resting, "anthropic-4", Number.NaN, 100)).toBe(false);

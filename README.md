@@ -513,6 +513,25 @@ If you also run a multi-account router extension, exclude the alias ids
 from its failover (e.g. via its `neverFailoverProviders` setting) so the
 two loops don't fight over the same account slots.
 
+## Shared rests (an account that is out stays out)
+
+When an account fails for a reason another account can fix — a monthly quota, a
+402, a sign-in — the extension rests it until the reset time its own error named
+(never more than 90 days) and writes that rest to disk, so the next session on
+this machine does not ask it again. The rests live in the pi agent directory
+(`$PI_AGENT_DIR`, by default `~/.pi/agent`), one small file per account:
+
+```
+~/.pi/agent/fallback-rests/<account-id>.json
+```
+
+Each file holds `{ "<account id>": <epoch ms when it is back> }`. **To clear a
+rest, delete that account's file** (or the whole `fallback-rests` directory to
+forget them all); nothing else is needed. A missing or unreadable file is simply
+no rest, and a rest ends by itself at its time. A bare rate limit (a 429 or "too
+many requests" with no reset time) is never written there: it only moves the
+current turn to the next account.
+
 ## Differences from existing extensions
 
 | Extension | Approach | Auto on error? | Cycles models? |

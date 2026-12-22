@@ -67,7 +67,7 @@ import {
   resetEpisodeStatus,
 } from "./boundary";
 import type { BoundaryDeps } from "./boundary";
-import { createRestStore, restFilePath } from "./rests";
+import { createRestStore, restsDir } from "./rests";
 import {
   enabledModelsHint,
   enabledModelsModelRef,
@@ -351,7 +351,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // an account one session found out of quota is skipped by the next session
     // too, until the reset its own error named. A file that cannot be read or
     // parsed is no rests and one warning — never a failed start.
-    rests: createRestStore(restFilePath(getAgentDir()), (m) => log.warn(m)),
+    rests: createRestStore(restsDir(getAgentDir()), (m) => log.warn(m)),
     // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
     // wait is cancelled by observing the user's own interrupt instead.
     watchCancel: (boundaryCtx, onCancel) => {

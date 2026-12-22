@@ -45,7 +45,7 @@ import type {
 import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import { scopedEntries, scopedEntry } from "./test-fakes";
-import { createRestStore, restFilePath, writeRestFile } from "./rests";
+import { createRestStore, readRests, restsDir, writeRest } from "./rests";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -1787,45 +1787,51 @@ describe("createBoundaryHandler — the rest every session reads", () => {
   const NOW = Date.UTC(2026, 11, 22, 15, 8, 0);
   const QUOTA =
     'Mistral API error (402): {"message":"Your plan\'s monthly included Vibe usage is used up · resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going."}';
-  const dir = () => mkdtempSync(join(tmpdir(), "fb-rests-"));
-  const errored = (text: string): BranchEntryLike => ({
+  const dir = () => restsDir(mkdtempSync(join(tmpdir(), "fb-rests-")));
+  const errored = (text: string, provider = "a"): BranchEntryLike => ({
     id: "e1",
     type: "message",
-    message: { role: "assistant", stopReason: "error", errorMessage: text },
+    message: { role: "assistant", stopReason: "error", errorMessage: text, provider },
   });
   const event = () =>
     makeEvent({ context: { contextEntries: [tailError("e1")], canContinue: false } });
   const said = (ctx: BoundaryContextLike) =>
     (ctx.ui.notify as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((call) => String(call[0])).join(" | ");
+  const twoAccounts = () =>
+    makeContext({ branch: [errored(QUOTA)], scopedModels: scoped(["a/m1", "b/m2"]), available: ["a/m1", "b/m2"] });
 
   it("rests the account until the date the provider named, and moves to the next one", async () => {
     const d = dir();
-    const deps = makeDeps({ rests: createRestStore(restFilePath(d), () => {}), now: () => NOW });
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+
+    const result = await createBoundaryHandler(deps)(event(), twoAccounts());
+
+    expect(result?.continue).toBe(true);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: Date.UTC(2027, 0, 1) });
+  });
+
+  it("rests the account the erroring message names, not the model the host reports now", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
     const ctx = makeContext({
-      branch: [errored(QUOTA)],
+      branch: [errored(QUOTA, "b")],
       scopedModels: scoped(["a/m1", "b/m2"]),
       available: ["a/m1", "b/m2"],
     });
 
-    const result = await createBoundaryHandler(deps)(event(), ctx);
+    await createBoundaryHandler(deps)(event(), ctx);
 
-    expect(result?.continue).toBe(true);
-    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
-    // The file is the promise: the date the provider named, not an hour.
-    expect(JSON.parse(readFileSync(restFilePath(d), "utf-8"))).toEqual({ a: Date.UTC(2027, 0, 1) });
+    expect(readRests(d, () => {}, NOW)).toEqual({ b: Date.UTC(2027, 0, 1) });
   });
 
   it("the next session on this machine never asks that account again", async () => {
     const d = dir();
-    const file = restFilePath(d);
-    await createBoundaryHandler(makeDeps({ rests: createRestStore(file, () => {}), now: () => NOW }))(event(),
-      makeContext({ branch: [errored(QUOTA)], scopedModels: scoped(["a/m1", "b/m2"]), available: ["a/m1", "b/m2"] }));
+    await createBoundaryHandler(makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW }))(event(), twoAccounts());
 
-    // A second session, its own handler, the same file: it walks the scope from
-    // b/m2 and must not stop on the resting a/m1.
-    const deps = makeDeps({ rests: createRestStore(file, () => {}), now: () => NOW });
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
     const ctx = makeContext({
-      branch: [errored("rate limit exceeded")],
+      branch: [errored("quota exceeded", "b")],
       model: { provider: "b", id: "m2" },
       scopedModels: scoped(["a/m1", "b/m2", "c/m3"]),
       available: ["a/m1", "b/m2", "c/m3"],
@@ -1836,9 +1842,52 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(deps.setModel).not.toHaveBeenCalledWith({ provider: "a", id: "m1" });
   });
 
+  it("a bare 429 switches this turn and writes no shared rest", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("429 Too Many Requests")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(existsSync(d)).toBe(false);
+  });
+
+  it("a 429 with a retry-after rests for exactly that long", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("429 Too Many Requests, retry after 60")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: NOW + 60_000 });
+  });
+
+  it("a stray past date does not hide the reset that is really there", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("usage limit reached (log 2026-12-22); resets in 21 days")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
+  });
+
   it("does not rest an account for a failure no reason covers", async () => {
     const d = dir();
-    const deps = makeDeps({ rests: createRestStore(restFilePath(d), () => {}), now: () => NOW });
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
     const ctx = makeContext({
       branch: [errored("400 Bad Request: bad tools")],
       scopedModels: scoped(["a/m1", "b/m2"]),
@@ -1847,20 +1896,20 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
     await createBoundaryHandler(deps)(event(), ctx);
 
-    // A bad request is not a quota: another account repeats it, and no rest is promised.
-    expect(existsSync(restFilePath(d))).toBe(false);
+    expect(existsSync(d)).toBe(false);
     expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
   });
 
-  it("when every candidate rests it says so, with the date, instead of trying them again", async () => {
+  it("when every candidate rests, the message is worded on the host's clock", async () => {
+    // The rest is ahead of deps.now and behind the wall clock: a message worded
+    // on Date.now() would print today's stamp instead of the real return.
+    const clock = Date.UTC(2020, 0, 1);
     const d = dir();
-    const file = restFilePath(d);
-    writeRestFile(file, { a: Date.UTC(2027, 0, 1), b: Date.UTC(2027, 0, 2) }, () => {});
-    const deps = makeDeps({ rests: createRestStore(file, () => {}), now: () => NOW });
-    // The failure that closes this turn names the same date the file holds, so
-    // the message's time is the earliest rest and not a default hour.
+    writeRest(d, "a", Date.UTC(2020, 5, 1), () => {}, clock);
+    writeRest(d, "b", Date.UTC(2020, 5, 2), () => {}, clock);
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
     const ctx = makeContext({
-      branch: [errored(QUOTA)],
+      branch: [errored("quota exceeded")],
       scopedModels: scoped(["a/m1", "b/m2"]),
       available: ["a/m1", "b/m2"],
     });
@@ -1870,7 +1919,6 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(result).toBeUndefined();
     expect(deps.setModel).not.toHaveBeenCalled();
     expect(said(ctx)).toMatch(/resting/i);
-    expect(said(ctx)).toContain("2027-01-01 00:00 UTC");
+    expect(said(ctx)).toContain("2020-06-01 00:00 UTC");
   });
 });
-

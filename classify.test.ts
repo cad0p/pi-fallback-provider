@@ -2,13 +2,35 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_REST_MS,
+  MAX_REST_MS,
   SIGNED_OUT_REST_MS,
   accountErrorLabel,
   classifyAccountError,
+  isBareRateLimit,
   oneLine,
   parseResetAt,
   restUntilFor,
 } from "./classify";
+
+describe("a rest is bounded, and a bare rate limit rests nothing", () => {
+  const now = Date.UTC(2026, 11, 22, 15, 8, 0);
+
+  it("clamps every rest at 90 days", () => {
+    expect(restUntilFor("resets 9999-01-01 00:00 UTC", "credit", now)).toBe(now + MAX_REST_MS);
+    expect(restUntilFor("", "signed-out", now)).toBeLessThanOrEqual(now + MAX_REST_MS);
+  });
+
+  it("names a bare rate limit, and only that", () => {
+    expect(isBareRateLimit("429 Too Many Requests", now)).toBe(true);
+    expect(isBareRateLimit("rate limit exceeded", now)).toBe(true);
+    expect(isBareRateLimit("429 from the provider, retry after 60", now)).toBe(false);
+    expect(isBareRateLimit("resets 2026-12-23 00:00 UTC", now)).toBe(false);
+    // A 402 or a monthly quota is a promise about the account, not a bare burst.
+    expect(isBareRateLimit("Mistral API error (402): usage is used up", now)).toBe(false);
+    expect(isBareRateLimit("Monthly usage limit reached", now)).toBe(false);
+    expect(isBareRateLimit("", now)).toBe(false);
+  });
+});
 
 describe("classifyAccountError: errors another account can fix", () => {
   it.each([
@@ -136,6 +158,15 @@ describe("reset time parsing", () => {
     expect(parseResetAt("resets on 2027-03-05 09:30 UTC", now)).toBe(Date.UTC(2027, 2, 5, 9, 30));
     // A date already gone names no usable future time.
     expect(parseResetAt("resets 2020-01-01 00:00 UTC", now)).toBeUndefined();
+    // ANCHORED TO "resets" (owner review): a date elsewhere is not a promise.
+    expect(parseResetAt("403 prefix 2027-09-09 rate limit", now)).toBeUndefined();
+    expect(parseResetAt("usage limit reached (log 2026-12-22); resets in 21 days", now))
+      .toBe(now + 21 * 86_400_000);
+    // ... and a stray PAST date must not hide the real, relative reset.
+    expect(parseResetAt("usage limit reached (log 2020-01-01); resets in 21 days", now))
+      .toBe(now + 21 * 86_400_000);
+    // A bare retry-after with no hyphen is seconds too.
+    expect(parseResetAt("429 from the provider, retry after 60", now)).toBe(now + 60_000);
     expect(parseResetAt("You've hit your limit · resets 5pm (UTC)", Date.UTC(2026, 11, 22, 18, 0, 0))).toBe(
       Date.UTC(2026, 11, 23, 17, 0, 0),
     );

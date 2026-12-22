@@ -32,7 +32,7 @@ import {
   sleepAbortable,
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
-import { classifyAccountError, restUntilFor } from "./classify";
+import { classifyAccountError, isBareRateLimit, restUntilFor } from "./classify";
 import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch } from "./settle";
 import { parseAliasId } from "./accounts";
@@ -122,7 +122,7 @@ export interface AgentBeforeSettleEventLike {
 export interface BranchEntryLike {
   id: string;
   type?: string;
-  message?: { role?: string; stopReason?: string; errorMessage?: string };
+  message?: { role?: string; stopReason?: string; errorMessage?: string; provider?: string };
 }
 
 /** Structural view of the extension context used by the handlers. */
@@ -231,13 +231,13 @@ export function findLastErroredAssistantEntryId(
  */
 export function lastErroredAssistantMessage(
   branch: readonly BranchEntryLike[],
-): { id: string; text: string } | undefined {
+): { id: string; text: string; provider?: string } | undefined {
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "message") continue;
     if (entry.message?.role !== "assistant") continue;
     if (entry.message.stopReason !== "error") continue;
-    return { id: entry.id, text: entry.message.errorMessage ?? "" };
+    return { id: entry.id, text: entry.message.errorMessage ?? "", ...(entry.message.provider === undefined ? {} : { provider: entry.message.provider }) };
   }
   return undefined;
 }
@@ -443,15 +443,23 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // on a date must not be asked again in an hour. Only a reason another
       // account can fix rests it — a bad request would repeat everywhere, so it
       // is switched away from without being rested.
-      if (deps.rests && current) {
+      if (deps.rests) {
         const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
-        const category = classifyAccountError(failed?.text);
-        if (category !== null) {
-          const until = restUntilFor(failed?.text, category, now);
-          deps.rests.mark(current.provider, until, now);
-          deps.debug(
-            `resting ${current.provider} until ${new Date(until).toISOString()} (${category})`,
-          );
+        const text = failed?.text ?? "";
+        // The account that failed is the one the ERRORING message names, not
+        // whatever model the host reports now (owner review, 2026-12-22): after a
+        // switch the two differ, and resting the wrong one spares the account
+        // that is really spent.
+        const account = failed?.provider ?? current?.provider;
+        const category = classifyAccountError(text);
+        // A bare rate limit (429 / "too many requests" with no reset time) is no
+        // machine-wide fact: it switches this turn and rests nothing. A 429 WITH
+        // a retry-after is not bare and rests for exactly that long; a 402 or a
+        // monthly usage limit keeps its rest until the date it names.
+        if (category !== null && account !== undefined && !isBareRateLimit(text, now)) {
+          const until = restUntilFor(text, category, now);
+          deps.rests.mark(account, until, now);
+          deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
         }
       }
       restingNow = deps.rests?.read(now) ?? {};
@@ -477,12 +485,13 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       }
       // No candidate because every one is resting is not "no fallback models":
       // it is a wait, with the time the first one is back.
+      const clockNow = deps.now?.() ?? Date.now();
       const back = earliestRestEnd(
         scoped.map((entry) => entry.model.provider),
         restingNow,
-        deps.now?.() ?? Date.now(),
+        clockNow,
       );
-      warn(ctx, deps.debug, back !== undefined ? restingMessage(back, Date.now()) : noCandidateMessage(base, siblings));
+      warn(ctx, deps.debug, back !== undefined ? restingMessage(back, clockNow) : noCandidateMessage(base, siblings));
       return undefined;
     }
 
