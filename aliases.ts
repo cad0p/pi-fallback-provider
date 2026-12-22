@@ -897,6 +897,80 @@ export interface SyncAliasesResult {
 }
 
 /**
+ * Register alias providers from models.json when the alias cache is missing.
+ *
+ * The cache holds the base's MODEL LIST, which Phase 2 reads from the session
+ * registry (`ctx.modelRegistry.getProvider`). At load there is no registry — that
+ * is why the cache exists — so a cold start (a new agent directory, or one whose
+ * cache was removed) registers nothing: pi then drops every alias id from
+ * `enabledModels` ("No models match pattern \"…\""), and the first failed turn has
+ * no account to move to while the person's second account sits in auth.json
+ * unused. The switch starts working only after a restart has written the cache.
+ *
+ * models.json is the one place the factory CAN read a model list from. A base
+ * whose section names its models (the slice's relay writes exactly this) gets its
+ * aliases registered before pi reads the scoped list, so the FIRST turn already
+ * has the second account. A base with no section (pi's own catalog) has no models
+ * to clone here: its aliases still wait for `session_start`, and the boundary now
+ * says that rather than claiming there is no fallback at all.
+ *
+ * Never throws (the factory has no ctx), and registers nothing when there are no
+ * sibling slots or no models to clone.
+ */
+export function registerColdAliases(deps: {
+  readAuthKeys: () => string[];
+  readAuthTypes?: () => Record<string, string>;
+  readSection: (providerId: string) => ModelsJsonProviderSection | undefined;
+  register: (aliasId: string, config: AliasProviderConfig) => void;
+  onRegistered?: (aliasId: string, base: string) => void;
+  isNative?: (aliasId: string) => boolean;
+  warn?: WarnFn;
+  debug?: WarnFn;
+}): string[] {
+  const warn = deps.warn ?? (() => {});
+  const debug = deps.debug ?? (() => {});
+  let siblings: Map<string, string[]>;
+  try {
+    siblings = groupSiblings(deps.readAuthKeys());
+  } catch (err) {
+    debug(`Cold alias registration skipped: auth.json unreadable (${err})`);
+    return [];
+  }
+  const registered: string[] = [];
+  for (const [base, ids] of siblings) {
+    const section = deps.readSection(base);
+    const models = Array.isArray(section?.models) ? (section.models as CloneSourceModel[]) : [];
+    const usable = models.filter((m) => typeof (m as { id?: unknown })?.id === "string" && (m as { id: string }).id !== "");
+    if (usable.length === 0) {
+      debug(`Cold alias registration: models.json names no models for "${base}", its ${ids.length} account(s) register on session_start`);
+      continue;
+    }
+    let authTypes: Record<string, string> = {};
+    try {
+      authTypes = deps.readAuthTypes?.() ?? {};
+    } catch {
+      authTypes = {};
+    }
+    for (const aliasId of ids) {
+      if (deps.isNative?.(aliasId) === true) continue;
+      const parsed = parseAliasId(aliasId);
+      if (!parsed) continue;
+      const config = applyInheritance(buildAliasConfig(aliasId, base, usable), section, deps.readSection(aliasId));
+      if (authTypes[aliasId] === "oauth") config.oauth = buildPhase1OAuthStub(aliasId, config.name ?? aliasId);
+      try {
+        deps.register(aliasId, config);
+        deps.onRegistered?.(aliasId, base);
+        registered.push(aliasId);
+      } catch (err) {
+        warn(`Failed to register cold alias "${aliasId}": ${err}`);
+      }
+    }
+  }
+  if (registered.length > 0) debug(`Cold start: registered ${registered.length} alias provider(s) from models.json`);
+  return registered;
+}
+
+/**
  * Live-clone base catalogs into alias providers (Phase 2).
  *
  * Reads auth.json KEYS only (values are never logged); malformed file →

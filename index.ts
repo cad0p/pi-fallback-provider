@@ -40,6 +40,7 @@ import {
   cachePath,
   computePhase2Key,
   forgetNativeAlias,
+  groupSiblings,
   isNativeAlias,
   markNativeAlias,
   PHASE2_RUNTIME_KEY,
@@ -49,6 +50,7 @@ import {
   readAuthKeys,
   readModelsJsonSection,
   registerCachedAliases,
+  registerColdAliases,
   runKeyedPhase2,
   shouldSkipNativePhase1,
   syncAliases,
@@ -276,7 +278,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // Never throws — a factory failure must not break extension load.
   try {
     const agentDir = getAgentDir();
-    registerCachedAliases({
+    const phase1 = registerCachedAliases({
       readCache: () => readAliasCache(agentDir, (m) => log.warn(m)),
       readAuthKeys: () => readAuthKeys(agentDir),
       readAuthTypes: () => readAuthEntryTypes(agentDir),
@@ -292,6 +294,23 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       warn: (m) => log.warn(m),
       debug: (m) => log.debug(m),
     });
+    // COLD START (no alias cache yet): the cached configs do not exist, so
+    // nothing above registered, and pi is about to drop every alias id from
+    // the scoped list. models.json is the one catalog the factory can read;
+    // where it names the base's models the alias providers exist before the
+    // list is read, so the FIRST failed turn already has another account.
+    if (phase1.length === 0) {
+      registerColdAliases({
+        readAuthKeys: () => readAuthKeys(agentDir),
+        readAuthTypes: () => readAuthEntryTypes(agentDir),
+        readSection: (id) => readModelsJsonSection(agentDir, id, (m) => log.warn(m)),
+        register: (aliasId, config) => pi.registerProvider(aliasId, config),
+        isNative: (aliasId) => shouldSkipNativePhase1(aliasId),
+        onRegistered: recordAliasProvider,
+        warn: (m) => log.warn(m),
+        debug: (m) => log.debug(m),
+      });
+    }
   } catch (err) {
     log.warn(`Alias Phase-1 registration failed: ${err}`);
   }
@@ -317,6 +336,15 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     },
     debug,
     episode,
+    // A failed turn with no candidate should say what is missing: these are
+    // the person's other accounts of the same provider (auth.json slots).
+    siblingAccounts: (base) => {
+      try {
+        return groupSiblings(readAuthKeys(getAgentDir())).get(base) ?? [];
+      } catch {
+        return [];
+      }
+    },
     delay: buildDelayPolicy(process.env),
     // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
     // wait is cancelled by observing the user's own interrupt instead.

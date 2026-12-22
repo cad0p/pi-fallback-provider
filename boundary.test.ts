@@ -9,6 +9,7 @@ import {
   DelayAbortedError,
   MAX_TIMEOUT_MS,
   NO_CANDIDATES_MESSAGE,
+  noCandidateMessage,
   STATUS_KEY,
   buildDelayPolicy,
   candidateOrder,
@@ -1515,7 +1516,10 @@ describe("createBoundaryHandler — bail-outs", () => {
     });
 
     await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toBeUndefined();
-    expect(ctx.ui.notify).toHaveBeenCalledWith(NO_CANDIDATES_MESSAGE, "warning");
+    // THE LINE SAYS WHAT IS MISSING (2026-12-22): the old "No fallback models
+    // available." was said to people who HAD a second account, on a first start.
+    expect(ctx.ui.notify).toHaveBeenCalledWith(noCandidateMessage("a", []), "warning");
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(NO_CANDIDATES_MESSAGE, "warning");
     expect(deps.setModel).not.toHaveBeenCalled();
     expect(deps.debug).toHaveBeenCalledWith("no authenticated fallback candidates");
     expect(ctx.ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, undefined);
@@ -1546,7 +1550,7 @@ describe("createBoundaryHandler — bail-outs", () => {
     });
 
     await expect(createBoundaryHandler(deps)(event, ctx)).resolves.toBeUndefined();
-    expect(ctx.ui.notify).toHaveBeenCalledWith(NO_CANDIDATES_MESSAGE, "warning");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(noCandidateMessage("a", []), "warning");
     expect(ctx.ui.notify).not.toHaveBeenCalledWith(ALL_CANDIDATES_FAILED_MESSAGE, "warning");
     expect(deps.setModel).not.toHaveBeenCalled();
     expect(ctx.ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, undefined);
