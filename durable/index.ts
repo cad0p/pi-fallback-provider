@@ -45,6 +45,7 @@
 
 import { parseAliasId } from "../accounts.ts";
 import {
+  DEFAULT_REST_MS,
   accountErrorLabel,
   classifyAccountError,
   oneLine,
@@ -52,18 +53,27 @@ import {
   type AccountErrorCategory,
 } from "../classify.ts";
 import {
+  buildDelayPolicy,
+  createEpisodeState,
   earliestRestEnd,
   formatDuration,
+  isResting,
   markResting,
-  nextAccount,
+  noteError,
   pruneResting,
+  resetEpisode,
+  type EpisodeState,
+  type FallbackDelayPolicy,
   type RestingUntil,
 } from "../policy.ts";
+import { isTerminalError, runSettleSwitch } from "../settle.ts";
 
 export const NAME = "fallback-accounts";
 export const GENERATION_TASK = "pi.generation";
 export const SWITCH_LINE_KIND = "fallback.account-switch";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
+/** Every account of the row was tried this turn and each one failed. */
+export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
 
 export type ConversationIdLike = string | number;
 
@@ -106,8 +116,17 @@ export type ChatLineData =
       readonly text: string;
       readonly from: string;
       readonly to: string;
-      readonly why: AccountErrorCategory;
+      /** Why the person is told, in the plugin's own words scheme: the three
+       * classified reasons, or "error" for a terminal error none of them names
+       * (the shared rule switches on those too — the CLI's behaviour). */
+      readonly why: AccountErrorCategory | "error";
       readonly detail: string;
+      readonly taskId: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
+      readonly accounts: readonly { readonly account: string; readonly reason: string }[];
       readonly taskId: string;
     }
   | {
@@ -120,7 +139,7 @@ export type ChatLineData =
     };
 
 export type ChatLine = {
-  readonly kind: typeof SWITCH_LINE_KIND | typeof RESTING_LINE_KIND;
+  readonly kind: typeof SWITCH_LINE_KIND | typeof RESTING_LINE_KIND | typeof EXHAUSTED_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -158,6 +177,9 @@ export type AccountsHost = {
   readonly on?: (event: string, handler: (event: RunEndSignal) => unknown) => unknown;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
+  /** The inter-attempt delay between switches (`{ baseMs, maxMs }`); absent is
+   * the shared default, so a slice paces a quota window as the CLI does. */
+  readonly delay?: FallbackDelayPolicy;
 };
 
 export type RunEndSignal = {
@@ -187,10 +209,17 @@ export type ExtensionLike = {
 type CoreState = {
   handled: Set<string>;
   resting: Record<string, number>;
+  /** The consecutive-error episode — the SAME shape the CLI runs: it counts the
+   * errors that fed the fallback and the switches this episode made, which is
+   * what the inter-attempt delay reads. */
+  episode: EpisodeState;
+  /** How long to wait between switches: the policy default (the CLI's own 2 s
+   * growing to 60 s) unless the host states one (host.delay). */
+  delay: FallbackDelayPolicy;
 };
 
-function newState(): CoreState {
-  return { handled: new Set(), resting: {} };
+function newState(delay?: FallbackDelayPolicy): CoreState {
+  return { handled: new Set(), resting: {}, episode: createEpisodeState(), delay: delay ?? buildDelayPolicy({}) };
 }
 
 function log(host: AccountsHost, message: string): void {
@@ -244,9 +273,22 @@ function findGroup(groups: readonly AccountGroup[], provider: string): AccountGr
 }
 
 function orderOf(group: AccountGroup): string[] {
-  const listed = group.order.length > 0 ? group.order : (group.accounts ?? []).map((account) => account.id);
+  return group.order.length > 0
+    ? [...group.order]
+    : (group.accounts ?? []).map((account) => account.id);
+}
+
+/** The accounts the list calls servable right now.
+ *
+ * THE FLAG IS A FACT OF THE MOMENT IT WAS WRITTEN, so it is a PREFERENCE, not a
+ * wall: an account marked unservable is skipped only while another account of
+ * the row can be served, so a stale or wrong false costs one failed try and the
+ * next account — what a wrong true costs — instead of taking the person's whole
+ * row away. (The candidates list asks for these first and the whole order
+ * second.) */
+function servableOf(group: AccountGroup): string[] {
   const servable = new Map((group.accounts ?? []).map((account) => [account.id, account.servable]));
-  return listed.filter((id) => servable.get(id) !== false);
+  return orderOf(group).filter((id) => servable.get(id) !== false);
 }
 
 function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknown> | undefined {
@@ -255,6 +297,38 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
   if (message === null || typeof message !== "object") return undefined;
   const record = message as Record<string, unknown>;
   return record.role === "assistant" ? record : undefined;
+}
+
+/**
+ * The accounts this turn has already tried, and why each failed: every assistant
+ * message after the person's own last message, in order. The journal is the
+ * record, so a restart, a recovery scan or a second event reads the same list —
+ * no host has to keep it.
+ */
+async function turnAttempts(
+  conversation: ConversationHost,
+): Promise<{ attempts: Array<{ account: string; reason: string }>; closed: boolean }> {
+  const page = await conversation.entries({ order: "descending" }, 50);
+  const items = Array.isArray(page?.items) ? page.items : [];
+  const out: Array<{ account: string; reason: string }> = [];
+  let closed = false;
+  for (const entry of items) {
+    // A person's turn is the boundary: what came before it is another turn.
+    if (entry.kind === "pi.user") break;
+    // A closing line already told this turn's story (every account tried, or
+    // every account resting): the turn is spent, and another event must not
+    // tell the person the same thing again.
+    if (entry.kind === EXHAUSTED_LINE_KIND || entry.kind === RESTING_LINE_KIND) {
+      closed = true;
+      break;
+    }
+    const message = assistantMessageOf(entry);
+    if (!message) continue;
+    const account = typeof message.provider === "string" ? message.provider : "";
+    if (account === "") continue;
+    out.push({ account, reason: typeof message.errorMessage === "string" ? message.errorMessage : "" });
+  }
+  return { attempts: out.reverse(), closed };
 }
 
 async function latestAssistantEntry(conversation: ConversationHost): Promise<EntryLike | undefined> {
@@ -303,10 +377,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   const now = typeof host.now === "function" ? host.now() : Date.now();
 
   if (signal.kind === "answered") {
+    // A run that answered closes the episode (the CLI clears it at turn_end and
+    // at settle), so the next failure starts counting from one again.
+    resetEpisode(state.episode);
     await clearRestFor(host, state, conversation, now);
     return;
   }
-  if (signal.reason !== "model_error") return;
+  // The shared rule decides what counts (settle.ts): any error the harness
+  // settled on, never a person's stop.
+  if (!isTerminalError({ kind: "unanswered", reason: signal.reason })) return;
 
   let live: LiveLike | undefined;
   try {
@@ -352,8 +431,11 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     signal.detail ||
     live.runFailure.detail ||
     "";
+  // WHETHER to switch is settle.ts's rule (isTerminalError), never classify's:
+  // classify only says WHY in the chat line and reads a reset time out of the
+  // text, so an error it does not name still moves the run to the next account
+  // and is told as "a provider error".
   const category = classifyAccountError(errorText);
-  if (!category) return;
 
   let groups: readonly AccountGroup[] = [];
   try {
@@ -370,16 +452,81 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
 
   state.handled.add(key);
 
+  // The episode this failure belongs to: the CLI counts an errored turn here,
+  // which is what paces the switches (settle.ts) and gives a person the count.
+  noteError(state.episode, now);
+
   const resting = await loadResting(host, state, now);
-  const until = restUntilFor(errorText, category, now);
+  // A classified failure rests until the reset the provider named (or the
+  // reason's own default); one nothing names rests the plain default, so a
+  // repeated error cannot pull the run back to the same account on the next
+  // turn.
+  const until = category ? restUntilFor(errorText, category, now) : now + DEFAULT_REST_MS;
   markResting(resting, from, until, now);
   await saveResting(host, state, resting);
 
   const order = orderOf(group);
-  const next = nextAccount(order, from, { resting, now });
+  const servable = servableOf(group);
+  // ONE TURN TRIES EACH ACCOUNT ONCE (settle.ts's `tried`, fed from the journal):
+  // an error every account repeats — a bad request — ends after one round
+  // instead of cycling providers forever.
+  let attempts: Array<{ account: string; reason: string }> = [];
+  let closed = false;
+  try {
+    const turn = await turnAttempts(conversation);
+    attempts = turn.attempts;
+    closed = turn.closed;
+  } catch (error) {
+    log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
+  }
+  const tried = new Set(attempts.map((attempt) => attempt.account));
+  tried.add(from);
+  // A turn that has already been closed out is spent: the person was told once,
+  // and no further failure of it switches or tells again.
+  if (closed) return;
+  // The candidates: every other account that is not resting and not tried yet,
+  // servable ones first (a stale "not servable" then costs one try, never the
+  // only account).
+  const eligible = order.filter((id) => id !== from && !isResting(resting, id, now));
+  const candidates = [
+    ...eligible.filter((id) => servable.includes(id)),
+    ...eligible.filter((id) => !servable.includes(id)),
+  ];
   const detail = oneLine(errorText, 140);
 
-  if (next === undefined) {
+  // Every account of the row has been tried this turn and each one failed: ONE
+  // closing line names them and why, and nothing is continued. This is the
+  // unclassified case (a bad request, a context overflow): the error is not a
+  // reason any account can fix, and no reset time is coming, so the person is
+  // told what each account said. A CLASSIFIED failure is the resting line's
+  // business below — a limit's reset time is what a person needs there.
+  // classifyAccountError answers null (never undefined) when nothing names the
+  // error, so this is the null test: an unclassified repeat ends the turn.
+  if (category === null && order.length > 0 && order.every((id) => tried.has(id))) {
+    const reasons = [...attempts];
+    if (!reasons.some((attempt) => attempt.account === from)) reasons.push({ account: from, reason: errorText });
+    const named = order.map((id) => ({
+      account: id,
+      reason: oneLine(reasons.find((attempt) => attempt.account === id)?.reason || "no reason was reported", 90),
+    }));
+    const text = `Every ${group.base} account failed this turn: ${named
+      .map((entry) => `${entry.account} (${entry.reason})`)
+      .join("; ")}.`;
+    const line: ChatLine = {
+      kind: EXHAUSTED_LINE_KIND,
+      requestId: `fallback-exhausted:${taskId}`,
+      text,
+      data: { text, base: group.base, accounts: named, taskId },
+    };
+    try {
+      await conversation.line(line);
+    } catch (error) {
+      log(host, `fallback-accounts: exhausted line failed: ${errorTextOf(error)}`);
+    }
+    return;
+  }
+
+  if (candidates.length === 0) {
     const nextAt = earliestRestEnd(order, resting, now) ?? earliestRestEnd(group.order, resting, now);
     const accounts: Array<{ account: string; until: number }> = [];
     for (const account of order) {
@@ -412,35 +559,56 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return;
   }
 
-  try {
-    await conversation.configure({ model: { provider: next, modelId } });
-  } catch (error) {
+  // THE LOOP IS SHARED (settle.ts): the same pacing, the same abortable wait and
+  // the same "try each candidate, skip the ones that refuse" walk the CLI runs.
+  // What stays here is what a switch IS for a slice: configure the account, say
+  // so in one passive line, and submit one idempotent continue.
+  const why = category ? accountErrorLabel(category) : "a provider error";
+  const result = await runSettleSwitch<string>({
+    candidates,
+    label: (id) => id,
+    idOf: (id) => id,
+    tried,
+    episode: state.episode,
+    delay: state.delay,
+    cycleLength: Math.max(order.length, 1),
+    debug: (message) => log(host, `fallback-accounts: ${message}`),
+    switchTo: async (next) => {
+      try {
+        await conversation!.configure({ model: { provider: next, modelId } });
+      } catch (error) {
+        log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
+        return false;
+      }
+      const text = `Switched account from ${from} to ${next} because ${why}${detail === "" ? "" : `: ${detail}`}`;
+      const line: ChatLine = {
+        kind: SWITCH_LINE_KIND,
+        requestId: `fallback-line:${taskId}`,
+        text,
+        data: { text, from, to: next, why: category ?? "error", detail, taskId },
+      };
+      try {
+        await conversation!.line(line);
+      } catch (error) {
+        // A line that cannot be written never undoes a switch the harness made.
+        log(host, `fallback-accounts: switch line failed: ${errorTextOf(error)}`);
+      }
+      try {
+        const status = await conversation!.continue(`fallback-continue:${taskId}`);
+        if (status === "busy") {
+          log(host, `fallback-accounts: continue for ${String(conversationId)} was busy; the next run uses ${next}`);
+        }
+      } catch (error) {
+        log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
+      }
+      return true;
+    },
+  });
+  if (result.outcome === "none") {
+    // Nothing could be configured: forget the mark so a later event may retry,
+    // and say nothing — the person still has the failed turn's own error.
     state.handled.delete(key);
-    log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
-    return;
-  }
-
-  const why = accountErrorLabel(category);
-  const text = `Switched account from ${from} to ${next} because ${why}${detail === "" ? "" : `: ${detail}`}`;
-  const line: ChatLine = {
-    kind: SWITCH_LINE_KIND,
-    requestId: `fallback-line:${taskId}`,
-    text,
-    data: { text, from, to: next, why: category, detail, taskId },
-  };
-  try {
-    await conversation.line(line);
-  } catch (error) {
-    log(host, `fallback-accounts: switch line failed: ${errorTextOf(error)}`);
-  }
-
-  try {
-    const status = await conversation.continue(`fallback-continue:${taskId}`);
-    if (status === "busy") {
-      log(host, `fallback-accounts: continue for ${String(conversationId)} was busy; the next run uses ${next}`);
-    }
-  } catch (error) {
-    log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
+    log(host, "fallback-accounts: no candidate account could be configured");
   }
 }
 
@@ -451,7 +619,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
  */
 export async function recover(host: AccountsHost, conversationIds: readonly ConversationIdLike[]): Promise<void> {
   if (!host || !Array.isArray(conversationIds) || conversationIds.length === 0) return;
-  const state = newState();
+  const state = newState(host?.delay);
   for (const conversationId of conversationIds) {
     try {
       if (typeof host.conversation !== "function") return;
@@ -487,7 +655,7 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
  * extension still loads.
  */
 export default function createAccountsExtension(host: AccountsHost): ExtensionLike {
-  const state = newState();
+  const state = newState(host?.delay);
   if (typeof host?.on === "function") {
     try {
       host.on("run_end", (event: RunEndSignal) => handleRunEnd(host, event, state));
@@ -508,7 +676,7 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
             if (conversationId === undefined || conversationId === null) return;
             const kind = record.kind === "answered" ? "answered" : "unanswered";
             const reason = typeof record.reason === "string" ? record.reason : "";
-            if (kind === "unanswered" && reason !== "model_error") return;
+            if (kind === "unanswered" && !isTerminalError({ kind: "unanswered", reason })) return;
             const signal: RunEndSignal = {
               conversationId,
               kind,
