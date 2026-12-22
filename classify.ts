@@ -215,6 +215,29 @@ export function parseResetAt(text: string | null | undefined, now: number): numb
   }
 
   if (candidate === undefined) {
+    // A calendar date, the shape a spent monthly plan names: "resets 2027-01-01
+    // 00:00 UTC", "resets at 2027-01-01", "resets on 2027-03-05 09:30 UTC". The
+    // clock and the zone are both optional, and a bare date means midnight UTC
+    // that day. (Mistral's 402 on 2026-12-22 sent exactly this shape; before this
+    // rule an account out until January rested for the default hour and every new
+    // session asked it again.)
+    const calendar = /\b(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?(?:\s*(?:Z|UTC|GMT))?\b/i.exec(text);
+    if (calendar) {
+      const [, year, month, day, hour, minute, second] = calendar;
+      const parts = [Number(year), Number(month) - 1, Number(day), Number(hour ?? 0), Number(minute ?? 0), Number(second ?? 0)];
+      const [y, mo, d, h, mi, s] = parts;
+      const plausible =
+        Number.isFinite(y) && Number.isFinite(mo) && Number.isFinite(d) &&
+        mo >= 0 && mo <= 11 && d >= 1 && d <= 31 &&
+        h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 59;
+      if (plausible) {
+        const parsed = Date.UTC(y, mo, d, h, mi, s);
+        if (Number.isFinite(parsed)) candidate = parsed;
+      }
+    }
+  }
+
+  if (candidate === undefined) {
     const relative = /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:in|after))\s*:?\s*([^.;,\n]+)/i.exec(text);
     if (relative) {
       const duration = parseDuration(relative[1]);

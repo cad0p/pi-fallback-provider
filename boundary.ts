@@ -21,15 +21,19 @@ import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import {
   buildModelOrder,
+  earliestRestEnd,
   episodeElapsedMs,
   fallbackDelayMs,
   formatPreAnnounceBanner,
   indexOfScoped,
+  isResting,
   noteError,
   resetEpisode,
   sleepAbortable,
 } from "./policy";
-import type { EpisodeState, FallbackDelayPolicy } from "./policy";
+import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
+import { classifyAccountError, restUntilFor } from "./classify";
+import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch } from "./settle";
 import { parseAliasId } from "./accounts";
 
@@ -118,7 +122,7 @@ export interface AgentBeforeSettleEventLike {
 export interface BranchEntryLike {
   id: string;
   type?: string;
-  message?: { role?: string; stopReason?: string };
+  message?: { role?: string; stopReason?: string; errorMessage?: string };
 }
 
 /** Structural view of the extension context used by the handlers. */
@@ -186,6 +190,21 @@ export interface BoundaryDeps {
    * Returns a disposer, called on every exit path.
    */
   watchCancel?(ctx: BoundaryContextLike, onCancel: () => void): () => void;
+  /**
+   * The machine-wide rest store (rests.ts): an account another session found out
+   * of quota is skipped here too, until the reset its own error named. Absent,
+   * the walk tries every candidate every time — the behaviour before 2026-12-22.
+   */
+  rests?: RestStore;
+  /** The clock, for tests; defaults to `Date.now`. */
+  now?: () => number;
+}
+
+/** Warning shown when every candidate of the scope is resting after a limit. */
+export function restingMessage(at: number, now: number): string {
+  const when = new Date(at).toISOString().slice(0, 16).replace("T", " ");
+  const when_ = at > now ? when : new Date(now).toISOString().slice(0, 16).replace("T", " ");
+  return `Every fallback account is resting after a provider limit. The first one is back at ${when_} UTC.`;
 }
 
 /** Boundary handler return shape: drafts to commit and whether to continue. */
@@ -201,12 +220,24 @@ export type BoundaryResult = {
 export function findLastErroredAssistantEntryId(
   branch: readonly BranchEntryLike[],
 ): string | undefined {
+  return lastErroredAssistantMessage(branch)?.id;
+}
+
+/**
+ * The last errored assistant message with the words the provider answered in.
+ *
+ * A rest is decided from those words (classify.ts): an account that is out until
+ * a date must be rested until that date, and only its own error text says so.
+ */
+export function lastErroredAssistantMessage(
+  branch: readonly BranchEntryLike[],
+): { id: string; text: string } | undefined {
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "message") continue;
     if (entry.message?.role !== "assistant") continue;
     if (entry.message.stopReason !== "error") continue;
-    return entry.id;
+    return { id: entry.id, text: entry.message.errorMessage ?? "" };
   }
   return undefined;
 }
@@ -239,12 +270,17 @@ function candidateOrderFrom(
   current: { provider: string; id: string } | null | undefined,
   registry: BoundaryContextLike["modelRegistry"],
   cursor: number,
+  resting: RestingUntil | undefined = undefined,
+  now: number = Date.now(),
 ): Array<{ provider: string; id: string }> {
   const order = buildModelOrder(scoped, current?.provider ?? "", current?.id ?? "", cursor);
   const available = new Set(
     registry.getAvailable().map((model) => `${model.provider}/${model.id}`),
   );
-  return order.filter((model) => available.has(`${model.provider}/${model.id}`));
+  return order.filter(
+    (model) =>
+      available.has(`${model.provider}/${model.id}`) && !isResting(resting, model.provider, now),
+  );
 }
 
 /**
@@ -255,16 +291,25 @@ function candidateOrderFrom(
 export function candidateOrder(
   ctx: BoundaryContextLike,
   cursor: number,
+  options: { resting?: RestingUntil; now?: number } = {},
 ): Array<{ provider: string; id: string }> {
-  return candidateOrderFrom(ctx.scopedModels ?? [], ctx.model, ctx.modelRegistry, cursor);
+  return candidateOrderFrom(
+    ctx.scopedModels ?? [],
+    ctx.model,
+    ctx.modelRegistry,
+    cursor,
+    options.resting,
+    options.now ?? Date.now(),
+  );
 }
 
 /** First candidate as a `provider/id` label, or `undefined` when none exist. */
 export function nextCandidateLabel(
   ctx: BoundaryContextLike,
   cursor: number,
+  options: { resting?: RestingUntil; now?: number } = {},
 ): string | undefined {
-  const first = candidateOrder(ctx, cursor)[0];
+  const first = candidateOrder(ctx, cursor, options)[0];
   return first ? `${first.provider}/${first.id}` : undefined;
 }
 
@@ -306,7 +351,7 @@ export function resetEpisodeStatus(
  * the banner once the turn settles without an error.
  */
 export function createPreAnnounceHandler(
-  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode"> & { now?: () => number },
+  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests"> & { now?: () => number },
 ): (
   event: { outcome: "completed" | "aborted" | "error" },
   ctx: BoundaryContextLike,
@@ -323,7 +368,11 @@ export function createPreAnnounceHandler(
       }
       if (!ctx.hasUI) return;
       if (event.outcome === "error") {
-        const next = nextCandidateLabel(ctx, deps.getCursor());
+        // The banner names what the switch will actually walk: a resting
+        // account is not the next candidate, and naming it would promise a
+        // model the boundary then skips.
+        const resting = deps.rests?.read(now()) ?? {};
+        const next = nextCandidateLabel(ctx, deps.getCursor(), { resting, now: now() });
         ctx.ui.setStatus(
           STATUS_KEY,
           next
@@ -365,6 +414,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     let registry: BoundaryContextLike["modelRegistry"];
     let scoped: readonly ScopedModel[];
     let previous: string;
+    let restingNow: RestingUntil = {};
 
     try {
       const targetId = findLastErroredAssistantEntryId(ctx.sessionManager.getBranch());
@@ -387,7 +437,25 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       scoped = ctx.scopedModels ?? [];
       const current = ctx.model;
       registry = ctx.modelRegistry;
-      order = candidateOrderFrom(scoped, current, registry, deps.getCursor());
+      const now = deps.now?.() ?? Date.now();
+      // The failed account's own words decide its rest, and the rest is written
+      // for EVERY session on this machine (rests.ts): a monthly quota that ends
+      // on a date must not be asked again in an hour. Only a reason another
+      // account can fix rests it — a bad request would repeat everywhere, so it
+      // is switched away from without being rested.
+      if (deps.rests && current) {
+        const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
+        const category = classifyAccountError(failed?.text);
+        if (category !== null) {
+          const until = restUntilFor(failed?.text, category, now);
+          deps.rests.mark(current.provider, until, now);
+          deps.debug(
+            `resting ${current.provider} until ${new Date(until).toISOString()} (${category})`,
+          );
+        }
+      }
+      restingNow = deps.rests?.read(now) ?? {};
+      order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
       previous = current ? `${current.provider}/${current.id}` : "unknown";
     } catch (err) {
       deps.debug(`host read failed: ${err}`);
@@ -407,7 +475,14 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       } catch {
         siblings = [];
       }
-      warn(ctx, deps.debug, noCandidateMessage(base, siblings));
+      // No candidate because every one is resting is not "no fallback models":
+      // it is a wait, with the time the first one is back.
+      const back = earliestRestEnd(
+        scoped.map((entry) => entry.model.provider),
+        restingNow,
+        deps.now?.() ?? Date.now(),
+      );
+      warn(ctx, deps.debug, back !== undefined ? restingMessage(back, Date.now()) : noCandidateMessage(base, siblings));
       return undefined;
     }
 
