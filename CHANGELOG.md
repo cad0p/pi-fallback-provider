@@ -29,6 +29,7 @@ All notable changes to this project will be documented in this file.
 - Escape stops a waiting fallback switch and never switches after it (closes #42)
 - Skip the phase-2 alias sync when a fingerprint of its inputs is unchanged (closes #44)
 - *(release)* A publish job proves the tarball before it reports green (closes #51)
+- *(pack)* The pc archive carries settle.ts, and the release check waits as long as npm says (closes #53)
 
 ### 🚜 Refactor
 
