@@ -17,7 +17,9 @@
 #
 # usage: verify-published.sh <package> <version> [--next]
 #   env: NPM_REGISTRY (default https://registry.npmjs.org)
-#        VERIFY_ATTEMPTS (default 12), VERIFY_INTERVAL_SECONDS (default 5)
+#        VERIFY_ATTEMPTS (default 60), VERIFY_INTERVAL_SECONDS (default 10): a
+#        publish npm accepts is "being processed and may take a few minutes"
+#        before its tarball downloads, so the window is ten minutes, not one.
 set -euo pipefail
 package=${1:-}
 version=${2:-}
@@ -33,8 +35,8 @@ if [ -z "$package" ] || [ -z "$version" ]; then
   exit 2
 fi
 registry=${NPM_REGISTRY:-https://registry.npmjs.org}
-attempts=${VERIFY_ATTEMPTS:-12}
-interval=${VERIFY_INTERVAL_SECONDS:-5}
+attempts=${VERIFY_ATTEMPTS:-60}
+interval=${VERIFY_INTERVAL_SECONDS:-10}
 spec="$package@$version"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -60,9 +62,9 @@ for i in $(seq 1 "$attempts"); do
   fi
   if [ "$i" = "$attempts" ]; then
     if [ -z "$tarball" ] || [ -z "$integrity" ]; then
-      echo "::error::The registry holds no tarball for $spec: the publish step either failed or never created the version (its own log says which). If the tag already exists, npm keeps its transparency-log entry and the version cannot be published again: publish a NEW version. Otherwise re-run the publish."
+      echo "::error::The registry holds no $spec at all: the publish step never created the version (its own log says why). Re-run the publish."
     else
-      echo "::error::The registry advertises $spec but its tarball does not download (last HTTP ${code:-none}: $tarball). @next and every install of this version fail. A version whose metadata exists without content cannot be published again: publish a new version."
+      echo "::error::The registry has $spec's metadata but not its tarball after $((attempts * interval))s (last HTTP ${code:-none}: $tarball). Two states look exactly like this, and this check cannot tell them apart: npm is still processing the publish (its own words are 'being processed and may take a few minutes'), or the version went up without its file. Look again in a few minutes before doing anything; while npm may still be processing, do NOT re-publish this version. If the tarball is still missing after that, the version can never be published again (npm keeps its transparency-log entry): publish a NEW version. Do not move the tag."
     fi
     exit 1
   fi
