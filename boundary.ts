@@ -69,13 +69,19 @@ export const NO_CANDIDATES_MESSAGE = "No fallback models available.";
  * a second account up. On a first start whose alias cache does not exist yet it
  * was said to a person who HAS a second account, and it said nothing about why
  * the account was missing or what to do — the switch simply never happened.
+ *
+ * Plain words, no jargon: what was found, when, and the one action that fixes
+ * it (one more start — proved live: the same agent directory switches on the
+ * very next start, because session_start writes the cache that start reads).
  */
 export function noCandidateMessage(base: string, siblings: readonly string[]): string {
   if (siblings.length > 0) {
     const names = siblings.join(", ");
-    return `No fallback account is ready: ${names} ${siblings.length === 1 ? "is" : "are"} in auth.json, but this session's model scope was read before ${siblings.length === 1 ? "its" : "their"} models were registered. Name it in enabledModels and start pi again; from then on it takes over when ${base} runs out.`;
+    const verb = siblings.length === 1 ? "was" : "were";
+    const subject = siblings.length === 1 ? "it" : "they";
+    return `No second account is ready yet: ${names} ${verb} found after pi had loaded its models. Start pi once more and ${subject} will take over when ${base} runs out.`;
   }
-  return `No fallback account exists for ${base}: add a second account of it to auth.json (\"${base}-2\") and name it in enabledModels, and it takes over when this one runs out.`;
+  return `No second account is set up for ${base}: add one to auth.json as "${base}-2" and start pi again; it takes over when this one runs out.`;
 }
 
 /** Structural view of a boundary draft; only `type` is interpreted here. */
