@@ -16,13 +16,18 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       has_changes: ${{ steps.release.outputs.has_changes }}
     steps:
+      # VERSION ONLY: the tag and the release are made by the `package` job,
+      # because a release becomes IMMUTABLE the moment it is published and an
+      # asset can then never be attached (2026-12-22: `422 Cannot upload assets
+      # to an immutable release`). That job creates the release as a DRAFT,
+      # attaches the pc archive, and publishes it; npm waits for it.
       - id: release
         uses: cad0p/semver-calver-release/release@v1
         with:
-          skip_release: ${{ github.ref != 'refs/heads/main' }}
+          skip_release: true
 
   publish:
-    needs: release
+    needs: [release, package]
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -50,14 +55,15 @@ jobs:
         if: always() && steps.publish.outcome == 'failure'
         run: echo "::warning::npm-publish reported failure (often a 409 on a re-run); scripts/verify-published.sh proved the tarball and next are correct."
 
-  # THE ARCHIVE THE SLICES PIN. pc-tenant's image pulls every pinned extension
-  # from a release asset (image/build.sh, PC_SLICE_EXT_*), and until 2026-12-22
-  # this repository uploaded none: the pc archive a host loads existed only when
-  # somebody built it by hand, so there was nothing to pin and no way to rebuild
-  # what a slice runs. pack-pc.sh is reproducible (sorted names, fixed owner,
-  # mode and mtime, gzip without a name or a time), so the asset is the same
-  # bytes for the same tag. The release itself is immutable once created; this
-  # uploads beside it, and --clobber keeps a re-run honest on the same tag.
+  # THE TAG, THE DRAFT RELEASE, AND THE ARCHIVE THE SLICES PIN.
+  #
+  # A published release is immutable (GitHub's immutable releases), so an asset
+  # can never be added after the fact: 0.2.0-20261222.3's archive is reproduced
+  # by scripts/pack-pc.sh and has nowhere to live. The order below is the fix —
+  # tag, create the release as a DRAFT, attach the archive, then publish. The
+  # `publish` job needs this one, so npm goes up only after the release lists
+  # the bytes. pack-pc.sh is reproducible: sorted names, fixed owner, mode and
+  # mtime, gzip without a name or a time.
   package:
     needs: release
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
@@ -67,11 +73,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: v${{ needs.release.outputs.version }}
+          fetch-depth: 0
+      - name: Tag the commit the version was computed for
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          git tag "$tag"
+          git push origin "$tag"
       - name: Build the pc archive for the tag
-        run: bash scripts/pack-pc.sh dist "${{ needs.release.outputs.version }}"
-      - name: Upload it beside the release
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: bash scripts/pack-pc.sh dist "$VERSION"
+      - name: Create the release as a draft, attach the archive, publish it
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "v${{ needs.release.outputs.version }}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
-
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          # CalVer versions are prereleases; a base release is latest by
+          # GitHub's own rule (never --latest together with --draft).
+          kind=--prerelease
+          case "$VERSION" in *-*) ;; *) kind= ;; esac
+          gh release create "$tag" --draft --title "$tag" --generate-notes "$kind"
+          gh release upload "$tag" dist/*.tar.gz dist/*.tar.gz.sha256
+          gh release edit "$tag" --draft=false
+          gh release view "$tag" --json assets --jq '.assets[].name'
