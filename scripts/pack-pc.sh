@@ -42,6 +42,11 @@ const manifest = JSON.parse(fs.readFileSync(dir + "/plugin.json", "utf8"));
 manifest.version = v;
 fs.writeFileSync(dir + "/plugin.json", JSON.stringify(manifest, null, 2) + "\n");
 ' "$stage" "$version" "$root"
+# REFUSE A BROKEN ARCHIVE (2026-12-22): durable/index.ts imports settle.ts, the
+# copy list above did not follow, and the archive that shipped could not be
+# imported in any host. The check walks the staged tree, so a hand build fails
+# at the same place CI does.
+node "$root/scripts/check-archive-imports.mjs" "$stage"
 mkdir -p "$out"
 name="pi-fallback-provider-$version-pc.tar.gz"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' --mode='u=rwX,go=rX' -C "$stage" -cf - . | gzip -9 -n > "$out/$name"
