@@ -27,7 +27,7 @@
  * forget every rest). Nothing else is needed; the next read sees no rest.
  */
 
-import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { MAX_REST_MS } from "./classify";
@@ -56,6 +56,11 @@ let tempCounter = 0;
 const LEGACY_FILE_NAME = "fallback-rests.json";
 
 /** A sleep that does not need a promise (the lock is taken synchronously). */
+/** How old a lock file may be before it is a dead writer's. */
+const STALE_LOCK_MS = 2_000;
+/** How long a live writer may hold the lock before this write gives up. */
+const LOCK_WAIT_MS = 5_000;
+
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -77,7 +82,7 @@ function withLock<T>(path: string, warn: Warn, critical: () => T): T | undefined
     warn(`fallback rest directory not made for ${path}: ${String(err)}`);
     return undefined;
   }
-  const deadline = Date.now() + 2_000;
+  const started = Date.now();
   let held = false;
   while (!held) {
     try {
@@ -88,16 +93,26 @@ function withLock<T>(path: string, warn: Warn, critical: () => T): T | undefined
         warn(`fallback rest lock for ${path} not taken: ${String(err)}`);
         return undefined;
       }
-      if (Date.now() > deadline) {
-        // Stale: a writer that died holding it. Break it once and try again.
+      // A lock older than STALE_LOCK_MS is a writer that died holding it.
+      let age: number;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        age = STALE_LOCK_MS + 1; // it vanished between open and stat: retry now
+      }
+      if (age > STALE_LOCK_MS) {
         try {
           unlinkSync(lock);
         } catch {
           // Another writer broke it first; the next loop takes it.
         }
-      } else {
-        sleepSync(5);
+        continue;
       }
+      if (Date.now() - started > LOCK_WAIT_MS) {
+        warn(`fallback rest lock for ${path} still held after ${String(LOCK_WAIT_MS)}ms; the rest was not written`);
+        return undefined;
+      }
+      sleepSync(5);
     }
   }
   try {

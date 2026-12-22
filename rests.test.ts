@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -86,6 +86,9 @@ describe("the shared rest store", () => {
 
   it("a stale lock does not hang a mark, and the lock is gone afterwards", () => {
     writeFileSync(`${restFile(dir, "a")}.lock`, "", "utf-8");
+    // A writer that died ten seconds ago: the stale bound breaks it.
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(`${restFile(dir, "a")}.lock`, old, old);
     const store = createRestStore(dir, warn);
     const started = Date.now();
     store.mark("a", NOW + 3_600_000, NOW);
