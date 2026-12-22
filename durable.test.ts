@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import createAccountsExtension, {
+  EXHAUSTED_LINE_KIND,
   NAME,
   RESTING_LINE_KIND,
   SWITCH_LINE_KIND,
@@ -260,6 +261,47 @@ describe("durable account switching", () => {
     expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
   });
 
+  it("switches on a terminal error classify does not name, and says it as a provider error", async () => {
+    // Main's ruling 2026-12-22/2026-12-22: WHETHER to switch is the shared rule
+    // (any error pi settled on, the CLI's behaviour); classify only says why.
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "400 Bad Request: unsupported tool schema", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toHaveLength(1);
+    const line = conv.lines[0];
+    expect(line.data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
+    expect(line.text).toContain("a provider error");
+    expect(line.text).not.toContain("limit reached");
+    // Nothing named a reset time, so the failed account rests the plain default.
+    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
+  });
+
+  it("tries each account once per turn: a repeated error ends with one line naming each reason", async () => {
+    // A bad request every account would repeat must not cycle providers forever.
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "400 Bad Request: bad tools", "t1"));
+    await fire(host, ext, conv.failRun("anthropic-2", "400 Bad Request: bad tools", "t2"));
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    // One continue per switch, and then nothing: both accounts were tried.
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+    const exhausted = conv.lines.at(-1)!;
+    expect(exhausted.kind).toBe(EXHAUSTED_LINE_KIND);
+    expect(exhausted.text).toContain("Every anthropic account failed this turn");
+    expect(exhausted.text).toContain("400 Bad Request: bad tools");
+    expect((exhausted.data as unknown as { accounts: Array<{ account: string }> }).accounts.map((a) => a.account)).toEqual([
+      "anthropic",
+      "anthropic-2",
+    ]);
+    // A third event changes nothing: the turn is spent.
+    await fire(host, ext, conv.failRun("anthropic-2", "400 Bad Request: bad tools", "t3"));
+    expect(conv.configured).toHaveLength(1);
+    expect(conv.lines.filter((line) => line.kind === EXHAUSTED_LINE_KIND)).toHaveLength(1);
+  });
+
   it("waits for pi's own retries: a run that answers does not switch", async () => {
     const { host, conv, ext } = setup();
     const signal = conv.answerRun("anthropic", "t1");
@@ -323,6 +365,11 @@ describe("durable account switching", () => {
     expect(conv.lines[0].text).toContain(label);
   });
 
+  // THE CLI'S RULE IS THE SLICE'S RULE (owner ruling 2026-12-22: "The cli
+  // approach is tried and tested don't reinvent the wheel reuse it"), so every
+  // error pi settles on moves the run to the next account — including the ones
+  // another account will repeat. What keeps that from cycling forever is the
+  // one-round limit tested above, not a filter here.
   it.each([
     ["bad request", '400 invalid_request_error: messages: text content blocks must be non-empty'],
     ["context overflow", "context_length_exceeded: maximum context length is 128000 tokens"],
@@ -332,16 +379,18 @@ describe("durable account switching", () => {
     ["timeout", "The request timed out"],
     ["server failure", "500 Internal Server Error"],
     ["overloaded", "overloaded_error: Overloaded"],
-  ])("does not switch on %s", async (_name, error) => {
+  ])("switches on %s, and names it as a provider error", async (_name, error) => {
     const { host, conv, ext } = setup();
     const signal = conv.failRun("anthropic", error, "t1");
 
     await fire(host, ext, signal);
 
-    expect(conv.configured).toEqual([]);
-    expect(conv.continues).toEqual([]);
-    expect(conv.lines).toEqual([]);
-    expect(host.restingStore).toEqual({});
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
+    expect(conv.lines[0].text).toContain("a provider error");
+    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
   });
 
   it("leaves automatic switching off when auto is false", async () => {

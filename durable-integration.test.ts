@@ -413,7 +413,10 @@ describe("durable account switching against real pi-durable and a fake provider"
     }
   });
 
-  it("does not switch on a bad request or a network failure", async () => {
+  it("switches on a bad request or a network failure too, once, and says it as a provider error", async () => {
+    // The CLI's rule (owner ruling 2026-12-22): any error pi settles on moves the
+    // run. The one-round limit is what stops a repeated error: anthropic-2 is the
+    // only other account, it is tried once, and the turn ends there.
     for (const errorMessage of [
       "400 invalid_request_error: messages: text content blocks must be non-empty",
       "fetch failed",
@@ -421,7 +424,7 @@ describe("durable account switching against real pi-durable and a fake provider"
       const world = await openWorld({
         providers: {
           anthropic: () => ({ stopReason: "error", errorMessage }),
-          "anthropic-2": () => ({ stopReason: "stop", text: "wrong account" }),
+          "anthropic-2": () => ({ stopReason: "error", errorMessage }),
         },
         settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
       });
@@ -429,12 +432,12 @@ describe("durable account switching against real pi-durable and a fake provider"
         const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
         const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
         expect(settled.reason).toBe("model_error");
-        await new Promise((resolve) => setTimeout(resolve, 30));
+        await new Promise((resolve) => setTimeout(resolve, 120));
         const entries = await world.entries();
-        expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
-        expect(lineEntries(entries, RESTING_LINE_KIND)).toHaveLength(0);
-        expect(world.calls.map((call) => call.provider)).toEqual(["anthropic"]);
-        expect((await world.agentModel())?.provider).toBe("anthropic");
+        expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(1);
+        expect(lineEntries(entries, SWITCH_LINE_KIND)[0].data.text).toContain("a provider error");
+        expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic-2"]);
+        expect((await world.agentModel())?.provider).toBe("anthropic-2");
       } finally {
         await world.close();
       }

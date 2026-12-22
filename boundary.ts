@@ -30,6 +30,7 @@ import {
   sleepAbortable,
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy } from "./policy";
+import { isTerminalError, runSettleSwitch } from "./settle";
 
 export {
   DEFAULT_DELAY_MS,
@@ -322,7 +323,10 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
   ctx: BoundaryContextLike,
 ) => Promise<BoundaryResult | undefined> {
   return async (event, ctx) => {
-    if (event.outcome !== "error") return undefined;
+    // The shared rule, not a local one: a terminal error is what settle.ts says
+    // it is (any error pi settled on), and a person's stop never reaches here —
+    // it is an outcome of its own and switches nothing.
+    if (!isTerminalError({ kind: event.outcome })) return undefined;
     deps.debug("agent_before_settle error");
 
     let draft: ContextEditDraft | undefined;
@@ -367,102 +371,66 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       return undefined;
     }
 
-    // Pace repeated fallbacks: the first full pass over the scoped models is
-    // immediate, then exponential backoff capped by the policy. One abort
-    // point covers both ways out of the wait: the host signal when pi provides
-    // one (it does not at this boundary today, earendil-works/pi#10928) and a
-    // user cancel request, so Escape stops the wait instead of the whole
-    // backoff running behind a frozen UI. pi still drops the continuation of an
-    // aborted run via its own boundary-abort check.
-    const delayMs = fallbackDelayMs(deps.delay, deps.episode.switches, scoped.length);
-    if (delayMs > 0) {
-      deps.debug(
-        `inter-attempt delay ${delayMs}ms after ${deps.episode.switches} fallback switch(es) (cycle length ${scoped.length})`,
-      );
-      const wait = new AbortController();
-      const bridgeHostSignal = (): void => wait.abort();
-      if (ctx.signal?.aborted) wait.abort();
-      else ctx.signal?.addEventListener("abort", bridgeHostSignal, { once: true });
-      let cancelled = false;
-      let stopWatching: () => void = () => {};
-      try {
-        stopWatching =
-          deps.watchCancel?.(ctx, () => {
-            cancelled = true;
-            wait.abort();
-          }) ?? (() => {});
-      } catch (err) {
-        // A host that cannot install its watcher must not lose the switch: a
-        // throwing install is not an abort. The wait still runs, uncancellable.
-        deps.debug(`could not watch for a cancel: ${err}`);
-        stopWatching = () => {};
-      }
-      try {
-        await (deps.sleep ?? sleepAbortable)(delayMs, wait.signal);
-      } catch (err) {
-        // Host abort or user cancel: settle without switching. The failed
-        // attempt stays in context (no draft) exactly like an aborted run.
-        deps.debug(
-          cancelled ? "fallback switch cancelled by the user" : `inter-attempt delay aborted: ${err}`,
-        );
-        clearStatus(ctx, deps.debug);
-        return undefined;
-      } finally {
-        try {
-          stopWatching();
-        } catch (err) {
-          // A throwing disposer must not skip the switch or the bridge cleanup.
-          deps.debug(`cancel watcher disposal failed: ${err}`);
+    // THE LOOP IS SHARED (settle.ts): the pacing, the abortable wait with the
+    // user's cancel, and the walk over the candidates are the one behaviour every
+    // host follows. What stays here is what a candidate IS in this host: a scoped
+    // model the registry knows and that pi accepts a switch to.
+    const result = await runSettleSwitch({
+      candidates: order,
+      label: (candidate) => `${candidate.provider}/${candidate.id}`,
+      episode: deps.episode,
+      delay: deps.delay,
+      cycleLength: scoped.length,
+      debug: deps.debug,
+      signal: ctx.signal,
+      ...(deps.watchCancel ? { watchCancel: (onCancel: () => void) => deps.watchCancel!(ctx, onCancel) } : {}),
+      ...(deps.sleep ? { sleep: deps.sleep } : {}),
+      switchTo: async (candidate) => {
+        const key = `${candidate.provider}/${candidate.id}`;
+        const model = registry.find(candidate.provider, candidate.id);
+        if (!model) {
+          deps.debug(`candidate not in registry: ${key}`);
+          return false;
         }
-        ctx.signal?.removeEventListener("abort", bridgeHostSignal);
-      }
-      if (cancelled) {
-        // Cancelled after the wait had already resolved.
-        deps.debug("fallback switch cancelled by the user");
-        clearStatus(ctx, deps.debug);
-        return undefined;
-      }
-    }
 
-    for (const candidate of order) {
-      const key = `${candidate.provider}/${candidate.id}`;
-      const model = registry.find(candidate.provider, candidate.id);
-      if (!model) {
-        deps.debug(`candidate not in registry: ${key}`);
-        continue;
-      }
+        let switched: boolean;
+        try {
+          switched = await deps.setModel(model);
+        } catch (err) {
+          deps.debug(`setModel threw for ${key}: ${err}`);
+          switched = false;
+        }
+        if (!switched) {
+          deps.debug(`no auth for ${key} — skipping`);
+          return false;
+        }
 
-      let switched: boolean;
-      try {
-        switched = await deps.setModel(model);
-      } catch (err) {
-        deps.debug(`setModel threw for ${key}: ${err}`);
-        switched = false;
-      }
-      if (!switched) {
-        deps.debug(`no auth for ${key} — skipping`);
-        continue;
-      }
+        const idx = indexOfScoped(scoped, candidate.provider, candidate.id);
+        // The switch has pi resolve the level from the pin / global default; the
+        // scoped entry's own level is applied afterwards so a fallback lands on
+        // the level the scope asked for (see BoundaryDeps.setThinkingLevel).
+        const level = idx >= 0 ? scoped[idx]?.thinkingLevel : undefined;
+        if (level) deps.setThinkingLevel?.(level);
+        if (idx >= 0) deps.setCursor((idx + 1) % scoped.length);
+        deps.debug(`switched model ${previous} → ${key}`);
+        return true;
+      },
+    });
 
-      const idx = indexOfScoped(scoped, candidate.provider, candidate.id);
-      // The switch has pi resolve the level from the pin / global default; the
-      // scoped entry's own level is applied afterwards so a fallback lands on
-      // the level the scope asked for (see BoundaryDeps.setThinkingLevel).
-      const level = idx >= 0 ? scoped[idx]?.thinkingLevel : undefined;
-      if (level) deps.setThinkingLevel?.(level);
-      if (idx >= 0) deps.setCursor((idx + 1) % scoped.length);
-      deps.episode.switches += 1;
-      deps.debug(`switched model ${previous} → ${key}`);
-      clearStatus(ctx, deps.debug);
+    // The cancel/abort path settles without switching: the failed attempt stays
+    // in context (no draft) exactly like an aborted run, and pi drops the
+    // continuation of an aborted run through its own boundary-abort check.
+    clearStatus(ctx, deps.debug);
+    if (result.outcome === "switched") {
       return {
         entries: draft ? [...event.entries, draft] : event.entries,
         continue: true,
       };
     }
-
-    deps.debug("all fallback candidates failed to switch");
-    clearStatus(ctx, deps.debug);
-    warn(ctx, deps.debug, ALL_CANDIDATES_FAILED_MESSAGE);
+    if (result.outcome === "none") {
+      deps.debug("all fallback candidates failed to switch");
+      warn(ctx, deps.debug, ALL_CANDIDATES_FAILED_MESSAGE);
+    }
     return undefined;
   };
 }
