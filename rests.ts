@@ -52,6 +52,28 @@ export type Warn = (message: string) => void;
 
 let tempCounter = 0;
 
+/** One account's rest in `dir`, or undefined when its file is absent, unreadable
+ * or names a time not in the future. Reads that ONE file: a mark never touches
+ * another account's rest, which is what makes two sessions safe at once. */
+export function readRest(dir: string, account: string, warn: Warn = () => {}, now: number = Date.now()): number | undefined {
+  const path = restFile(dir, account);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf-8"));
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code !== "ENOENT") warn(`fallback rest unreadable for ${account} (${String(err)}); treating it as none`);
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warn(`fallback rest for ${account} is not an object; treating it as none`);
+    return undefined;
+  }
+  const until = (parsed as Record<string, unknown>)[account];
+  if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
+  return clampedUntil(until, now);
+}
+
 /** The future time a rest may name: never past `until`, never past the 90-day cap. */
 export function clampedUntil(until: number, now: number): number | undefined {
   if (!Number.isFinite(until) || until <= now) return undefined;
@@ -189,7 +211,20 @@ export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
   return {
     read: (now: number): Record<string, number> => readRests(dir, warn, now),
     mark(account: string, until: number, now: number): void {
-      writeRest(dir, account, until, warn, now);
+      // KEEP THE LATER (owner review): this account's own file is read, and a
+      // shorter, dateless limit never shortens a rest already there. No other
+      // account's file is read or written, so two sessions cannot lose each
+      // other's marks.
+      const resting: Record<string, number> = {};
+      const existing = readRest(dir, account, warn, now);
+      if (existing !== undefined) resting[account] = existing;
+      markIn(resting, account, until, now);
+      const kept = resting[account];
+      if (kept === undefined) {
+        clearRest(dir, account, warn);
+        return;
+      }
+      writeRest(dir, account, kept, warn, now);
     },
     isResting(account: string, now: number): boolean {
       const until = readRests(dir, warn, now)[account];

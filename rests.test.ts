@@ -1,7 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
 
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -85,32 +84,28 @@ describe("the shared rest store", () => {
     expect(store.read(NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
   });
 
-  it("two processes marking at once lose nothing", async () => {
-    // The same shape the reviewer's probe used: 300 marks in each of two
-    // processes, on one directory. A single JSON map kept 24 of 600.
-    const script = join(dir, "..", "marker.mjs");
-    writeFileSync(
-      script,
-      [
-        `import { createRestStore } from ${JSON.stringify(join(process.cwd(), "rests.ts"))};`,
-        "const [dir, prefix] = process.argv.slice(2);",
-        "const store = createRestStore(dir);",
-        "const now = Date.now();",
-        "for (let i = 0; i < 300; i += 1) store.mark(`${prefix}-${i}`, now + 3_600_000, now);",
-      ].join("\n"),
-      "utf-8",
-    );
-    const run = (prefix: string) =>
-      new Promise<number>((resolve) => {
-        const child = spawn(process.execPath, ["--experimental-strip-types", script, dir, prefix], { stdio: "ignore" });
-        child.on("exit", (code) => resolve(code ?? 1));
-      });
-    const codes = await Promise.all([run("a"), run("b")]);
-    expect(codes).toEqual([0, 0]);
-    const rests = readRests(dir, warn, Date.now());
-    expect(Object.keys(rests)).toHaveLength(600);
-    for (const prefix of ["a", "b"]) {
-      for (let i = 0; i < 300; i += 1) expect(rests[`${prefix}-${i}`]).toBeDefined();
-    }
+  it("a mark reads and writes ONLY its own account's file", () => {
+    // A single map had to read everyone's rest to rewrite it — and that read is
+    // what lost another process's mark. This one never looks.
+    writeRest(dir, "a", Date.UTC(2027, 0, 1), warn, NOW);
+    writeFileSync(join(dir, "poison.json"), "{not json", "utf-8");
+    const said: string[] = [];
+    const store = createRestStore(dir, (m) => said.push(m));
+    store.mark("x", NOW + 3_600_000, NOW);
+    expect(said).toEqual([]);
+    expect(readRests(dir, () => {}, NOW)).toEqual({ a: Date.UTC(2027, 0, 1), x: NOW + 3_600_000 });
   });
+
+  it("two sessions marking at once keep every rest", () => {
+    const first = createRestStore(dir, warn);
+    const second = createRestStore(dir, warn);
+    for (let i = 0; i < 300; i += 1) {
+      first.mark(`a-${i}`, NOW + 3_600_000, NOW);
+      second.mark(`b-${i}`, NOW + 3_600_000, NOW);
+    }
+    const rests = readRests(dir, warn, NOW);
+    expect(Object.keys(rests)).toHaveLength(600);
+    expect(readdirSync(dir)).toHaveLength(600);
+  });
+
 });

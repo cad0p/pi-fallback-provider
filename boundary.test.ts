@@ -1905,8 +1905,9 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     // on Date.now() would print today's stamp instead of the real return.
     const clock = Date.UTC(2020, 0, 1);
     const d = dir();
-    writeRest(d, "a", Date.UTC(2020, 5, 1), () => {}, clock);
-    writeRest(d, "b", Date.UTC(2020, 5, 2), () => {}, clock);
+    // Inside the 90-day cap, ahead of the host clock and behind the wall clock.
+    writeRest(d, "a", Date.UTC(2020, 2, 1), () => {}, clock);
+    writeRest(d, "b", Date.UTC(2020, 2, 2), () => {}, clock);
     const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
     const ctx = makeContext({
       branch: [errored("quota exceeded")],
@@ -1919,6 +1920,6 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(result).toBeUndefined();
     expect(deps.setModel).not.toHaveBeenCalled();
     expect(said(ctx)).toMatch(/resting/i);
-    expect(said(ctx)).toContain("2020-06-01 00:00 UTC");
+    expect(said(ctx)).toContain("2020-03-01 00:00 UTC");
   });
 });
