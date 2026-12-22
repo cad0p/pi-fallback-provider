@@ -7,6 +7,7 @@ import {
   accountErrorLabel,
   classifyAccountError,
   isBareRateLimit,
+  isTransportFailure,
   oneLine,
   parseResetAt,
   restUntilFor,
@@ -29,6 +30,50 @@ describe("a rest is bounded, and a bare rate limit rests nothing", () => {
     expect(isBareRateLimit("Mistral API error (402): usage is used up", now)).toBe(false);
     expect(isBareRateLimit("Monthly usage limit reached", now)).toBe(false);
     expect(isBareRateLimit("", now)).toBe(false);
+  });
+});
+
+describe("isTransportFailure: the network, never the account", () => {
+  it.each([
+    // What the laptop's agents really printed while the Wi-Fi was off.
+    "Connection error.: getaddrinfo EAI_AGAIN api.mistral.ai",
+    "fetch failed",
+    "Error: connect ENETUNREACH 160.79.104.10:443",
+    "connect ECONNREFUSED 127.0.0.1:8317",
+    "read ECONNRESET",
+    "connect ETIMEDOUT 160.79.104.10:443",
+    "getaddrinfo ENOTFOUND api.example.com",
+    "socket hang up",
+    "request to https://api.example.com/v1/messages failed, reason: getaddrinfo ENOTFOUND",
+    "ConnectTimeoutError: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)",
+    "network is unreachable",
+    "Name resolution failed for api.example.com",
+  ])("names %s as a transport failure", (text) => {
+    expect(isTransportFailure(text)).toBe(true);
+  });
+
+  it.each([
+    [""],
+    ["   "],
+    // A provider answered: an HTTP status is the provider's own word.
+    ["Mistral API error (402): usage is used up · resets 2027-01-01 00:00 UTC"],
+    ["HTTP 503 Service Unavailable"],
+    ["status code: 500 (internal error)"],
+    ["429 Too Many Requests"],
+    ["401 Unauthorized"],
+    ["400 Bad Request: bad tools"],
+    ["Overloaded"],
+  ])("does not name %s as a transport failure", (text) => {
+    expect(isTransportFailure(text)).toBe(false);
+  });
+
+  it("is out of the account rules' way: a transport failure names no account reason", () => {
+    // The two rules answer different questions and must never both answer yes:
+    // classify says why another ACCOUNT can fix it, this says the request never
+    // left the machine.
+    const offline = "Connection error.: getaddrinfo EAI_AGAIN api.mistral.ai";
+    expect(classifyAccountError(offline)).toBeNull();
+    expect(isTransportFailure(offline)).toBe(true);
   });
 });
 
