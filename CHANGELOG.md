@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 - Banner episode count and paced fallback switches (closes #21)
 - Several accounts per provider, picked inside pi's /login (closes #37)
 - Publish the alias-to-base map on pi.events (closes #26)
+- The durable half switches like the CLI, one round per turn (closes #49)
 
 ### 🐛 Bug Fixes
 
