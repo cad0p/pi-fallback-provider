@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file.
 ### 🚜 Refactor
 
 - Typecheck index.ts against pi's types (closes #29)
+- Share account naming and fallback policy from framework-free modules (closes #47)
 
 
 ## [0.2.0] - 2026-09-07
