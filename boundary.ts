@@ -31,6 +31,7 @@ import {
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy } from "./policy";
 import { isTerminalError, runSettleSwitch } from "./settle";
+import { parseAliasId } from "./accounts";
 
 export {
   DEFAULT_DELAY_MS,
@@ -59,6 +60,29 @@ export const ALL_CANDIDATES_FAILED_MESSAGE = "All fallback models exhausted.";
 
 /** Warning shown when the scoped-model list holds no fallback candidate. */
 export const NO_CANDIDATES_MESSAGE = "No fallback models available.";
+
+
+/**
+ * What a person is told when a failed turn has no account to move to.
+ *
+ * "No fallback models available." was accurate only for someone who never set
+ * a second account up. On a first start whose alias cache does not exist yet it
+ * was said to a person who HAS a second account, and it said nothing about why
+ * the account was missing or what to do — the switch simply never happened.
+ *
+ * Plain words, no jargon: what was found, when, and the one action that fixes
+ * it (one more start — proved live: the same agent directory switches on the
+ * very next start, because session_start writes the cache that start reads).
+ */
+export function noCandidateMessage(base: string, siblings: readonly string[]): string {
+  if (siblings.length > 0) {
+    const names = siblings.join(", ");
+    const verb = siblings.length === 1 ? "was" : "were";
+    const subject = siblings.length === 1 ? "it" : "they";
+    return `No second account is ready yet: ${names} ${verb} found after pi had loaded its models. Start pi once more and ${subject} will take over when ${base} runs out.`;
+  }
+  return `No second account is set up for ${base}: add one to auth.json as "${base}-2" and start pi again; it takes over when this one runs out.`;
+}
 
 /** Structural view of a boundary draft; only `type` is interpreted here. */
 export interface BoundaryDraftLike {
@@ -140,6 +164,13 @@ export interface BoundaryDeps {
   episode: EpisodeState;
   /** Inter-attempt backoff policy. */
   delay: FallbackDelayPolicy;
+  /**
+   * The person's other accounts of a provider (auth.json sibling slots), used to
+   * tell a failed turn with no candidate WHAT is missing instead of the old
+   * "No fallback models available." Absent, the message assumes no second
+   * account exists and says how to add one.
+   */
+  siblingAccounts?(base: string): readonly string[];
   /** Injectable abortable sleep for tests; defaults to {@link sleepAbortable}. */
   sleep?(ms: number, signal?: AbortSignal): Promise<void>;
   /**
@@ -367,7 +398,16 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     if (order.length === 0) {
       deps.debug("no authenticated fallback candidates");
       clearStatus(ctx, deps.debug);
-      warn(ctx, deps.debug, NO_CANDIDATES_MESSAGE);
+      // Say what is actually missing (see noCandidateMessage): the old line
+      // told a person with a second account that there was no fallback.
+      const base = parseAliasId(previous.split("/")[0] ?? "")?.base ?? (ctx.model?.provider ?? "this provider");
+      let siblings: readonly string[] = [];
+      try {
+        siblings = deps.siblingAccounts?.(base) ?? [];
+      } catch {
+        siblings = [];
+      }
+      warn(ctx, deps.debug, noCandidateMessage(base, siblings));
       return undefined;
     }
 
