@@ -34,6 +34,7 @@ All notable changes to this project will be documented in this file.
 - *(cold start)* The second account is registered before the scope is read, and the line says what is missing (closes #55)
 - *(release)* Publish the pc archive beside every release (closes #57)
 - *(pack)* Pack-pc.sh refuses an archive that misses a module (closes #59)
+- *(rests)* One rest file per account, ruled by the provider’s own reset (closes #63)
 
 ### 🚜 Refactor
 
