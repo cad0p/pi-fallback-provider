@@ -519,7 +519,7 @@ When an account fails for a reason another account can fix — a monthly quota, 
 402, a sign-in — the extension rests it until the reset time its own error named
 (never more than 90 days) and writes that rest to disk, so the next session on
 this machine does not ask it again. The rests live in the pi agent directory
-(`$PI_AGENT_DIR`, by default `~/.pi/agent`), one small file per account:
+(`$PI_CODING_AGENT_DIR`, by default `~/.pi/agent`), one small file per account:
 
 ```
 ~/.pi/agent/fallback-rests/<account-id>.json

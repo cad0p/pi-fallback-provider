@@ -61,6 +61,7 @@ import {
 import type { CloneSourceModel, Phase2KeyDeps, Phase2PresenceDeps, SyncAliasesResult } from "./aliases";
 import {
   buildDelayPolicy,
+  createBareRests,
   createBoundaryHandler,
   createEpisodeState,
   createPreAnnounceHandler,
@@ -324,6 +325,18 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
 
   const episode = createEpisodeState();
 
+  // THE REST EVERY SESSION READS: one small file per account under the agent
+  // directory, so an account one session found out of quota is skipped by the
+  // next one too, until the reset its own error named. A file that cannot be
+  // read is no rests and one warning — never a failed start. The one-map file
+  // this replaced is imported once (createRestStore does it) and the rest files
+  // that are already over are deleted at session start.
+  const restStore = createRestStore(restsDir(getAgentDir()), (m) => log.warn(m));
+  restStore.prune(Date.now());
+  // A bare 429 leaves no shared rest, but this process remembers it for a minute
+  // so two such accounts cannot switch back and forth forever.
+  const bareRests = createBareRests();
+
   const boundaryDeps: BoundaryDeps = {
     // The handler passes the live registry object it obtained from
     // `ctx.modelRegistry.find`, so this cast keeps pi's full Model instance.
@@ -347,11 +360,8 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
       }
     },
     delay: buildDelayPolicy(process.env),
-    // THE REST EVERY SESSION READS (rests.ts): one file per agent directory, so
-    // an account one session found out of quota is skipped by the next session
-    // too, until the reset its own error named. A file that cannot be read or
-    // parsed is no rests and one warning — never a failed start.
-    rests: createRestStore(restsDir(getAgentDir()), (m) => log.warn(m)),
+    rests: restStore,
+    bareRests,
     // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
     // wait is cancelled by observing the user's own interrupt instead.
     watchCancel: (boundaryCtx, onCancel) => {
@@ -371,6 +381,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     debug,
     episode,
     rests: boundaryDeps.rests,
+    bareRests: boundaryDeps.bareRests,
   });
 
   // Main hook: pi's retries, compaction, and queued continuations are done.

@@ -27,8 +27,8 @@
  * forget every rest). Nothing else is needed; the next read sees no rest.
  */
 
-import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { MAX_REST_MS } from "./classify";
 import { markResting as markIn } from "./policy";
@@ -51,6 +51,93 @@ export function restFile(dir: string, account: string): string {
 export type Warn = (message: string) => void;
 
 let tempCounter = 0;
+
+/** The name the store had before 2026-12-22, when every rest lived in one map. */
+const LEGACY_FILE_NAME = "fallback-rests.json";
+
+/** A sleep that does not need a promise (the lock is taken synchronously). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Run `critical` while holding `<path>.lock`, so two sessions marking the SAME
+ * account cannot lose each other's later time (owner re-check, 2026-12-22: a
+ * plain read-then-write lost 1 of 120 races). The lock is a file created with
+ * "wx"; a lock older than two seconds is stale (a crashed writer) and is taken
+ * over, so no session can hang on a dead one. The wait is bounded.
+ */
+function withLock<T>(path: string, warn: Warn, critical: () => T): T | undefined {
+  const lock = `${path}.lock`;
+  const deadline = Date.now() + 2_000;
+  let held = false;
+  while (!held) {
+    try {
+      closeSync(openSync(lock, "wx"));
+      held = true;
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== "EEXIST") {
+        warn(`fallback rest lock for ${path} not taken: ${String(err)}`);
+        return undefined;
+      }
+      if (Date.now() > deadline) {
+        // Stale: a writer that died holding it. Break it once and try again.
+        try {
+          unlinkSync(lock);
+        } catch {
+          // Another writer broke it first; the next loop takes it.
+        }
+      } else {
+        sleepSync(5);
+      }
+    }
+  }
+  try {
+    return critical();
+  } finally {
+    try {
+      unlinkSync(lock);
+    } catch {
+      // Already gone (a stale takeover): nothing to do.
+    }
+  }
+}
+
+/**
+ * Import the one-map file this store replaced (`<agent dir>/fallback-rests.json`)
+ * and delete it: its future rests are written as per-account files, clamped like
+ * every other rest; its past ones are dropped. Runs once, from createRestStore.
+ */
+export function migrateLegacyRestFile(dir: string, warn: Warn = () => {}, now: number = Date.now()): void {
+  const legacy = join(dirname(dir), LEGACY_FILE_NAME);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(legacy, "utf-8"));
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code !== "ENOENT") warn(`fallback rests of ${LEGACY_FILE_NAME} unreadable (${String(err)}); left as they are`);
+    return;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warn(`fallback rests of ${LEGACY_FILE_NAME} are not an object; left as they are`);
+    return;
+  }
+  let imported = 0;
+  for (const [account, until] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof until !== "number" || !Number.isSafeInteger(until)) continue;
+    if (account === "" || account.length > 256) continue;
+    if (clampedUntil(until, now) === undefined) continue;
+    writeRest(dir, account, until, warn, now);
+    imported += 1;
+  }
+  try {
+    unlinkSync(legacy);
+  } catch (err) {
+    warn(`fallback rests of ${LEGACY_FILE_NAME} imported (${String(imported)}) but not removed: ${String(err)}`);
+    return;
+  }
+  warn(`fallback rests: imported ${String(imported)} from ${LEGACY_FILE_NAME} and removed it`);
+}
 
 /** One account's rest in `dir`, or undefined when its file is absent, unreadable
  * or names a time not in the future. Reads that ONE file: a mark never touches
@@ -208,23 +295,25 @@ export interface RestStore {
 /** The store one process uses. Every call re-reads the directory, so another
  * session's rest is honoured at the next settle, not at the next start. */
 export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
+  migrateLegacyRestFile(dir, warn);
   return {
     read: (now: number): Record<string, number> => readRests(dir, warn, now),
     mark(account: string, until: number, now: number): void {
       // KEEP THE LATER (owner review): this account's own file is read, and a
       // shorter, dateless limit never shortens a rest already there. No other
       // account's file is read or written, so two sessions cannot lose each
-      // other's marks.
-      const resting: Record<string, number> = {};
-      const existing = readRest(dir, account, warn, now);
-      if (existing !== undefined) resting[account] = existing;
-      markIn(resting, account, until, now);
-      const kept = resting[account];
-      if (kept === undefined) {
-        clearRest(dir, account, warn);
-        return;
-      }
-      writeRest(dir, account, kept, warn, now);
+      // other's marks; and the read+write pair holds the account's lock, so two
+      // sessions marking the SAME account cannot lose the later one either.
+      withLock(restFile(dir, account), warn, () => {
+        const resting: Record<string, number> = {};
+        const existing = readRest(dir, account, warn, now);
+        if (existing !== undefined) resting[account] = existing;
+        markIn(resting, account, until, now);
+        const kept = resting[account];
+        if (kept === undefined) clearRest(dir, account, warn);
+        else writeRest(dir, account, kept, warn, now);
+        return true;
+      });
     },
     isResting(account: string, now: number): boolean {
       const until = readRests(dir, warn, now)[account];

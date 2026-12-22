@@ -196,11 +196,52 @@ export interface BoundaryDeps {
    * the walk tries every candidate every time — the behaviour before 2026-12-22.
    */
   rests?: RestStore;
+  /** The in-memory rests a bare rate limit leaves (never written to disk). */
+  bareRests?: BareRests;
   /** The clock, for tests; defaults to `Date.now`. */
   now?: () => number;
 }
 
 /** Warning shown when every candidate of the scope is resting after a limit. */
+/** How long a bare rate limit rests an account IN THIS PROCESS (owner rule 5:
+ * never written to the shared file, but a minute of memory here). */
+export const BARE_RATE_LIMIT_REST_MS = 60_000;
+
+/**
+ * The rests a bare rate limit leaves, kept in memory and only in this process.
+ * Owner rule 5 (2026-12-22) says a bare 429 is no machine-wide fact; the owner's
+ * re-check found what that costs: two accounts that both answer "429 Too Many
+ * Requests" switched back and forth forever. Each rests a minute here, and the
+ * walk's own "every candidate is resting" stop ends the turn with the usual
+ * message instead of a loop.
+ */
+export interface BareRests {
+  read(now: number): RestingUntil;
+  mark(account: string, until: number, now: number): void;
+}
+
+/** A fresh in-memory bare-rest memory (one per process, given to both handlers). */
+export function createBareRests(): BareRests {
+  const held: Record<string, number> = {};
+  return {
+    read(now: number): RestingUntil {
+      const out: Record<string, number> = {};
+      for (const [account, until] of Object.entries(held)) {
+        if (until > now) out[account] = until;
+      }
+      return out;
+    },
+    mark(account: string, until: number, now: number): void {
+      if (!Number.isFinite(until) || until <= now) {
+        delete held[account];
+        return;
+      }
+      const existing = held[account];
+      held[account] = existing !== undefined && existing > until ? existing : until;
+    },
+  };
+}
+
 export function restingMessage(at: number, now: number): string {
   const when = new Date(at).toISOString().slice(0, 16).replace("T", " ");
   const when_ = at > now ? when : new Date(now).toISOString().slice(0, 16).replace("T", " ");
@@ -351,7 +392,7 @@ export function resetEpisodeStatus(
  * the banner once the turn settles without an error.
  */
 export function createPreAnnounceHandler(
-  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests"> & { now?: () => number },
+  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests" | "bareRests"> & { now?: () => number },
 ): (
   event: { outcome: "completed" | "aborted" | "error" },
   ctx: BoundaryContextLike,
@@ -371,7 +412,8 @@ export function createPreAnnounceHandler(
         // The banner names what the switch will actually walk: a resting
         // account is not the next candidate, and naming it would promise a
         // model the boundary then skips.
-        const resting = deps.rests?.read(now()) ?? {};
+        const bare = deps.bareRests?.read(now()) ?? {};
+        const resting = { ...bare, ...(deps.rests?.read(now()) ?? {}) };
         const next = nextCandidateLabel(ctx, deps.getCursor(), { resting, now: now() });
         ctx.ui.setStatus(
           STATUS_KEY,
@@ -456,13 +498,20 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         // machine-wide fact: it switches this turn and rests nothing. A 429 WITH
         // a retry-after is not bare and rests for exactly that long; a 402 or a
         // monthly usage limit keeps its rest until the date it names.
-        if (category !== null && account !== undefined && !isBareRateLimit(text, now)) {
-          const until = restUntilFor(text, category, now);
-          deps.rests.mark(account, until, now);
-          deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
+        if (category !== null && account !== undefined) {
+          if (isBareRateLimit(text, now)) {
+            // No shared rest (owner rule 5) — but the process remembers, so two
+            // accounts that both answer 429 cannot switch back and forth.
+            deps.bareRests?.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
+            deps.debug(`bare rate limit on ${account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
+          } else {
+            const until = restUntilFor(text, category, now);
+            deps.rests?.mark(account, until, now);
+            deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
+          }
         }
       }
-      restingNow = deps.rests?.read(now) ?? {};
+      restingNow = { ...(deps.bareRests?.read(now) ?? {}), ...(deps.rests?.read(now) ?? {}) };
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
       previous = current ? `${current.provider}/${current.id}` : "unknown";
     } catch (err) {

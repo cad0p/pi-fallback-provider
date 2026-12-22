@@ -84,6 +84,37 @@ describe("the shared rest store", () => {
     expect(store.read(NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
   });
 
+  it("a stale lock does not hang a mark, and the lock is gone afterwards", () => {
+    writeFileSync(`${restFile(dir, "a")}.lock`, "", "utf-8");
+    const store = createRestStore(dir, warn);
+    const started = Date.now();
+    store.mark("a", NOW + 3_600_000, NOW);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(readRests(dir, warn, NOW)).toEqual({ a: NOW + 3_600_000 });
+    expect(existsSync(`${restFile(dir, "a")}.lock`)).toBe(false);
+  });
+
+  it("imports the one-map file it replaced, once, and deletes it", () => {
+    const agentDir = mkdtempSync(join(tmpdir(), "fb-agent-"));
+    const legacy = join(agentDir, "fallback-rests.json");
+    writeFileSync(
+      legacy,
+      JSON.stringify({ old: Date.UTC(2026, 11, 22, 9, 0, 0), live: Date.UTC(2027, 0, 1), huge: Date.UTC(9999, 0, 1) }),
+      "utf-8",
+    );
+    const said: string[] = [];
+    const store = createRestStore(restsDir(agentDir), (m) => said.push(m));
+    const now = Date.UTC(2026, 11, 22, 15, 0, 0);
+    // A past rest is dropped; a future one is kept; a year-9999 one is clamped.
+    expect(store.read(now)).toEqual({ live: Date.UTC(2027, 0, 1), huge: now + MAX_REST_MS });
+    expect(existsSync(legacy)).toBe(false);
+    expect(said.join(" ")).toMatch(/imported 2/);
+    // Once: a second store finds no legacy file and imports nothing.
+    said.length = 0;
+    createRestStore(restsDir(agentDir), (m) => said.push(m));
+    expect(said).toEqual([]);
+  });
+
   it("a mark reads and writes ONLY its own account's file", () => {
     // A single map had to read everyone's rest to rewrite it — and that read is
     // what lost another process's mark. This one never looks.

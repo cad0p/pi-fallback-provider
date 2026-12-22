@@ -46,6 +46,7 @@ import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import { scopedEntries, scopedEntry } from "./test-fakes";
 import { createRestStore, readRests, restsDir, writeRest } from "./rests";
+import { createBareRests } from "./boundary";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -1840,6 +1841,39 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
     expect(deps.setModel).toHaveBeenCalledWith({ provider: "c", id: "m3" });
     expect(deps.setModel).not.toHaveBeenCalledWith({ provider: "a", id: "m1" });
+  });
+
+  it("two accounts that both answer a bare 429 stop after each was tried once", async () => {
+    // Owner rule 5 keeps a bare rate limit out of the shared file; without any
+    // memory two such accounts switch back and forth forever (owner re-check,
+    // 2026-12-22: 8 of 8 settles returned switch+continue, no warning).
+    const deps = makeDeps({ now: () => NOW, bareRests: createBareRests() });
+    const handler = createBoundaryHandler(deps);
+    const scope = () => scoped(["a/m1", "b/m2"]);
+    const available = ["a/m1", "b/m2"];
+    const first = await handler(
+      event(),
+      makeContext({
+        branch: [errored("429 Too Many Requests", "a")],
+        model: { provider: "a", id: "m1" },
+        scopedModels: scope(),
+        available,
+      }),
+    );
+    expect(first?.continue).toBe(true);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+
+    const secondCtx = makeContext({
+      branch: [errored("429 Too Many Requests", "b")],
+      model: { provider: "b", id: "m2" },
+      scopedModels: scope(),
+      available,
+    });
+    const second = await handler(event(), secondCtx);
+
+    expect(second).toBeUndefined();
+    expect(deps.setModel).toHaveBeenCalledTimes(1);
+    expect(said(secondCtx)).toMatch(/resting/i);
   });
 
   it("a bare 429 switches this turn and writes no shared rest", async () => {
