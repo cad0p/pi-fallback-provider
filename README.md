@@ -377,6 +377,108 @@ when there is no exact entry **and** the provider is in the alias map, retry
 `<base>/modelId`. An alias-specific key therefore still wins over the base
 one.
 
+### Shared modules for other hosts
+
+The extension's account naming and fallback policy live in two framework-free
+modules with their own package entry points, so a durable continuation host or
+a model relay can follow the same rules without depending on pi's extension
+API or on Node:
+
+- `@cad0p/pi-fallback-provider/accounts` — `parseAliasId`,
+  `leadingAccountNumber`, `accountNumberOf`, `usedAccountNumbers`,
+  `nextFreeNumber`, `accountIdFor`, `parseNicknameInput`.
+- `@cad0p/pi-fallback-provider/classify` — which provider errors another
+  account can fix (`classifyAccountError`, `accountErrorLabel`) and reset-time
+  parsing (`parseResetAt`, `restUntilFor`, `oneLine`).
+- `@cad0p/pi-fallback-provider/policy` — scoped-model ordering
+  (`parseModelEntry`, `buildModelOrder`, `indexOfScoped`), inter-attempt
+  pacing and the error episode (`buildDelayPolicy`, `fallbackDelayMs`,
+  `sleepAbortable`, `formatPreAnnounceBanner`, `formatDuration`), and
+  ordered-account selection with resting accounts (`nextAccount`,
+  `earliestRestEnd`, `markResting`, `isResting`, `clearResting`,
+  `pruneResting`).
+
+`accounts.cases.json` records the naming cases behind `accounts.ts`;
+`accounts.test.ts` runs them and a host in another language can pin a copy
+and run the same cases.
+
+### Durable account switching (pi-durable and Pi Roam)
+
+The durable half lives at `@cad0p/pi-fallback-provider/durable` (default
+export `(host) => Extension`). It observes the end of every generation run
+through a `pi.generation` `onRunEnd` hook and, on hosts without that hook,
+through `host.on("run_end", event)`. It switches accounts only when:
+
+- the run has **ended** in `model_error` (pi's own retries come first) and the
+  conversation is idle (no live run);
+- the failure is one another account can fix — the provider's limit was
+  reached, the account is out of credit, or the account is signed out
+  (`classify.ts` holds the patterns from pi-ai's error shapes). A bad request,
+  context overflow, content filter, missing model, network/transport failure,
+  provider overload/5xx, a person's stop/abort or anything unknown never
+  switches;
+- automatic switching is on for the provider's account group.
+
+It marks the failed account resting until the reset time in the error text
+(`Resets in 5h 18m`, `resets 5pm (UTC)`, `try again in 20s`,
+`retry-after: 120`, ISO timestamps; else one hour, or 24 hours for a signed-out
+account), configures the next servable account in the person's order with the
+same model id, writes **one passive chat line** saying from which account, to
+which, and why, and submits a continue. When every account is resting it writes
+one clear `fallback.accounts-resting` line and continues nothing, so it never
+loops. A successful run clears its account's rest.
+
+The failed attempt is never replayed: pi-ai's `transformMessages` skips
+assistant messages whose `stopReason` is `error`/`aborted`, and the durable
+half injects no user message and edits no context. Switching provider id also
+makes pi-ai drop the previous account's signed thinking / encrypted reasoning
+blocks (and rewrite foreign tool-call ids), so the next request is valid — the
+prior thinking is simply not replayed.
+
+Restart safety: the continue and the chat line use deterministic request ids
+(`fallback-continue:<taskId>`, `fallback-line:<taskId>`,
+`fallback-resting:<taskId>`), and a host calls `recover(host, conversationIds)`
+on start. A crash before the hook ran resumes the switch; a restart after it
+ran finds the conversation busy or the request id already present and neither
+doubles the continue nor the line.
+
+The host contract (implemented per harness; nothing shared depends on one):
+
+```ts
+type AccountsHost = {
+  accounts?: { groups(): AccountGroup[] | Promise<AccountGroup[]> }; // read only
+  conversation?: (id) => {
+    entries(query?, limit?, cursor?): Promise<{ items: EntryLike[]; next?: unknown }>;
+    live(): Promise<{ run?: unknown; runFailure?: { taskId?: string; reason?: string; detail?: string } }>;
+    model(): Promise<{ provider: string; modelId: string } | undefined>;
+    configure(change: { model: { provider: string; modelId: string } }): Promise<void>;
+    continue(requestId: string): Promise<"placed" | "duplicate" | "busy">;
+    line(line: ChatLine): Promise<void>;
+  };
+  resting?: { load(): RestingUntil; save(resting: RestingUntil): void };
+  on?(event: "run_end", handler: (event: RunEndSignal) => unknown): unknown;
+  now?(): number;
+  log?(message: string): void;
+};
+```
+
+`AccountGroup` is `{ base, order: string[], auto?, accounts?: { id, servable? }[] }`.
+`ChatLine` carries `kind` (`fallback.account-switch` or
+`fallback.accounts-resting`), a `requestId`, `text`, and `data` (`text`,
+`from`, `to`, `why`, `detail`, `taskId` for a switch; `text`, `base`,
+`accounts`, `taskId`, `detail` for the all-resting stop). The host writes the
+line as a passive entry (no model messages) and never calls a relay: the relay
+only stores and serves accounts; the harness switches.
+
+The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
+`worker.ts`, `shared/pi.ts`): it contributes the extension through
+`HarnessPlugins`, reads account groups from `/etc/pi/accounts.json`
+(`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
+or the root object as the row map), and needs the host's model catalog to carry
+the per-account provider ids (for example `anthropic-2`) the relay routes.
+`pnpm pack:pc` builds the reproducible `pi-fallback-provider-<version>-pc.tar.gz`
+carrying `pc.json`, the durable half, the shared modules, and the plugin files.
+
 ### Compatibility with pi internals
 
 The `/login` account picker wraps `ModelRuntime.login`, reached through

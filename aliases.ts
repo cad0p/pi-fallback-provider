@@ -17,34 +17,15 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Api, Model, Provider } from "@earendil-works/pi-ai";
-import type { ScopedModel } from "@earendil-works/pi-coding-agent";
+
+import { parseAliasId } from "./accounts";
+
+export { parseAliasId };
+export { buildModelOrder, indexOfScoped, parseModelEntry } from "./policy";
 
 // ---------------------------------------------------------------------------
 // §2. Sibling-slot parser + grouping (pure)
 // ---------------------------------------------------------------------------
-
-function isDigit(ch: string): boolean {
-  return ch >= "0" && ch <= "9";
-}
-
-/**
- * Split an auth entry id at the FIRST `-<digits>` boundary.
- *
- *   opencode-2-work → { base: "opencode", account: "2-work" }
- *   opencode-go-2   → { base: "opencode-go", account: "2" }
- *   opencode-personal → null (non-numeric suffix, not recognized)
- *   opencode          → null (no suffix)
- */
-export function parseAliasId(entryId: string): { base: string; account: string } | null {
-  for (let i = 0; i < entryId.length - 1; i++) {
-    if (entryId[i] === "-" && isDigit(entryId[i + 1])) {
-      const base = entryId.slice(0, i);
-      if (!base) return null;
-      return { base, account: entryId.slice(i + 1) };
-    }
-  }
-  return null;
-}
 
 /**
  * Group alias entry ids by base provider. Dedups, sorts each group
@@ -1347,44 +1328,5 @@ export function runKeyedPhase2(deps: KeyedPhase2Deps): KeyedPhase2Outcome {
   return { result, keySkip: false };
 }
 
-// ---------------------------------------------------------------------------
-// §8. Cycle ordering over live ctx.scopedModels (pure)
-// ---------------------------------------------------------------------------
-
-/** Split a "provider/id" string (id may contain slashes). */
-export function parseModelEntry(s: string): { provider: string; id: string } {
-  const slash = s.indexOf("/");
-  if (slash === -1) return { provider: "", id: s };
-  return { provider: s.slice(0, slash), id: s.slice(slash + 1) };
-}
-
-/**
- * Build the ordered list of models to try: walk the live scope from the
- * cursor, skipping the current model. Empty scope → no candidates.
- */
-export function buildModelOrder(
-  scoped: ReadonlyArray<ScopedModel>,
-  currentProvider: string,
-  currentId: string,
-  cursor: number,
-): Array<{ provider: string; id: string }> {
-  if (scoped.length === 0) return [];
-  const start = ((cursor % scoped.length) + scoped.length) % scoped.length;
-  const order: Array<{ provider: string; id: string }> = [];
-  for (let i = 0; i < scoped.length; i++) {
-    const entry = scoped[(start + i) % scoped.length];
-    if (entry.model.provider === currentProvider && entry.model.id === currentId) continue;
-    order.push({ provider: entry.model.provider, id: entry.model.id });
-  }
-  return order;
-}
-
-/** Index of a provider/id in the live scope (-1 when absent). */
-export function indexOfScoped(
-  scoped: ReadonlyArray<ScopedModel>,
-  provider: string,
-  id: string,
-): number {
-  return scoped.findIndex((e) => e.model.provider === provider && e.model.id === id);
-}
+// §8. Cycle ordering over live ctx.scopedModels moved to policy.ts (re-exported above).
 

@@ -1,0 +1,172 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  DEFAULT_REST_MS,
+  SIGNED_OUT_REST_MS,
+  accountErrorLabel,
+  classifyAccountError,
+  oneLine,
+  parseResetAt,
+  restUntilFor,
+} from "./classify";
+
+describe("classifyAccountError: errors another account can fix", () => {
+  it.each([
+    // quota / usage / plan limits (pi-ai NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN + provider shapes)
+    ["GoUsageLimitError", "limit"],
+    ["FreeUsageLimitError", "limit"],
+    ["Monthly usage limit reached", "limit"],
+    ['{"code":"1308","message":"The plan usage limit has been reached"}', "limit"],
+    ["You have reached your monthly allowance limit", "limit"],
+    ["Monthly Google AI Ultra allowance reached", "limit"],
+    ["This model is not available on the Google AI Ultra plan", "limit"],
+    ["subscription_sharing_usage_limit_exceeded", "limit"],
+    ["subscription_sharing_workplace_individual_usage_limit_exceeded", "limit"],
+    ["quota exceeded", "limit"],
+    ["You've hit your limit · resets 5pm (UTC)", "limit"],
+    ["Rate limit reached for claude-sonnet-4 in organization org-123", "limit"],
+    ["429 Too Many Requests", "limit"],
+    ['{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}', "limit"],
+    ["ResourceExhausted: quota exceeded", "limit"],
+    ["ThrottlingException: Rate exceeded", "limit"],
+    // out of credit / billing
+    [
+      '{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}',
+      "credit",
+    ],
+    ["insufficient_quota", "credit"],
+    ["You exceeded your current quota, please check your plan and billing details.", "credit"],
+    ["You do not have enough available balance to use this model", "credit"],
+    ["out of budget", "credit"],
+    ["insufficient_credits: add credits to continue", "credit"],
+    ["Your account is out of credits", "credit"],
+    ["402 Payment Required", "credit"],
+    ["billing hard limit reached", "credit"],
+    // signed out / credentials
+    ["401 Unauthorized", "signed-out"],
+    ["invalid_api_key", "signed-out"],
+    ["Incorrect API key provided: sk-ant-...", "signed-out"],
+    ["invalid x-api-key", "signed-out"],
+    ["authentication_error: invalid credentials", "signed-out"],
+    ["API key not valid. Please pass a valid API key.", "signed-out"],
+    ["Your sign-in expired. Please sign in again.", "signed-out"],
+    ["OAuth token refresh failed: invalid_grant", "signed-out"],
+    ["ACCESS_TOKEN_SCOPE_INSUFFICIENT", "signed-out"],
+    ["The access token has expired", "signed-out"],
+    ["account deactivated", "signed-out"],
+  ])("classifies %j as %s", (text, expected) => {
+    expect(classifyAccountError(text)).toBe(expected);
+  });
+});
+
+describe("classifyAccountError: errors another account cannot fix", () => {
+  it.each([
+    // bad request / context / content / model
+    ["400 Bad Request", null],
+    ['{"type":"error","error":{"type":"invalid_request_error","message":"messages: text content blocks must be non-empty"}}', null],
+    ["invalid_request_error", null],
+    ["context_length_exceeded", null],
+    ["This model's maximum context length is 128000 tokens. However, you requested 200000 tokens.", null],
+    ["prompt is too long: 210000 tokens > 200000 maximum", null],
+    ["content_filter", null],
+    ["Your request was rejected by the safety system", null],
+    ["model_not_found: The model `gpt-99` does not exist", null],
+    ["404 Not Found", null],
+    ["validation error: invalid parameter max_tokens", null],
+    // network / transport
+    ["fetch failed", null],
+    ["read ECONNRESET", null],
+    ["connect ETIMEDOUT 1.2.3.4:443", null],
+    ["socket hang up", null],
+    ["network error", null],
+    ["The request timed out", null],
+    ["stream ended without message_stop", null],
+    ["Anthropic stream ended before message_stop", null],
+    ["WebSocket closed", null],
+    ["http2 request did not get a response", null],
+    ["connection reset by peer", null],
+    ["ENOTFOUND api.anthropic.com", null],
+    // server / capacity
+    ["overloaded_error: Overloaded", null],
+    ["500 Internal Server Error", null],
+    ["502 Bad Gateway", null],
+    ["503 Service Unavailable", null],
+    ["The server is temporarily unavailable", null],
+    ["The provider returned error", null],
+    ['"type":"api_error"', null],
+    ["provider finish_reason: error", null],
+    ["model is at capacity", null],
+    // not an error
+    ["", null],
+    ["error", null],
+    ["Unknown error", null],
+    ["Aborted", null],
+  ])("does not classify %j as account-fixable", (text, expected) => {
+    expect(classifyAccountError(text)).toBe(expected);
+  });
+
+  it("accepts undefined and null", () => {
+    expect(classifyAccountError(undefined)).toBeNull();
+    expect(classifyAccountError(null)).toBeNull();
+    expect(classifyAccountError("   ")).toBeNull();
+  });
+
+  it("names the three reasons the chat line says", () => {
+    expect(accountErrorLabel("limit")).toBe("limit reached");
+    expect(accountErrorLabel("credit")).toBe("out of credit");
+    expect(accountErrorLabel("signed-out")).toBe("signed out");
+  });
+});
+
+describe("reset time parsing", () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0, 0); // 2026-12-22T12:00:00Z
+
+  it("parses a clock time with UTC (Anthropic usage limit)", () => {
+    expect(parseResetAt("You've hit your limit · resets 5pm (UTC)", now)).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(parseResetAt("You've hit your limit · resets 5pm (UTC)", Date.UTC(2026, 11, 22, 18, 0, 0))).toBe(
+      Date.UTC(2026, 11, 23, 17, 0, 0),
+    );
+    expect(parseResetAt("resets at 00:30 UTC", now)).toBe(Date.UTC(2026, 11, 23, 0, 30, 0));
+  });
+
+  it("parses a relative duration", () => {
+    expect(parseResetAt("Resets in 5h 18m", now)).toBe(now + (5 * 3600 + 18 * 60) * 1000);
+    expect(parseResetAt("resets in 2d 4h", now)).toBe(now + (2 * 24 + 4) * 3600 * 1000);
+    expect(parseResetAt("Please try again in 20s", now)).toBe(now + 20_000);
+    expect(parseResetAt("Rate limit reached. Please retry after 30 seconds.", now)).toBe(now + 30_000);
+    expect(parseResetAt("retry-after: 120", now)).toBe(now + 120_000);
+  });
+
+  it("parses an ISO timestamp", () => {
+    expect(parseResetAt("resets at 2026-12-23T00:00:00Z", now)).toBe(Date.UTC(2026, 11, 23, 0, 0, 0));
+  });
+
+  it("returns undefined when the text has no usable reset time", () => {
+    expect(parseResetAt("insufficient_quota", now)).toBeUndefined();
+    expect(parseResetAt("resets in 0s", now)).toBeUndefined();
+    expect(parseResetAt(undefined, now)).toBeUndefined();
+    expect(parseResetAt(null, now)).toBeUndefined();
+  });
+
+  it("rests until the parsed reset, else a default by reason", () => {
+    expect(restUntilFor("You've hit your limit · resets 5pm (UTC)", "limit", now)).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(restUntilFor("quota exceeded", "limit", now)).toBe(now + DEFAULT_REST_MS);
+    expect(restUntilFor("credit balance is too low", "credit", now)).toBe(now + DEFAULT_REST_MS);
+    expect(restUntilFor("sign-in expired", "signed-out", now)).toBe(now + SIGNED_OUT_REST_MS);
+    expect(restUntilFor("resets in 0s", "limit", now)).toBe(now + DEFAULT_REST_MS);
+  });
+});
+
+describe("oneLine", () => {
+  it("collapses whitespace and newlines to one line", () => {
+    expect(oneLine("  rate limit\n  reached\t now  ")).toBe("rate limit reached now");
+  });
+
+  it("truncates long text with an ellipsis", () => {
+    const long = "a".repeat(300);
+    const result = oneLine(long, 40);
+    expect(result.length).toBe(40);
+    expect(result.endsWith("…")).toBe(true);
+    expect(oneLine("short", 40)).toBe("short");
+  });
+});

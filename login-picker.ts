@@ -23,7 +23,19 @@
 
 import type { AuthInteraction, AuthPrompt, AuthType, LoginOptions } from "@earendil-works/pi-ai";
 
-import { parseAliasId } from "./aliases";
+import {
+  accountIdFor,
+  accountNumberOf,
+  leadingAccountNumber,
+  nextFreeNumber,
+  parseAliasId,
+  parseNicknameInput,
+  usedAccountNumbers,
+} from "./accounts";
+import type { ParsedInput } from "./accounts";
+
+export { accountIdFor, accountNumberOf, nextFreeNumber, parseNicknameInput, usedAccountNumbers } from "./accounts";
+export type { ParsedInput } from "./accounts";
 
 // ---------------------------------------------------------------------------
 // §1. Wording (kept in one place so tests and README agree)
@@ -54,25 +66,6 @@ export interface AccountSlot {
   number: number;
 }
 
-function leadingNumber(account: string): number | undefined {
-  const match = /^\d+/.exec(account);
-  if (!match) return undefined;
-  const value = Number(match[0]);
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-/**
- * Account number of one auth entry id for `base`: the bare base id counts as
- * account 1, an alias id ("opencode-2-work") as its leading integer.
- * Returns undefined when the id is not a slot of that base.
- */
-export function accountNumberOf(entryId: string, base: string): number | undefined {
-  if (entryId === base) return 1;
-  const parsed = parseAliasId(entryId);
-  if (!parsed || parsed.base !== base) return undefined;
-  return leadingNumber(parsed.account);
-}
-
 function compareSlots(a: AccountSlot, b: AccountSlot): number {
   if (a.number !== b.number) return a.number - b.number;
   if (a.account !== b.account) return a.account < b.account ? -1 : 1;
@@ -100,7 +93,7 @@ export function collectSlots(args: {
     }
     const parsed = parseAliasId(key);
     if (!parsed || parsed.base !== args.base) continue;
-    const number = leadingNumber(parsed.account);
+    const number = leadingAccountNumber(parsed.account);
     if (number === undefined) continue;
     slots.set(key, { id: key, account: parsed.account, number });
   }
@@ -126,44 +119,9 @@ export function buildAccountSelectPrompt(
     : { type: "select", message: PICKER_MESSAGE, options, signal };
 }
 
-/** Account numbers already used by ANY slot of `base`, credential type aside. */
-export function usedAccountNumbers(base: string, authKeys: readonly string[]): number[] {
-  const used = new Set<number>();
-  for (const key of authKeys) {
-    const number = accountNumberOf(key, base);
-    if (number !== undefined) used.add(number);
-  }
-  return [...used].sort((a, b) => a - b);
-}
-
-/**
- * Smallest unused account number for `base`, where the bare base id counts
- * as 1. The picker offers it as the placeholder, so a blank reply lands on
- * the lowest free slot instead of clobbering an account.
- */
-export function nextFreeNumber(base: string, authKeys: readonly string[]): number {
-  const used = new Set(usedAccountNumbers(base, authKeys));
-  let candidate = 1;
-  while (used.has(candidate)) candidate += 1;
-  return candidate;
-}
-
-/**
- * Provider id for an account: number 1 without a nickname IS the base id
- * (pi's own entry); everything else becomes `<base>-<n>[-<nick>]`. No
- * automatic suffix — a slot only carries what the user typed.
- */
-export function accountIdFor(base: string, number: number, nickname?: string): string {
-  const nick = nickname !== undefined && nickname.trim() !== "" ? nickname.trim() : undefined;
-  if (number === 1 && nick === undefined) return base;
-  return `${base}-${number}${nick === undefined ? "" : `-${nick}`}`;
-}
-
 // ---------------------------------------------------------------------------
 // §3. Input validation (pure)
 // ---------------------------------------------------------------------------
-
-export type ParsedInput<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 /**
  * Account-number reply: empty accepts the placeholder (undefined value),
@@ -180,21 +138,6 @@ export function parseAccountInput(raw: string): ParsedInput<number | undefined> 
     return { ok: false, reason: "the account number must be 1 or greater" };
   }
   return { ok: true, value };
-}
-
-/**
- * Optional nickname reply: empty means "no nickname" (undefined), otherwise
- * lowercased and limited to `[a-z0-9-]+`. Dashes are NOT auto-suffixed onto
- * the account number — the caller joins id and nickname.
- */
-export function parseNicknameInput(raw: string): ParsedInput<string | undefined> {
-  const trimmed = raw.trim();
-  if (trimmed === "") return { ok: true, value: undefined };
-  const lower = trimmed.toLowerCase();
-  if (!/^[a-z0-9-]+$/.test(lower)) {
-    return { ok: false, reason: "a nickname may only contain lowercase letters, digits and dashes" };
-  }
-  return { ok: true, value: lower };
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,14 @@
+{
+  "name": "fallbackaccounts",
+  "version": "0.2.0",
+  "label": "pc",
+  "durable": "durable/index.ts",
+  "tools": [],
+  "ops": [],
+  "authority": {
+    "network": "none",
+    "filesystem": "none",
+    "secrets": "none"
+  },
+  "disclosure": "When a conversation's run ends in a model error another account can fix (limit reached, out of credit, signed out), moves that conversation to the next account of the same provider in the person's order and continues it. It writes one chat line saying from which account, to which, and why. It reads the account list the host supplies, configures the conversation's model, submits a continue and writes a passive entry; it sends nothing, holds no key, and never changes the relay."
+}

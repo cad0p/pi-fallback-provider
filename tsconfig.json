@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "types": ["node"]
   },
@@ -13,9 +14,14 @@
   // runtime, so it never ships. Every source file is typechecked.
   "include": [
     "index.ts",
+    "accounts.ts",
+    "classify.ts",
+    "durable/index.ts",
+    "shared/pi.ts",
     "aliases.ts",
     "boundary.ts",
     "login-picker.ts",
+    "policy.ts",
     "*.test.ts",
     "test/**/*.ts",
     "vitest.config.mts"
