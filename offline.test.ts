@@ -165,9 +165,9 @@ describe("a network failure is not the account's failure", () => {
     const handler = createBoundaryHandler(deps);
 
     await handler(makeEvent(), at("a/m1", EAI_AGAIN, "a")); // the evidence hop
-    let ctx = at("b/m2", FETCH_FAILED, "b");
+    // One context for the whole stretch, so what the person was told accumulates.
+    const ctx = at("b/m2", FETCH_FAILED, "b");
     for (let turn = 0; turn < 24; turn++) {
-      ctx = at("b/m2", FETCH_FAILED, "b");
       const result = await handler(makeEvent(), ctx);
       expect(result?.continue).toBe(true);
     }

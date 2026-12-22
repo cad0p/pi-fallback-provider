@@ -1967,15 +1967,17 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
 describe("the network evidence", () => {
   it("names the endpoint, not the account slot, and needs a second failure", () => {
-    // "mistral-6-api" and "mistral-6-api-2" share one baseUrl: a sibling is the
-    // SAME endpoint in the evidence, never a second host. A second failure of it
-    // still says the request cannot leave the machine.
-    expect(transportHost("mistral-6-api")).toBe("mistral-6-api");
-    expect(transportHost("mistral-6-api-2")).toBe("mistral-6-api");
+    // The sibling convention splits at the first dash-digit, so "mistral-6-api"
+    // and "mistral-8-dev" are two SLOTS of the provider "mistral" — the person's
+    // whole ring is one endpoint. A second failure of it still says the request
+    // cannot leave the machine.
+    expect(transportHost("mistral-6-api")).toBe("mistral");
+    expect(transportHost("mistral-8-dev")).toBe("mistral");
+    expect(transportHost("openrouter")).toBe("openrouter");
     const memory = createTransportMemory();
     expect(memory.noteTransportFailure(transportHost("mistral-6-api")).offline).toBe(false);
     const second = memory.noteTransportFailure(transportHost("mistral-6-api-2"));
-    expect(second.hosts).toEqual(["mistral-6-api"]);
+    expect(second.hosts).toEqual(["mistral"]);
     expect(second.offline).toBe(true);
   });
 
