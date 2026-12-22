@@ -15,10 +15,13 @@ import {
   noCandidateMessage,
   STATUS_KEY,
   buildDelayPolicy,
+  OFFLINE_STATUS,
   candidateOrder,
   createBoundaryHandler,
   createEpisodeState,
   createPreAnnounceHandler,
+  createTransportMemory,
+  transportHost,
   episodeElapsedMs,
   fallbackDelayMs,
   findLastErroredAssistantEntryId,
@@ -153,7 +156,7 @@ function makeDeps(overrides: Partial<BoundaryDeps> = {}): BoundaryDeps {
 
 /** Pre-announce handler with the shared episode state wired like `index.ts`. */
 function makePreAnnounce(
-  overrides: Partial<Pick<BoundaryDeps, "getCursor" | "debug" | "episode">> & {
+  overrides: Partial<Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "transport">> & {
     now?: () => number;
   } = {},
 ) {
@@ -1957,3 +1960,65 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(said(ctx)).toContain("2020-03-01 00:00 UTC");
   });
 });
+
+// ---------------------------------------------------------------------------
+// The network, which is nobody's account
+// ---------------------------------------------------------------------------
+
+describe("the network evidence", () => {
+  it("names the endpoint, not the account slot, and needs a second failure", () => {
+    // "mistral-6-api" and "mistral-6-api-2" share one baseUrl: a sibling is the
+    // SAME endpoint in the evidence, never a second host. A second failure of it
+    // still says the request cannot leave the machine.
+    expect(transportHost("mistral-6-api")).toBe("mistral-6-api");
+    expect(transportHost("mistral-6-api-2")).toBe("mistral-6-api");
+    const memory = createTransportMemory();
+    expect(memory.noteTransportFailure(transportHost("mistral-6-api")).offline).toBe(false);
+    const second = memory.noteTransportFailure(transportHost("mistral-6-api-2"));
+    expect(second.hosts).toEqual(["mistral-6-api"]);
+    expect(second.offline).toBe(true);
+  });
+
+  it("a provider's answer forgets the failures, and so does a finished run", () => {
+    const memory = createTransportMemory();
+    memory.noteTransportFailure("a");
+    memory.noteTransportFailure("b");
+    expect(memory.offline()).toBe(true);
+
+    memory.noteAnswer();
+    expect(memory.offline()).toBe(false);
+    expect(memory.noteTransportFailure("c").offline).toBe(false);
+
+    memory.noteTransportFailure("d");
+    memory.reset();
+    expect(memory.offline()).toBe(false);
+  });
+});
+
+describe("createPreAnnounceHandler — while the network is out", () => {
+  it("says offline in the footer instead of promising a switch", async () => {
+    const transport = createTransportMemory();
+    transport.noteTransportFailure("a");
+    transport.noteTransportFailure("b");
+    const ctx = readyContext();
+
+    await makePreAnnounce({ transport })({ outcome: "error" }, ctx);
+
+    // A banner reading "next: b/m2 if retries fail" would promise a switch the
+    // boundary will not make: the account is kept and the network is waited for.
+    expect(ctx.ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, OFFLINE_STATUS);
+  });
+
+  it("forgets the network trouble when a turn completes", async () => {
+    const transport = createTransportMemory();
+    transport.noteTransportFailure("a");
+    transport.noteTransportFailure("b");
+    const pre = makePreAnnounce({ transport });
+
+    await pre({ outcome: "completed" }, readyContext());
+
+    // The next endpoint is judged on its own answer, not on yesterday's outage.
+    expect(transport.offline()).toBe(false);
+  });
+});
+

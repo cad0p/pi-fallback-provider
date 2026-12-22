@@ -63,6 +63,7 @@ import {
   buildDelayPolicy,
   createBareRests,
   createBoundaryHandler,
+  createTransportMemory,
   createEpisodeState,
   createPreAnnounceHandler,
   resetEpisodeStatus,
@@ -336,6 +337,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // A bare 429 leaves no shared rest, but this process remembers it for a minute
   // so two such accounts cannot switch back and forth forever.
   const bareRests = createBareRests();
+  // What this run has learnt about the network (boundary.ts's TransportMemory):
+  // a transport failure says nothing about the account, and a second one with no
+  // provider answer in between says the network is out — so the run keeps its
+  // account and waits instead of walking the whole ring (owner report,
+  // 2026-12-22). One memory, given to both handlers: a completed turn clears it.
+  const transport = createTransportMemory();
 
   const boundaryDeps: BoundaryDeps = {
     // The handler passes the live registry object it obtained from
@@ -362,6 +369,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     delay: buildDelayPolicy(process.env),
     rests: restStore,
     bareRests,
+    transport,
     // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
     // wait is cancelled by observing the user's own interrupt instead.
     watchCancel: (boundaryCtx, onCancel) => {
@@ -382,6 +390,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     episode,
     rests: boundaryDeps.rests,
     bareRests: boundaryDeps.bareRests,
+    transport: boundaryDeps.transport,
   });
 
   // Main hook: pi's retries, compaction, and queued continuations are done.
