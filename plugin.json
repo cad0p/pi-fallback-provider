@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "pc.fallback-accounts",
+  "version": "0.2.0",
+  "title": "Fallback accounts",
+  "description": "When a conversation's run ends on a limit, credit or sign-in error, moves the conversation to the next account of its provider in the person's order and continues."
+}
