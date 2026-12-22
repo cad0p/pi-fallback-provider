@@ -377,6 +377,28 @@ when there is no exact entry **and** the provider is in the alias map, retry
 `<base>/modelId`. An alias-specific key therefore still wins over the base
 one.
 
+### Shared modules for other hosts
+
+The extension's account naming and fallback policy live in two framework-free
+modules with their own package entry points, so a durable continuation host or
+a model relay can follow the same rules without depending on pi's extension
+API or on Node:
+
+- `@cad0p/pi-fallback-provider/accounts` — `parseAliasId`,
+  `leadingAccountNumber`, `accountNumberOf`, `usedAccountNumbers`,
+  `nextFreeNumber`, `accountIdFor`, `parseNicknameInput`.
+- `@cad0p/pi-fallback-provider/policy` — scoped-model ordering
+  (`parseModelEntry`, `buildModelOrder`, `indexOfScoped`), inter-attempt
+  pacing and the error episode (`buildDelayPolicy`, `fallbackDelayMs`,
+  `sleepAbortable`, `formatPreAnnounceBanner`, `formatDuration`), and
+  ordered-account selection with resting accounts (`nextAccount`,
+  `earliestRestEnd`, `markResting`, `isResting`, `clearResting`,
+  `pruneResting`).
+
+`accounts.cases.json` records the naming cases behind `accounts.ts`;
+`accounts.test.ts` runs them and a host in another language can pin a copy
+and run the same cases.
+
 ### Compatibility with pi internals
 
 The `/login` account picker wraps `ModelRuntime.login`, reached through

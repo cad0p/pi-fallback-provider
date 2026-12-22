@@ -3,6 +3,12 @@
   "version": "0.2.0",
   "description": "Automatic model cycling when the pi agent gets stuck on errors",
   "main": "index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./accounts": "./accounts.ts",
+    "./policy": "./policy.ts",
+    "./package.json": "./package.json"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/cad0p/pi-fallback-provider"

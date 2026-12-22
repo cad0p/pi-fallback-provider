@@ -1,0 +1,230 @@
+{
+  "version": 1,
+  "parse": [
+    {
+      "id": "opencode-2-work",
+      "result": {
+        "base": "opencode",
+        "account": "2-work"
+      }
+    },
+    {
+      "id": "opencode-go-2",
+      "result": {
+        "base": "opencode-go",
+        "account": "2"
+      }
+    },
+    {
+      "id": "anthropic-2-api",
+      "result": {
+        "base": "anthropic",
+        "account": "2-api"
+      }
+    },
+    {
+      "id": "anthropic-1-work",
+      "result": {
+        "base": "anthropic",
+        "account": "1-work"
+      }
+    },
+    {
+      "id": "opencode-personal",
+      "result": null
+    },
+    {
+      "id": "opencode",
+      "result": null
+    },
+    {
+      "id": "opencode-22",
+      "result": {
+        "base": "opencode",
+        "account": "22"
+      }
+    },
+    {
+      "id": "opencode-",
+      "result": null
+    },
+    {
+      "id": "-2",
+      "result": null
+    },
+    {
+      "id": "",
+      "result": null
+    }
+  ],
+  "number": [
+    {
+      "id": "anthropic",
+      "base": "anthropic",
+      "result": 1
+    },
+    {
+      "id": "anthropic-2-work",
+      "base": "anthropic",
+      "result": 2
+    },
+    {
+      "id": "anthropic-2-api",
+      "base": "anthropic",
+      "result": 2
+    },
+    {
+      "id": "anthropic-02",
+      "base": "anthropic",
+      "result": 2
+    },
+    {
+      "id": "opencode-2",
+      "base": "anthropic",
+      "result": null
+    },
+    {
+      "id": "anthropic-personal",
+      "base": "anthropic",
+      "result": null
+    },
+    {
+      "id": "anthropic-",
+      "base": "anthropic",
+      "result": null
+    }
+  ],
+  "nextFree": [
+    {
+      "base": "anthropic",
+      "keys": [
+        "anthropic"
+      ],
+      "result": 2
+    },
+    {
+      "base": "anthropic",
+      "keys": [],
+      "result": 1
+    },
+    {
+      "base": "anthropic",
+      "keys": [
+        "anthropic-2"
+      ],
+      "result": 1
+    },
+    {
+      "base": "anthropic",
+      "keys": [
+        "anthropic",
+        "anthropic-2",
+        "anthropic-3"
+      ],
+      "result": 4
+    },
+    {
+      "base": "anthropic",
+      "keys": [
+        "anthropic",
+        "anthropic-3"
+      ],
+      "result": 2
+    },
+    {
+      "base": "anthropic",
+      "keys": [
+        "opencode-2",
+        "anthropic-2-api"
+      ],
+      "result": 1
+    },
+    {
+      "base": "opencode",
+      "keys": [
+        "opencode-2",
+        "opencode-go-3"
+      ],
+      "result": 1
+    }
+  ],
+  "accountId": [
+    {
+      "base": "anthropic",
+      "number": 1,
+      "result": "anthropic"
+    },
+    {
+      "base": "anthropic",
+      "number": 1,
+      "nickname": "",
+      "result": "anthropic"
+    },
+    {
+      "base": "anthropic",
+      "number": 2,
+      "result": "anthropic-2"
+    },
+    {
+      "base": "anthropic",
+      "number": 2,
+      "nickname": "api",
+      "result": "anthropic-2-api"
+    },
+    {
+      "base": "anthropic",
+      "number": 1,
+      "nickname": "work",
+      "result": "anthropic-1-work"
+    },
+    {
+      "base": "opencode",
+      "number": 3,
+      "nickname": "personal",
+      "result": "opencode-3-personal"
+    },
+    {
+      "base": "anthropic",
+      "number": 2,
+      "nickname": " work ",
+      "result": "anthropic-2-work"
+    }
+  ],
+  "nickname": [
+    {
+      "raw": "",
+      "result": {
+        "ok": true,
+        "value": null
+      }
+    },
+    {
+      "raw": "Work",
+      "result": {
+        "ok": true,
+        "value": "work"
+      }
+    },
+    {
+      "raw": " team-2 ",
+      "result": {
+        "ok": true,
+        "value": "team-2"
+      }
+    },
+    {
+      "raw": "api_key",
+      "result": {
+        "ok": false,
+        "reason": "a nickname may only contain lowercase letters, digits and dashes"
+      }
+    },
+    {
+      "raw": "api key",
+      "result": {
+        "ok": false,
+        "reason": "a nickname may only contain lowercase letters, digits and dashes"
+      }
+    }
+  ]
+}

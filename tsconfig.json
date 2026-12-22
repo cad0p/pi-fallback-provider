@@ -13,9 +13,11 @@
   // runtime, so it never ships. Every source file is typechecked.
   "include": [
     "index.ts",
+    "accounts.ts",
     "aliases.ts",
     "boundary.ts",
     "login-picker.ts",
+    "policy.ts",
     "*.test.ts",
     "test/**/*.ts",
     "vitest.config.mts"
