@@ -5,6 +5,7 @@
   "durable": "durable/index.ts",
   "tools": [],
   "ops": [],
+  "provides": ["accounts"],
   "authority": {
     "network": "none",
     "filesystem": "none",

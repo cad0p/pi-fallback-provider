@@ -104,6 +104,10 @@ describe("Pi Roam plugin wrapper", () => {
     expect(pc.durable).toBe("durable/index.ts");
     expect(pc.tools).toEqual([]);
     expect(pc.ops).toEqual([]);
+    // WHAT THIS HALF IS, SAID BY ITSELF (2026-12-22): a host reads pc.json's
+    // provides to find the accounts half by what it declares, never by the
+    // name its release happens to install under.
+    expect(pc.provides).toEqual(["accounts"]);
     const pack = read("scripts/pack-pc.sh");
     for (const file of ["durable/index.ts", "shared/pi.ts", "accounts.ts", "classify.ts", "policy.ts", "plugin.json", "plugin.ts", "worker.ts"]) {
       expect(pack, file).toContain(file.split("/").pop() as string);
