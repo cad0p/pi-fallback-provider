@@ -29,6 +29,23 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: cad0p/semver-calver-release/npm-publish@v1
+      - uses: actions/checkout@v4
+      # A publish that prints "+" is not a fact (2026-12-22: 0.2.0-20261222.1's
+      # metadata went up, its tarball 404'd, @next pointed at it, and this job
+      # was green). The step below decides, so this one may not fail the job on
+      # its own: a 409 "equivalent entry already exists" on a re-run is exactly
+      # the case where the bytes may be fine.
+      - id: publish
+        uses: cad0p/semver-calver-release/npm-publish@v1
+        continue-on-error: true
         with:
           tag: v${{ needs.release.outputs.version }}
+      - name: The published version is downloadable, intact, and on next
+        if: always()
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          bash scripts/verify-published.sh "$name" "${{ needs.release.outputs.version }}" --next
+      - name: The publish step did not succeed but the bytes are fine
+        if: always() && steps.publish.outcome == 'failure'
+        run: echo "::warning::npm-publish reported failure (often a 409 on a re-run); scripts/verify-published.sh proved the tarball and next are correct."
