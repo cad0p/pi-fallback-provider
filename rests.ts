@@ -69,6 +69,14 @@ function sleepSync(ms: number): void {
  */
 function withLock<T>(path: string, warn: Warn, critical: () => T): T | undefined {
   const lock = `${path}.lock`;
+  // The directory is made first: the lock is created with "wx", and a missing
+  // directory would otherwise look like a lock failure and drop the mark.
+  try {
+    mkdirSync(dirname(lock), { recursive: true });
+  } catch (err) {
+    warn(`fallback rest directory not made for ${path}: ${String(err)}`);
+    return undefined;
+  }
   const deadline = Date.now() + 2_000;
   let held = false;
   while (!held) {

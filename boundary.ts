@@ -485,7 +485,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // on a date must not be asked again in an hour. Only a reason another
       // account can fix rests it — a bad request would repeat everywhere, so it
       // is switched away from without being rested.
-      if (deps.rests) {
+      if (deps.rests || deps.bareRests) {
         const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
         const text = failed?.text ?? "";
         // The account that failed is the one the ERRORING message names, not
