@@ -49,3 +49,29 @@ jobs:
       - name: The publish step did not succeed but the bytes are fine
         if: always() && steps.publish.outcome == 'failure'
         run: echo "::warning::npm-publish reported failure (often a 409 on a re-run); scripts/verify-published.sh proved the tarball and next are correct."
+
+  # THE ARCHIVE THE SLICES PIN. pc-tenant's image pulls every pinned extension
+  # from a release asset (image/build.sh, PC_SLICE_EXT_*), and until 2026-12-22
+  # this repository uploaded none: the pc archive a host loads existed only when
+  # somebody built it by hand, so there was nothing to pin and no way to rebuild
+  # what a slice runs. pack-pc.sh is reproducible (sorted names, fixed owner,
+  # mode and mtime, gzip without a name or a time), so the asset is the same
+  # bytes for the same tag. The release itself is immutable once created; this
+  # uploads beside it, and --clobber keeps a re-run honest on the same tag.
+  package:
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Build the pc archive for the tag
+        run: bash scripts/pack-pc.sh dist "${{ needs.release.outputs.version }}"
+      - name: Upload it beside the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v${{ needs.release.outputs.version }}" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+
