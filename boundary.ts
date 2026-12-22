@@ -444,6 +444,11 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
   event: AgentBeforeSettleEventLike,
   ctx: BoundaryContextLike,
 ) => Promise<BoundaryResult | undefined> {
+  // The process's own memory of bare rate limits, made here when the caller
+  // supplies none: a host that wires no store at all is exactly where the owner
+  // found the ping-pong (two accounts both answering 429, no warning), so the
+  // memory cannot depend on the caller remembering to pass it.
+  const bareRests = deps.bareRests ?? createBareRests();
   return async (event, ctx) => {
     // The shared rule, not a local one: a terminal error is what settle.ts says
     // it is (any error pi settled on), and a person's stop never reaches here —
@@ -485,7 +490,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // on a date must not be asked again in an hour. Only a reason another
       // account can fix rests it — a bad request would repeat everywhere, so it
       // is switched away from without being rested.
-      if (deps.rests || deps.bareRests) {
+      if (deps.rests || bareRests) {
         const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
         const text = failed?.text ?? "";
         // The account that failed is the one the ERRORING message names, not
@@ -502,7 +507,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
           if (isBareRateLimit(text, now)) {
             // No shared rest (owner rule 5) — but the process remembers, so two
             // accounts that both answer 429 cannot switch back and forth.
-            deps.bareRests?.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
+            bareRests.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
             deps.debug(`bare rate limit on ${account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
           } else {
             const until = restUntilFor(text, category, now);
@@ -511,7 +516,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
           }
         }
       }
-      restingNow = { ...(deps.bareRests?.read(now) ?? {}), ...(deps.rests?.read(now) ?? {}) };
+      restingNow = { ...bareRests.read(now), ...(deps.rests?.read(now) ?? {}) };
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
       previous = current ? `${current.provider}/${current.id}` : "unknown";
     } catch (err) {

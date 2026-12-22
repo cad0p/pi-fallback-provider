@@ -119,6 +119,21 @@ describe("the shared rest store", () => {
     expect(said).toEqual([]);
   });
 
+  it("a lock that cannot be removed lets the mark return, and the rest holds in memory", () => {
+    // A DIRECTORY named like the lock: it can be stat'ed, never unlinked. The
+    // loop's deadline ends the wait; the mark is kept in memory with one warning
+    // (owner review, 2026-12-22: a bare retry spun here and froze pi).
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(dir, "a.json.lock"), { recursive: true });
+    const said: string[] = [];
+    const store = createRestStore(dir, (m) => said.push(m));
+    const started = Date.now();
+    store.mark("a", NOW + 3_600_000, NOW);
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(store.read(NOW)).toEqual({ a: NOW + 3_600_000 });
+    expect(said.join(" ")).toMatch(/kept in memory/);
+  });
+
   it("a mark reads and writes ONLY its own account's file", () => {
     // A single map had to read everyone's rest to rewrite it — and that read is
     // what lost another process's mark. This one never looks.

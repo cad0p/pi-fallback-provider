@@ -57,9 +57,10 @@ const LEGACY_FILE_NAME = "fallback-rests.json";
 
 /** A sleep that does not need a promise (the lock is taken synchronously). */
 /** How old a lock file may be before it is a dead writer's. */
-const STALE_LOCK_MS = 2_000;
-/** How long a live writer may hold the lock before this write gives up. */
-const LOCK_WAIT_MS = 5_000;
+const STALE_LOCK_MS = 1_500;
+/** How long a live writer (or a lock that cannot be removed) may hold this write
+ * before it gives up on the shared file and keeps the rest in memory. */
+const LOCK_WAIT_MS = 1_500;
 
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -85,35 +86,43 @@ function withLock<T>(path: string, warn: Warn, critical: () => T): T | undefined
   const started = Date.now();
   let held = false;
   while (!held) {
+    // THE DEADLINE AND THE SLEEP COME BEFORE EVERY RETRY, including a retry
+    // after a stale lock that could not be removed (owner review, 2026-12-22):
+    // a bare `continue` there spun forever on a read-only directory, a lock
+    // owned by another user, or a DIRECTORY named like the lock — and pi froze
+    // on the first mark.
+    if (Date.now() - started > LOCK_WAIT_MS) {
+      warn(
+        `fallback rest lock for ${path} not free after ${String(LOCK_WAIT_MS)}ms; the rest is kept in memory only`,
+      );
+      return undefined;
+    }
     try {
       closeSync(openSync(lock, "wx"));
       held = true;
+      continue;
     } catch (err) {
       if ((err as { code?: unknown } | null)?.code !== "EEXIST") {
         warn(`fallback rest lock for ${path} not taken: ${String(err)}`);
         return undefined;
       }
-      // A lock older than STALE_LOCK_MS is a writer that died holding it.
-      let age: number;
-      try {
-        age = Date.now() - statSync(lock).mtimeMs;
-      } catch {
-        age = STALE_LOCK_MS + 1; // it vanished between open and stat: retry now
-      }
-      if (age > STALE_LOCK_MS) {
-        try {
-          unlinkSync(lock);
-        } catch {
-          // Another writer broke it first; the next loop takes it.
-        }
-        continue;
-      }
-      if (Date.now() - started > LOCK_WAIT_MS) {
-        warn(`fallback rest lock for ${path} still held after ${String(LOCK_WAIT_MS)}ms; the rest was not written`);
-        return undefined;
-      }
-      sleepSync(5);
     }
+    // A lock older than STALE_LOCK_MS is a writer that died holding it.
+    let age: number;
+    try {
+      age = Date.now() - statSync(lock).mtimeMs;
+    } catch {
+      age = STALE_LOCK_MS + 1; // it vanished between open and stat: retry now
+    }
+    if (age > STALE_LOCK_MS) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        // It cannot be removed (read-only, another owner, or a directory): the
+        // loop's deadline is what ends this, not a blind retry.
+      }
+    }
+    sleepSync(5);
   }
   try {
     return critical();
@@ -319,15 +328,31 @@ export interface RestStore {
  * session's rest is honoured at the next settle, not at the next start. */
 export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
   migrateLegacyRestFile(dir, warn);
+  // A mark the shared file could not take (a read-only directory, a lock that
+  // cannot be broken) still holds FOR THIS PROCESS: the session behaves the
+  // same and the next one retries the write (owner review, 2026-12-22).
+  const memory: Record<string, number> = {};
+  const merged = (now: number): Record<string, number> => {
+    const out = readRests(dir, warn, now);
+    for (const [account, until] of Object.entries(memory)) {
+      if (until <= now) {
+        delete memory[account];
+        continue;
+      }
+      const existing = out[account];
+      out[account] = existing !== undefined && existing > until ? existing : until;
+    }
+    return out;
+  };
   return {
-    read: (now: number): Record<string, number> => readRests(dir, warn, now),
+    read: (now: number): Record<string, number> => merged(now),
     mark(account: string, until: number, now: number): void {
       // KEEP THE LATER (owner review): this account's own file is read, and a
       // shorter, dateless limit never shortens a rest already there. No other
       // account's file is read or written, so two sessions cannot lose each
       // other's marks; and the read+write pair holds the account's lock, so two
       // sessions marking the SAME account cannot lose the later one either.
-      withLock(restFile(dir, account), warn, () => {
+      const written = withLock(restFile(dir, account), warn, () => {
         const resting: Record<string, number> = {};
         const existing = readRest(dir, account, warn, now);
         if (existing !== undefined) resting[account] = existing;
@@ -337,9 +362,14 @@ export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
         else writeRest(dir, account, kept, warn, now);
         return true;
       });
+      if (written === undefined) {
+        const held = clampedUntil(until, now);
+        if (held === undefined) delete memory[account];
+        else memory[account] = Math.max(memory[account] ?? 0, held);
+      }
     },
     isResting(account: string, now: number): boolean {
-      const until = readRests(dir, warn, now)[account];
+      const until = merged(now)[account];
       return until !== undefined && until > now;
     },
     prune(now: number): void {
