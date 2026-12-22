@@ -1,0 +1,258 @@
+/**
+ * Which model errors another account can fix, and how long an account that
+ * ran out should rest (framework-free, Node-free).
+ *
+ * The durable half only switches accounts after a run has ENDED in
+ * `model_error` and only when the error is one a different account can fix:
+ * the provider's limit was reached, the account is out of credit, or the
+ * account is signed out. A bad request, a context overflow, a content filter,
+ * a missing model, a network/transport failure or a provider-side 5xx/overload
+ * is the same on every account, so it never switches.
+ *
+ * The patterns come from pi-ai's real error shapes (its
+ * NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN and the wording providers send)
+ * plus the auth/sign-in errors pi-ai surfaces as `AssistantMessage.errorMessage`.
+ * When nothing matches, the answer is null: an unknown error never switches.
+ *
+ * ZERO pi imports and ZERO Node imports: pure functions only, so every host
+ * can import this module.
+ */
+
+export type AccountErrorCategory = "limit" | "credit" | "signed-out";
+
+/** Rest when the error text names no reset time (limit / out of credit). */
+export const DEFAULT_REST_MS = 60 * 60 * 1000;
+
+/** Rest for a signed-out account: only the person can fix it. */
+export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
+
+type Rule = { readonly category: AccountErrorCategory; readonly pattern: RegExp };
+
+/**
+ * Out of credit / billing exhaustion. Checked before limit rules because
+ * OpenAI's quota wording also says "billing", and Anthropic sends "credit
+ * balance is too low" inside an `invalid_request_error`.
+ */
+const CREDIT_RULES: readonly Rule[] = [
+  { category: "credit", pattern: /credit balance is too low/i },
+  { category: "credit", pattern: /insufficient[_ ]credits?/i },
+  { category: "credit", pattern: /out of credits?/i },
+  { category: "credit", pattern: /no credits? (?:left|remaining)/i },
+  { category: "credit", pattern: /credits? (?:exhausted|depleted|used up)/i },
+  { category: "credit", pattern: /(?:purchase|add|buy) credits/i },
+  { category: "credit", pattern: /insufficient[_ ](?:balance|funds)/i },
+  { category: "credit", pattern: /balance is too low/i },
+  { category: "credit", pattern: /available balance/i },
+  { category: "credit", pattern: /payment required/i },
+  { category: "credit", pattern: /(?<![a-z0-9])402(?![a-z0-9])/ },
+  { category: "credit", pattern: /insufficient_quota/i },
+  { category: "credit", pattern: /exceeded your current quota/i },
+  { category: "credit", pattern: /out of budget/i },
+  { category: "credit", pattern: /\bbilling\b/i },
+];
+
+/** Rate/usage/plan limits, including the quota patterns pi-ai marks non-retryable. */
+const LIMIT_RULES: readonly Rule[] = [
+  { category: "limit", pattern: /GoUsageLimitError/ },
+  { category: "limit", pattern: /FreeUsageLimitError/ },
+  { category: "limit", pattern: /Monthly usage limit reached/i },
+  { category: "limit", pattern: /quota exceeded/i },
+  { category: "limit", pattern: /quota_exceeded/i },
+  { category: "limit", pattern: /usage[_ ]limit/i },
+  { category: "limit", pattern: /limit reached/i },
+  { category: "limit", pattern: /hit your limit/i },
+  { category: "limit", pattern: /reached (?:your monthly|today's) .*?(?:allowance|limit)/i },
+  { category: "limit", pattern: /Monthly Google AI Ultra allowance reached/i },
+  { category: "limit", pattern: /is not available on the Google AI Ultra plan/i },
+  { category: "limit", pattern: /subscription_sharing_usage_limit_exceeded/i },
+  { category: "limit", pattern: /subscription_sharing_workplace_individual_usage_limit_exceeded/i },
+  { category: "limit", pattern: /"code"\s*:\s*"?1308(?![0-9])/ },
+  { category: "limit", pattern: /rate[ _-]?limit/i },
+  { category: "limit", pattern: /too many requests/i },
+  { category: "limit", pattern: /throttl/i },
+  { category: "limit", pattern: /(?<![a-z0-9])429(?![a-z0-9])/ },
+  { category: "limit", pattern: /ResourceExhausted/i },
+  { category: "limit", pattern: /resource_exhausted/i },
+  { category: "limit", pattern: /exceeded your (?:current )?quota/i },
+  { category: "limit", pattern: /(?:weekly|daily|monthly|plan) limit/i },
+  { category: "limit", pattern: /allowance (?:reached|exhausted)/i },
+];
+
+/** Signed out / invalid credentials: another account may still be signed in. */
+const SIGNED_OUT_RULES: readonly Rule[] = [
+  { category: "signed-out", pattern: /invalid[ _-]?api[ _-]?key/i },
+  { category: "signed-out", pattern: /incorrect api key/i },
+  { category: "signed-out", pattern: /api key not valid/i },
+  { category: "signed-out", pattern: /invalid\s+x-api-key/i },
+  { category: "signed-out", pattern: /authentication[_ -]?(?:error|failed|required)/i },
+  { category: "signed-out", pattern: /unauthenticated/i },
+  { category: "signed-out", pattern: /unauthorized/i },
+  { category: "signed-out", pattern: /not authenticated/i },
+  { category: "signed-out", pattern: /invalid[_ ]credentials?/i },
+  { category: "signed-out", pattern: /credentials? (?:expired|invalid|revoked)/i },
+  { category: "signed-out", pattern: /sign[ -]?in (?:again|expired|required)/i },
+  { category: "signed-out", pattern: /please (?:sign|log) ?in/i },
+  { category: "signed-out", pattern: /login (?:expired|required)/i },
+  { category: "signed-out", pattern: /re-?authenticate/i },
+  { category: "signed-out", pattern: /token (?:has )?expired/i },
+  { category: "signed-out", pattern: /expired (?:access |oauth |refresh )?token/i },
+  { category: "signed-out", pattern: /invalid_grant/i },
+  { category: "signed-out", pattern: /invalid_token/i },
+  { category: "signed-out", pattern: /revoked/i },
+  { category: "signed-out", pattern: /ACCESS_TOKEN_SCOPE_INSUFFICIENT/i },
+  { category: "signed-out", pattern: /failed to refresh (?:the )?token/i },
+  { category: "signed-out", pattern: /account (?:is )?(?:disabled|deactivated|suspended)/i },
+  { category: "signed-out", pattern: /(?<![a-z0-9])401(?![a-z0-9])/ },
+];
+
+const RULES: readonly Rule[] = [...CREDIT_RULES, ...LIMIT_RULES, ...SIGNED_OUT_RULES];
+
+/**
+ * Classify one provider error text. Answers the reason another account can
+ * fix, or null when the error is not account-fixable (bad request, context
+ * overflow, content filter, missing model, network/transport failure,
+ * provider overload/5xx, or anything unknown).
+ */
+export function classifyAccountError(text: string | null | undefined): AccountErrorCategory | null {
+  if (typeof text !== "string" || text.trim() === "") return null;
+  for (const rule of RULES) {
+    if (rule.pattern.test(text)) return rule.category;
+  }
+  return null;
+}
+
+/** The words the one chat line uses for each reason. */
+export function accountErrorLabel(category: AccountErrorCategory): string {
+  if (category === "credit") return "out of credit";
+  if (category === "signed-out") return "signed out";
+  return "limit reached";
+}
+
+const UNIT_MS: Readonly<Record<string, number>> = {
+  d: 86_400_000,
+  day: 86_400_000,
+  days: 86_400_000,
+  h: 3_600_000,
+  hr: 3_600_000,
+  hrs: 3_600_000,
+  hour: 3_600_000,
+  hours: 3_600_000,
+  m: 60_000,
+  min: 60_000,
+  mins: 60_000,
+  minute: 60_000,
+  minutes: 60_000,
+  s: 1000,
+  sec: 1000,
+  secs: 1000,
+  second: 1000,
+  seconds: 1000,
+};
+
+function parseDuration(text: string): number | undefined {
+  const pattern = /(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi;
+  let total = 0;
+  let matched = false;
+  for (const match of text.matchAll(pattern)) {
+    const unit = UNIT_MS[match[2].toLowerCase()];
+    if (unit === undefined) continue;
+    total += Number(match[1]) * unit;
+    matched = true;
+  }
+  return matched ? total : undefined;
+}
+
+function parseClockTime(text: string, now: number): number | undefined {
+  const pattern = /resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(?(UTC|GMT)\)?)?/i;
+  const match = pattern.exec(text);
+  if (!match) return undefined;
+  const hourText = match[1];
+  const minuteText = match[2];
+  const meridiem = match[3]?.toLowerCase();
+  const zone = match[4];
+  // Require an explicit clock form so a bare number after "resets" is not a time.
+  if (meridiem === undefined && minuteText === undefined && zone === undefined) return undefined;
+  let hour = Number(hourText);
+  if (!Number.isFinite(hour)) return undefined;
+  const minute = minuteText === undefined ? 0 : Number(minuteText);
+  if (!Number.isFinite(minute) || minute < 0 || minute > 59) return undefined;
+  if (meridiem !== undefined) {
+    if (hour < 1 || hour > 12) return undefined;
+    hour = hour % 12;
+    if (meridiem === "pm") hour += 12;
+  } else if (hour < 0 || hour > 23) {
+    return undefined;
+  }
+  const date = new Date(now);
+  const candidate = Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate(),
+    hour,
+    minute,
+    0,
+    0,
+  );
+  return candidate > now ? candidate : candidate + 86_400_000;
+}
+
+/**
+ * Parse when an account comes back from the error text, or undefined when the
+ * text names no usable future time. Shapes seen in provider errors:
+ *   "You've hit your limit · resets 5pm (UTC)"
+ *   "Resets in 5h 18m" / "resets in 2d 4h"
+ *   "Please try again in 20s" / "retry after 30 seconds" / "retry-after: 120"
+ *   "resets at 2026-12-23T00:00:00Z"
+ */
+export function parseResetAt(text: string | null | undefined, now: number): number | undefined {
+  if (typeof text !== "string" || text.trim() === "" || !Number.isFinite(now)) return undefined;
+  let candidate: number | undefined;
+
+  const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(text);
+  if (iso) {
+    const parsed = Date.parse(iso[1]);
+    if (Number.isFinite(parsed)) candidate = parsed;
+  }
+
+  if (candidate === undefined) {
+    const relative = /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:in|after))\s*:?\s*([^.;,\n]+)/i.exec(text);
+    if (relative) {
+      const duration = parseDuration(relative[1]);
+      if (duration !== undefined) candidate = now + duration;
+    }
+  }
+
+  if (candidate === undefined) {
+    const retryAfter = /retry-after\s*:?\s*(\d+)\s*([a-z]+)?/i.exec(text);
+    if (retryAfter) {
+      const value = Number(retryAfter[1]);
+      const unit = retryAfter[2] !== undefined ? UNIT_MS[retryAfter[2].toLowerCase()] : 1000;
+      if (Number.isFinite(value) && unit !== undefined) candidate = now + value * unit;
+    }
+  }
+
+  if (candidate === undefined) {
+    candidate = parseClockTime(text, now);
+  }
+
+  if (candidate === undefined || !Number.isFinite(candidate) || candidate <= now + 1000) return undefined;
+  return candidate;
+}
+
+/** Epoch ms an account that failed with `category` rests until. */
+export function restUntilFor(text: string | null | undefined, category: AccountErrorCategory, now: number): number {
+  const parsed = parseResetAt(text, now);
+  if (parsed !== undefined) return parsed;
+  return now + (category === "signed-out" ? SIGNED_OUT_REST_MS : DEFAULT_REST_MS);
+}
+
+/** One line, whitespace collapsed, truncated with an ellipsis when longer than `max`. */
+export function oneLine(text: string | null | undefined, max = 140): string {
+  const collapsed = String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (max <= 0) return "";
+  if (collapsed.length <= max) return collapsed;
+  if (max === 1) return "…";
+  return collapsed.slice(0, max - 1).trimEnd() + "…";
+}

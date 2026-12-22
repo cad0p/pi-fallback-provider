@@ -1,0 +1,568 @@
+import { describe, expect, it } from "vitest";
+
+import createAccountsExtension, {
+  NAME,
+  RESTING_LINE_KIND,
+  SWITCH_LINE_KIND,
+  handleRunEnd,
+  recover,
+  type AccountGroup,
+  type AccountsHost,
+  type ChatLine,
+  type ConversationHost,
+  type EntryLike,
+  type LiveLike,
+  type RunEndSignal,
+} from "./durable/index";
+
+const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
+const MODEL_ID = "claude-sonnet-4";
+
+type AssistantLike = {
+  role: "assistant";
+  provider: string;
+  model: string;
+  stopReason: string;
+  errorMessage?: string;
+  content: Array<{ type: "text"; text: string }>;
+};
+
+function assistantMessage(provider: string, model: string, stopReason: string, errorMessage?: string): AssistantLike {
+  const message: AssistantLike = {
+    role: "assistant",
+    provider,
+    model,
+    stopReason,
+    content: stopReason === "stop" ? [{ type: "text", text: "done" }] : [],
+  };
+  if (errorMessage !== undefined) message.errorMessage = errorMessage;
+  return message;
+}
+
+class FakeConversation implements ConversationHost {
+  entriesList: EntryLike[] = [];
+  liveState: LiveLike = {};
+  modelRef: { provider: string; modelId: string } = { provider: "anthropic", modelId: MODEL_ID };
+  lines: ChatLine[] = [];
+  continues: Array<{ requestId: string; status: string }> = [];
+  configured: Array<{ provider: string; modelId: string }> = [];
+  lineByRequest = new Map<string, ChatLine>();
+  continueByRequest = new Map<string, string>();
+  configureError: Error | undefined;
+  private nextId = 1;
+
+  constructor() {
+    this.entriesList.push({
+      id: "user-1",
+      kind: "pi.user",
+      model: [{ role: "user", content: "hello" }],
+    });
+  }
+
+  async entries(query?: { order?: "ascending" | "descending" }, limit = 50): Promise<{ items: EntryLike[] }> {
+    const ordered = query?.order === "descending" ? [...this.entriesList].reverse() : [...this.entriesList];
+    return { items: ordered.slice(0, limit) };
+  }
+
+  async live(): Promise<LiveLike> {
+    return this.liveState;
+  }
+
+  async model(): Promise<{ provider: string; modelId: string }> {
+    return { ...this.modelRef };
+  }
+
+  async configure(change: { model: { provider: string; modelId: string } }): Promise<void> {
+    if (this.configureError) throw this.configureError;
+    this.configured.push({ ...change.model });
+    this.modelRef = { ...change.model };
+  }
+
+  async continue(requestId: string): Promise<"placed" | "duplicate" | "busy"> {
+    const existing = this.continueByRequest.get(requestId);
+    if (existing !== undefined) return "duplicate";
+    if (this.liveState.run !== undefined) return "busy";
+    this.continueByRequest.set(requestId, "placed");
+    this.continues.push({ requestId, status: "placed" });
+    this.liveState = { run: { taskId: "run-" + requestId } };
+    return "placed";
+  }
+
+  async line(line: ChatLine): Promise<void> {
+    if (this.lineByRequest.has(line.requestId)) return;
+    this.lineByRequest.set(line.requestId, line);
+    this.lines.push(line);
+    this.entriesList.push({ id: "line-" + this.nextId++, kind: line.kind, data: line.data });
+  }
+
+  /** Simulates a run ending in model_error on the given account. */
+  failRun(provider: string, errorMessage: string, taskId: string): RunEndSignal {
+    const message = assistantMessage(provider, MODEL_ID, "error", errorMessage);
+    const entry: EntryLike = { id: "assistant-" + taskId, kind: "pi.assistant", model: [message] };
+    this.entriesList.push(entry);
+    this.liveState = { runFailure: { taskId, reason: "model_error", detail: errorMessage, first: "user-1" } };
+    this.modelRef = { provider, modelId: MODEL_ID };
+    return {
+      conversationId: "c1",
+      kind: "unanswered",
+      reason: "model_error",
+      detail: errorMessage,
+      taskId,
+      last: entry.id,
+    };
+  }
+
+  /** Simulates a run ending with an answer on the given account. */
+  answerRun(provider: string, taskId: string): RunEndSignal {
+    const message = assistantMessage(provider, MODEL_ID, "stop");
+    const entry: EntryLike = { id: "assistant-" + taskId, kind: "pi.assistant", model: [message] };
+    this.entriesList.push(entry);
+    this.liveState = {};
+    this.modelRef = { provider, modelId: MODEL_ID };
+    return { conversationId: "c1", kind: "answered", reason: "answer", taskId, last: entry.id };
+  }
+
+  /** Simulates a person's stop (abort) or another non-model-error end. */
+  abortRun(reason: string, taskId: string): RunEndSignal {
+    const message = assistantMessage(this.modelRef.provider, MODEL_ID, "aborted");
+    const entry: EntryLike = { id: "assistant-" + taskId, kind: "pi.assistant", model: [message] };
+    this.entriesList.push(entry);
+    this.liveState = { runFailure: { taskId, reason, detail: "aborted" } };
+    return { conversationId: "c1", kind: "unanswered", reason, detail: "aborted", taskId, last: entry.id };
+  }
+
+  /** The messages pi-ai's transformMessages would keep: error and aborted assistant attempts are skipped. */
+  modelContext(): unknown[] {
+    const out: unknown[] = [];
+    for (const entry of this.entriesList) {
+      if (!Array.isArray(entry.model)) continue;
+      for (const message of entry.model as Array<Record<string, unknown>>) {
+        if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) continue;
+        out.push(message);
+      }
+    }
+    return out;
+  }
+}
+
+class FakeHost implements AccountsHost {
+  groups: AccountGroup[] = [
+    {
+      base: "anthropic",
+      order: ["anthropic", "anthropic-2"],
+      auto: true,
+      accounts: [{ id: "anthropic" }, { id: "anthropic-2" }],
+    },
+  ];
+  conversations = new Map<string, FakeConversation>([["c1", new FakeConversation()]]);
+  restingStore: Record<string, number> = {};
+  logs: string[] = [];
+  relayCalls = 0;
+  runEndHandlers: Array<(event: RunEndSignal) => unknown> = [];
+  refuseUnknownEvents = false;
+
+  readonly accounts = { groups: () => this.groups };
+  readonly resting = {
+    load: () => ({ ...this.restingStore }),
+    save: (resting: Record<string, number>) => {
+      this.restingStore = { ...resting };
+    },
+  };
+  readonly now = () => NOW;
+
+  conversation(id: string | number): FakeConversation {
+    const conv = this.conversations.get(String(id));
+    if (!conv) throw new Error("unknown conversation " + String(id));
+    return conv;
+  }
+
+  on(event: string, handler: (event: RunEndSignal) => unknown): () => void {
+    if (event !== "run_end" || this.refuseUnknownEvents) throw new Error("unknown event " + event);
+    this.runEndHandlers.push(handler);
+    return () => {};
+  }
+
+  log(message: string): void {
+    this.logs.push(message);
+  }
+
+  /** A stand-in for any relay admin/switch surface: the durable half must never call it. */
+  relaySwitch(): never {
+    this.relayCalls += 1;
+    throw new Error("the relay never switches");
+  }
+
+  async emitRunEnd(event: RunEndSignal): Promise<void> {
+    for (const handler of this.runEndHandlers) await handler(event);
+  }
+}
+
+type OnRunEnd = (
+  end: Record<string, unknown>,
+  api: { conversationId: string },
+  context?: unknown,
+) => Promise<void>;
+
+function hookOf(extension: { hooks?: ReadonlyArray<{ handlers: Record<string, unknown> }> }): OnRunEnd {
+  const hook = extension.hooks?.[0]?.handlers?.onRunEnd;
+  if (typeof hook !== "function") throw new Error("extension has no onRunEnd hook");
+  return hook as OnRunEnd;
+}
+
+async function fire(host: FakeHost, extension: ReturnType<typeof createAccountsExtension>, signal: RunEndSignal): Promise<void> {
+  const end =
+    signal.kind === "answered"
+      ? { kind: "answered", reason: signal.reason, taskId: signal.taskId, first: signal.first, last: signal.last }
+      : {
+          kind: "unanswered",
+          reason: signal.reason,
+          detail: signal.detail,
+          taskId: signal.taskId,
+          first: signal.first,
+          last: signal.last,
+        };
+  await hookOf(extension)(end, { conversationId: String(signal.conversationId) }, {});
+}
+
+function setup(groups?: AccountGroup[]): { host: FakeHost; conv: FakeConversation; ext: ReturnType<typeof createAccountsExtension> } {
+  const host = new FakeHost();
+  if (groups) host.groups = groups;
+  const conv = host.conversation("c1");
+  const ext = createAccountsExtension(host);
+  return { host, conv, ext };
+}
+
+describe("durable account switching", () => {
+  it("switches to the next account in the person's order when the run ended in model_error", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+    expect(conv.lines).toHaveLength(1);
+    const line = conv.lines[0];
+    expect(line.kind).toBe(SWITCH_LINE_KIND);
+    expect(line.requestId).toBe("fallback-line:t1");
+    expect(line.text).toContain("anthropic");
+    expect(line.text).toContain("anthropic-2");
+    expect(line.text).toContain("limit reached");
+    expect(line.text).not.toContain("\n");
+    expect(line.data).toMatchObject({ from: "anthropic", to: "anthropic-2", why: "limit", taskId: "t1" });
+    expect(host.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(host.relayCalls).toBe(0);
+    // The switch line is a passive entry: no model messages, and no user message was injected.
+    const lineEntries = conv.entriesList.filter((entry) => entry.kind === SWITCH_LINE_KIND);
+    expect(lineEntries).toHaveLength(1);
+    expect(lineEntries[0].model).toBeUndefined();
+    expect(conv.entriesList.filter((entry) => entry.kind === "pi.user")).toHaveLength(1);
+    expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
+  });
+
+  it("waits for pi's own retries: a run that answers does not switch", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.answerRun("anthropic", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+    expect(host.restingStore).toEqual({});
+  });
+
+  it("a person's stop never triggers a switch", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.abortRun("aborted", "t1");
+
+    await fire(host, ext, signal);
+    await recover(host, ["c1"]);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it("ignores non-model_error run failures", async () => {
+    for (const reason of ["no_model", "reset", "faulted", "orphaned", "interrupted", "restart_limit", "nothing_to_answer", "turn_limit"]) {
+      const { host, conv, ext } = setup();
+      const signal = conv.abortRun(reason, "t1");
+      await fire(host, ext, signal);
+      expect(conv.continues, reason).toEqual([]);
+      expect(conv.lines, reason).toEqual([]);
+    }
+  });
+
+  it("never switches while the conversation is busy", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    conv.liveState = { ...conv.liveState, run: { taskId: "still-running" } };
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it.each([
+    ["limit", "Rate limit reached: 429 Too Many Requests", "limit reached"],
+    ["credit", "Your credit balance is too low to access the Anthropic API", "out of credit"],
+    ["signed-out", "401 Unauthorized: invalid x-api-key", "signed out"],
+  ])("switches for %s errors with the right chat line", async (why, error, label) => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", error, "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toHaveLength(1);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", to: "anthropic-2", why });
+    expect(conv.lines[0].text).toContain(label);
+  });
+
+  it.each([
+    ["bad request", '400 invalid_request_error: messages: text content blocks must be non-empty'],
+    ["context overflow", "context_length_exceeded: maximum context length is 128000 tokens"],
+    ["content filter", "content_filter: request rejected by the safety system"],
+    ["model not found", "404 model_not_found: the model does not exist"],
+    ["network failure", "fetch failed"],
+    ["timeout", "The request timed out"],
+    ["server failure", "500 Internal Server Error"],
+    ["overloaded", "overloaded_error: Overloaded"],
+  ])("does not switch on %s", async (_name, error) => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", error, "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+    expect(host.restingStore).toEqual({});
+  });
+
+  it("leaves automatic switching off when auto is false", async () => {
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic", "anthropic-2"], auto: false, accounts: [{ id: "anthropic" }, { id: "anthropic-2" }] },
+    ]);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it("does nothing when the failed provider has no account group", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("openai", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it("skips accounts that are not servable", async () => {
+    const { host, conv, ext } = setup([
+      {
+        base: "anthropic",
+        order: ["anthropic", "anthropic-2", "anthropic-3"],
+        auto: true,
+        accounts: [{ id: "anthropic" }, { id: "anthropic-2", servable: false }, { id: "anthropic-3" }],
+      },
+    ]);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-3", modelId: MODEL_ID }]);
+    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", to: "anthropic-3" });
+  });
+
+  it("stops with a clear line when every account is resting and does not loop", async () => {
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1"));
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+
+    // The next account also runs out: now every account rests.
+    const second = conv.failRun("anthropic-2", "You've hit your limit · resets 5pm (UTC)", "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(2);
+    const restingLine = conv.lines[1];
+    expect(restingLine.kind).toBe(RESTING_LINE_KIND);
+    expect(restingLine.requestId).toBe("fallback-resting:t2");
+    expect(restingLine.text).toContain("Every anthropic account is resting");
+    expect(restingLine.text).toContain("5h");
+    expect(restingLine.data).toMatchObject({ base: "anthropic", taskId: "t2" });
+    expect(conv.configured).toHaveLength(1);
+
+    // Duplicate delivery of the same run end, and a restart recovery, neither loop nor double the line.
+    await fire(host, ext, second);
+    await recover(host, ["c1"]);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(2);
+  });
+
+  it("stops when the only account is resting", async () => {
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+    ]);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].kind).toBe(RESTING_LINE_KIND);
+    expect(conv.lines[0].text).toContain("Every anthropic account is resting");
+  });
+
+  it("restart does not lose the switch when the crash happened before the hook ran", async () => {
+    const { host, conv } = setup();
+    // The run end committed, but the process died before onRunEnd could submit the continue.
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    expect(conv.continues).toEqual([]);
+
+    await recover(host, ["c1"]);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].requestId).toBe("fallback-line:t1");
+    void signal;
+  });
+
+  it("restart does not double the continue after the switch was submitted", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await fire(host, ext, signal);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+
+    // A new process: fresh extension state, same committed conversation.
+    await recover(host, ["c1"]);
+    const fresh = createAccountsExtension(host);
+    await fire(host, fresh, signal);
+
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.configured).toHaveLength(1);
+  });
+
+  it("restart does not double the line when the crash happened between line and continue", async () => {
+    const { host, conv } = setup();
+    conv.failRun("anthropic", "quota exceeded", "t1");
+    // The switch line was committed, then the process died before the continue was submitted.
+    await conv.line({
+      kind: SWITCH_LINE_KIND,
+      requestId: "fallback-line:t1",
+      text: "Switched account from anthropic to anthropic-2 because limit reached",
+      data: {
+        text: "Switched account from anthropic to anthropic-2 because limit reached",
+        from: "anthropic",
+        to: "anthropic-2",
+        why: "limit",
+        detail: "quota exceeded",
+        taskId: "t1",
+      },
+    });
+    expect(conv.lines).toHaveLength(1);
+
+    await recover(host, ["c1"]);
+
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+  });
+
+  it("duplicate deliveries of the same run end neither double the line nor the continue", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await Promise.all([fire(host, ext, signal), fire(host, ext, signal)]);
+
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.continues).toHaveLength(1);
+  });
+
+  it("works through host.on(run_end) on a host without pi-durable 1.10 onRunEnd", async () => {
+    const { host, conv } = setup();
+    const ext = createAccountsExtension(host);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await host.emitRunEnd(signal);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+    void ext;
+  });
+
+  it("still loads on a host whose on() refuses the run_end event", async () => {
+    const host = new FakeHost();
+    host.refuseUnknownEvents = true;
+    const conv = host.conversation("c1");
+    const ext = createAccountsExtension(host);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await fire(host, ext, signal);
+    expect(conv.continues).toHaveLength(1);
+    expect(host.logs.some((line) => line.includes("run_end"))).toBe(true);
+  });
+
+  it("clears an account's rest when a run answers on it", async () => {
+    const { host, conv, ext } = setup();
+    host.restingStore = { anthropic: NOW + 3600_000, "anthropic-2": NOW + 7200_000 };
+    await fire(host, ext, conv.answerRun("anthropic-2", "t9"));
+    expect(host.restingStore["anthropic-2"]).toBeUndefined();
+    expect(host.restingStore["anthropic"]).toBe(NOW + 3600_000);
+  });
+
+  it("keeps the failed attempt out of the model's context and injects no user message", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await fire(host, ext, signal);
+
+    expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
+    expect(conv.entriesList.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", SWITCH_LINE_KIND]);
+  });
+
+  it("does not continue when configure fails", async () => {
+    const { host, conv, ext } = setup();
+    conv.configureError = new Error("model not available");
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+    expect(host.logs.some((line) => line.includes("model not available"))).toBe(true);
+  });
+
+  it("has the stable extension name and a pi.generation onRunEnd hook", () => {
+    const host = new FakeHost();
+    const ext = createAccountsExtension(host);
+    expect(ext.name).toBe(NAME);
+    expect(ext.hooks).toHaveLength(1);
+    expect((ext.hooks as any)[0].task).toBe("pi.generation");
+    expect(typeof (ext.hooks as any)[0].handlers.onRunEnd).toBe("function");
+  });
+
+  it("handleRunEnd is idempotent through the same request ids", async () => {
+    const { host, conv } = setup();
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await handleRunEnd(host, signal);
+    await handleRunEnd(host, signal);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines).toHaveLength(1);
+  });
+});

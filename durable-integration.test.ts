@@ -1,0 +1,573 @@
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import createAccountsExtension, { recover, RESTING_LINE_KIND, SWITCH_LINE_KIND } from "./durable/index";
+
+const require = createRequire(process.cwd() + "/package.json");
+
+let piDurable: any;
+let piAi: any;
+let piAiRoot: any;
+let chord: any;
+let transformMessages: any;
+
+async function loadPiAi110(): Promise<{ models: any; root: any; transform: any; chord: any }> {
+  const durableEntry = require.resolve("@earendil-works/pi-durable");
+  const ns = join(dirname(durableEntry), "..", "..");
+  const models = await import(pathToFileURL(join(ns, "pi-ai", "dist", "models.js")).href);
+  const root = await import(pathToFileURL(join(ns, "pi-ai", "dist", "index.js")).href);
+  const transform = await import(pathToFileURL(join(ns, "pi-ai", "dist", "api", "transform-messages.js")).href);
+  const chordContext = await import(pathToFileURL(join(ns, "chord", "dist", "context", "index.js")).href);
+  return { models, root, transform, chord: chordContext };
+}
+
+const MODEL_ID = "claude-sonnet-4";
+const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
+const CTX = { get context() { return chord.BACKGROUND_CONTEXT; } };
+
+beforeAll(async () => {
+  piDurable = await import("@earendil-works/pi-durable");
+  const loaded = await loadPiAi110();
+  piAi = loaded.models;
+  piAiRoot = loaded.root;
+  transformMessages = loaded.transform.transformMessages;
+  chord = loaded.chord;
+});
+
+afterAll(() => {
+  // nothing to tear down
+});
+
+function modelFor(provider: string): any {
+  return {
+    id: MODEL_ID,
+    name: MODEL_ID,
+    provider,
+    api: "anthropic-messages",
+    baseUrl: "http://localhost:1",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 100_000,
+    maxTokens: 1000,
+  };
+}
+
+function assistantMessage(provider: string, stopReason: string, errorMessage?: string, text?: string): any {
+  return {
+    role: "assistant",
+    content: text ? [{ type: "text", text }] : [],
+    api: "anthropic-messages",
+    provider,
+    model: MODEL_ID,
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    timestamp: Date.now(),
+  };
+}
+
+type FakeCall = { provider: string; messages: any[]; model: any };
+type Reply = { stopReason: "stop" | "error" | "aborted"; errorMessage?: string; text?: string } | "pending";
+
+function fakeProvider(
+  provider: string,
+  calls: FakeCall[],
+  reply: (callIndex: number) => Reply,
+): any {
+  const model = modelFor(provider);
+  let callIndex = 0;
+  const stream = (requestModel: any, context: any, options: any) => {
+    const index = callIndex++;
+    calls.push({ provider, messages: context.messages, model: requestModel });
+    const eventStream = piAiRoot.createAssistantMessageEventStream();
+    const respond = (value: Reply) => {
+      if (value === "pending") return;
+      const message =
+        value.stopReason === "stop"
+          ? assistantMessage(provider, "stop", undefined, value.text ?? "done")
+          : assistantMessage(provider, value.stopReason, value.errorMessage ?? "error");
+      if (value.stopReason === "stop") eventStream.push({ type: "done", reason: "stop", message });
+      else eventStream.push({ type: "error", reason: value.stopReason, error: message });
+      eventStream.end(message);
+    };
+    const value = reply(index);
+    if (value === "pending") {
+      const abort = () => {
+        const message = assistantMessage(provider, "aborted");
+        eventStream.push({ type: "error", reason: "aborted", error: message });
+        eventStream.end(message);
+      };
+      if (options?.signal?.aborted) abort();
+      else options?.signal?.addEventListener("abort", abort, { once: true });
+    } else {
+      queueMicrotask(() => respond(value));
+    }
+    return eventStream;
+  };
+  return {
+    id: provider,
+    name: provider,
+    baseUrl: "http://localhost:1",
+    auth: {
+      apiKey: {
+        name: provider + " key",
+        resolve: async () => ({ auth: { apiKey: "test-key" } }),
+      },
+    },
+    getModels: () => [model],
+    stream,
+    streamSimple: stream,
+  };
+}
+
+type ProviderReply = (callIndex: number) => Reply;
+
+/** A MemoryStorage that survives close, so one test can reopen the same storage as a restart. */
+function reopenable(storage: any): any {
+  return new Proxy(storage, {
+    get(target, prop) {
+      if (prop === "close") return async () => {};
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+type WorldOptions = {
+  providers: Record<string, ProviderReply>;
+  settings?: any;
+  installExtension?: boolean;
+  storage?: any;
+  groups?: any[];
+  now?: () => number;
+  restingStore?: Record<string, number>;
+};
+
+type World = {
+  harness: any;
+  storage: any;
+  registry: any;
+  root: any;
+  calls: FakeCall[];
+  host: any;
+  restingStore: Record<string, number>;
+  logs: string[];
+  entries(): Promise<any[]>;
+  live(): Promise<any>;
+  agentModel(): Promise<any>;
+  waitFor(check: () => boolean | Promise<boolean>, timeoutMs?: number): Promise<void>;
+  close(): Promise<void>;
+};
+
+async function openWorld(options: WorldOptions): Promise<World> {
+  const calls: FakeCall[] = [];
+  const models = piAi.createModels();
+  for (const [provider, reply] of Object.entries(options.providers)) {
+    models.setProvider(fakeProvider(provider, calls, reply));
+  }
+  const registry = piDurable.createRegistry();
+  const storage = options.storage ?? new piDurable.MemoryStorage();
+  const restingStore: Record<string, number> = options.restingStore ?? {};
+  const logs: string[] = [];
+  const groups = options.groups ?? [
+    {
+      base: "anthropic",
+      order: ["anthropic", "anthropic-2"],
+      auto: true,
+      accounts: [{ id: "anthropic" }, { id: "anthropic-2" }],
+    },
+  ];
+  let harness: any;
+  const host: any = {
+    accounts: { groups: () => groups },
+    conversation: async (id: any) => {
+      const conversation = await harness.conversation(Number(id), chord.BACKGROUND_CONTEXT);
+      if (!conversation) return undefined;
+      return {
+        entries: (query: any, limit = 50, cursor: any) =>
+          conversation.entries(query ?? { order: "descending" }, limit, cursor, chord.BACKGROUND_CONTEXT),
+        live: async () => {
+          const live = await harness.snapshot(piDurable.LiveDoc, conversation.id, chord.BACKGROUND_CONTEXT);
+          return live ? { run: live.run, runFailure: live.runFailure } : undefined;
+        },
+        model: async () => {
+          const agent = await harness.snapshot(piDurable.AgentDoc, conversation.id, chord.BACKGROUND_CONTEXT);
+          return agent?.model;
+        },
+        configure: (change: any) =>
+          conversation.configure({ model: change.model }, chord.BACKGROUND_CONTEXT),
+        continue: async (requestId: string) => {
+          try {
+            await conversation.submit({ type: "continue", requestId }, chord.BACKGROUND_CONTEXT);
+            return "placed";
+          } catch (error: any) {
+            if (error?.constructor?.name === "ConversationBusy" || error?.name === "ConversationBusy") return "busy";
+            throw error;
+          }
+        },
+        line: async (line: any) => {
+          await conversation.submit(
+            { type: "write", requestId: line.requestId, entry: { kind: line.kind, data: line.data } },
+            chord.BACKGROUND_CONTEXT,
+          );
+        },
+      };
+    },
+    resting: {
+      load: () => ({ ...restingStore }),
+      save: (resting: Record<string, number>) => {
+        for (const key of Object.keys(restingStore)) delete restingStore[key];
+        Object.assign(restingStore, resting);
+      },
+    },
+    now: options.now ?? (() => NOW),
+    log: (message: string) => logs.push(message),
+  };
+  const extension = createAccountsExtension(host);
+  if (options.installExtension !== false) registry.install(extension);
+  harness = await piDurable.Harness.open(
+    storage,
+    {
+      models,
+      registry,
+      onReport: (report: any) => logs.push("report: " + JSON.stringify(report).slice(0, 800)),
+      ...(options.settings ? { settings: options.settings } : {}),
+    },
+    chord.BACKGROUND_CONTEXT,
+  );
+  const root = await harness.root(chord.BACKGROUND_CONTEXT, {
+    agent: { model: { provider: "anthropic", modelId: MODEL_ID } },
+  });
+  const world: World = {
+    harness,
+    storage,
+    registry,
+    root,
+    calls,
+    host,
+    restingStore,
+    logs,
+    entries: async () => {
+      const page = await root.entries({ order: "ascending" }, 200, undefined, chord.BACKGROUND_CONTEXT);
+      return page.items;
+    },
+    live: async () => harness.snapshot(piDurable.LiveDoc, root.id, chord.BACKGROUND_CONTEXT),
+    agentModel: async () => {
+      const agent = await harness.snapshot(piDurable.AgentDoc, root.id, chord.BACKGROUND_CONTEXT);
+      return agent?.model;
+    },
+    waitFor: async (check, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        if (await check()) return;
+        if (Date.now() > deadline) throw new Error("timed out waiting for condition; logs=" + logs.join(" | "));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
+    close: async () => {
+      await harness.close(chord.BACKGROUND_CONTEXT);
+    },
+  };
+  return world;
+}
+
+function lineEntries(entries: any[], kind: string): any[] {
+  return entries.filter((entry) => entry.kind === kind);
+}
+
+describe("durable account switching against real pi-durable and a fake provider", () => {
+  it("switches on a limit error, continues, answers, and keeps the failed attempt out of model context", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "You've hit your limit · resets 5pm (UTC)" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.status).toBe("unanswered");
+      expect(settled.reason).toBe("model_error");
+
+      await world.waitFor(async () => {
+        const entries = await world.entries();
+        return entries.some((entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "stop");
+      });
+
+      const entries = await world.entries();
+      expect(entries.map((entry) => entry.kind)).toEqual([
+        "pi.user",
+        "pi.assistant",
+        SWITCH_LINE_KIND,
+        "pi.assistant",
+      ]);
+      const switchLines = lineEntries(entries, SWITCH_LINE_KIND);
+      expect(switchLines).toHaveLength(1);
+      expect(switchLines[0].data).toMatchObject({
+        from: "anthropic",
+        to: "anthropic-2",
+        why: "limit",
+      });
+      expect(switchLines[0].data.text).toContain("from anthropic to anthropic-2");
+      expect(switchLines[0].data.text).toContain("limit reached");
+      expect(switchLines[0].model).toBeUndefined();
+      expect((await world.agentModel())?.provider).toBe("anthropic-2");
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic-2"]);
+
+      // The next request's transcript carries the user message only: pi-ai's
+      // transformMessages drops the failed error attempt, and continue injects
+      // no user message.
+      const second = world.calls[1];
+      expect(second.messages.filter((message) => message.role === "user")).toHaveLength(1);
+      const transformed = transformMessages(second.messages, second.model);
+      expect(transformed.some((message: any) => message.role === "assistant" && message.stopReason === "error")).toBe(false);
+      expect(transformed.map((message: any) => message.role)).toEqual(["user"]);
+      expect(world.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("lets pi-durable retry a transient error before any switch", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: (callIndex) =>
+          callIndex === 0
+            ? { stopReason: "error", errorMessage: "429 Too Many Requests: rate limit reached" }
+            : { stopReason: "stop", text: "answered after retry" },
+        "anthropic-2": () => ({ stopReason: "stop", text: "wrong account" }),
+      },
+      settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 10 } },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.status).toBe("done");
+      const entries = await world.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic"]);
+      expect((await world.agentModel())?.provider).toBe("anthropic");
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("switches after pi-durable exhausts its retries on a limit error", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "429 Too Many Requests: rate limit reached" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+      settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 10 } },
+    });
+    try {
+      await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      await world.waitFor(async () => {
+        const entries = await world.entries();
+        return entries.some((entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "stop");
+      });
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic", "anthropic-2"]);
+      const entries = await world.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(1);
+      expect(lineEntries(entries, SWITCH_LINE_KIND)[0].data).toMatchObject({ why: "limit" });
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("a person's stop (abort) never triggers a switch", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: () => "pending",
+        "anthropic-2": () => ({ stopReason: "stop", text: "wrong account" }),
+      },
+    });
+    try {
+      await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      await world.waitFor(async () => {
+        const live = await world.live();
+        return live?.run !== undefined && world.calls.length > 0;
+      });
+      await world.root.abort(chord.BACKGROUND_CONTEXT);
+      await world.root.waitForIdle(chord.BACKGROUND_CONTEXT);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const entries = await world.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
+      expect(lineEntries(entries, RESTING_LINE_KIND)).toHaveLength(0);
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic"]);
+      expect((await world.agentModel())?.provider).toBe("anthropic");
+      expect((await world.live())?.runFailure?.reason).toBe("aborted");
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("does not switch on a bad request or a network failure", async () => {
+    for (const errorMessage of [
+      "400 invalid_request_error: messages: text content blocks must be non-empty",
+      "fetch failed",
+    ]) {
+      const world = await openWorld({
+        providers: {
+          anthropic: () => ({ stopReason: "error", errorMessage }),
+          "anthropic-2": () => ({ stopReason: "stop", text: "wrong account" }),
+        },
+        settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+      });
+      try {
+        const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+        const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+        expect(settled.reason).toBe("model_error");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const entries = await world.entries();
+        expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
+        expect(lineEntries(entries, RESTING_LINE_KIND)).toHaveLength(0);
+        expect(world.calls.map((call) => call.provider)).toEqual(["anthropic"]);
+        expect((await world.agentModel())?.provider).toBe("anthropic");
+      } finally {
+        await world.close();
+      }
+    }
+  });
+
+  it("stops with a clear line when every account is resting and does not loop", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "You've hit your limit · resets 5pm (UTC)" }),
+        "anthropic-2": () => ({ stopReason: "error", errorMessage: "You've hit your limit · resets 5pm (UTC)" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      await submission.wait(chord.BACKGROUND_CONTEXT);
+      await world.waitFor(async () => {
+        const entries = await world.entries();
+        return lineEntries(entries, RESTING_LINE_KIND).length === 1;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const entries = await world.entries();
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic-2"]);
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(1);
+      const resting = lineEntries(entries, RESTING_LINE_KIND);
+      expect(resting).toHaveLength(1);
+      expect(resting[0].data.base).toBe("anthropic");
+      expect(resting[0].data.accounts.map((entry: any) => entry.account).sort()).toEqual(["anthropic", "anthropic-2"]);
+      expect((await world.agentModel())?.provider).toBe("anthropic-2");
+      // No further run was started after the all-resting stop.
+      expect((await world.live())?.run).toBeUndefined();
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("a restart does not lose the switch when the crash happened before the hook ran", async () => {
+    const storage = reopenable(new piDurable.MemoryStorage());
+    // First process: the extension is not installed, so the run fails and no continue is submitted.
+    const first = await openWorld({
+      storage,
+      installExtension: false,
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "quota exceeded" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    let rootId: number;
+    try {
+      const submission = await first.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.reason).toBe("model_error");
+      rootId = first.root.id;
+      expect(lineEntries(await first.entries(), SWITCH_LINE_KIND)).toHaveLength(0);
+    } finally {
+      await first.close();
+    }
+
+    // Second process: same storage, extension installed; recover finds the committed model_error.
+    const second = await openWorld({
+      storage,
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "quota exceeded" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    try {
+      await recover(second.host, [rootId]);
+      await second.waitFor(async () => {
+        const entries = await second.entries();
+        return entries.some((entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "stop");
+      });
+      const entries = await second.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(1);
+      expect(second.calls.map((call) => call.provider)).toEqual(["anthropic-2"]);
+      expect((await second.agentModel())?.provider).toBe("anthropic-2");
+    } finally {
+      await second.close();
+    }
+  });
+
+  it("a restart does not double the continue or the line after a switch", async () => {
+    const storage = reopenable(new piDurable.MemoryStorage());
+    const first = await openWorld({
+      storage,
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "quota exceeded" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    let rootId: number;
+    try {
+      await first.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      await first.waitFor(async () => {
+        const entries = await first.entries();
+        return entries.some((entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "stop");
+      });
+      rootId = first.root.id;
+    } finally {
+      await first.close();
+    }
+
+    const second = await openWorld({
+      storage,
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: "quota exceeded" }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    try {
+      await recover(second.host, [rootId]);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const entries = await second.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(1);
+      expect(second.calls).toHaveLength(0);
+      // Submitting the same continue request id again returns the original submission, never a second run.
+      const conversation = await second.harness.conversation(rootId, chord.BACKGROUND_CONTEXT);
+      const switchLine = lineEntries(entries, SWITCH_LINE_KIND)[0];
+      const failedTaskId = switchLine.data.taskId;
+      expect(typeof failedTaskId).toBe("string");
+      await conversation.submit(
+        { type: "continue", requestId: "fallback-continue:" + failedTaskId },
+        chord.BACKGROUND_CONTEXT,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(second.calls).toHaveLength(0);
+    } finally {
+      await second.close();
+    }
+  });
+});

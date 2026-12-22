@@ -4,3 +4,13 @@
 allowBuilds:
   '@google/genai': false
   protobufjs: false
+# @earendil-works/pi-durable 1.11.0 (onRunEnd) and its @earendil-works/*
+# dependencies were published on 2026-12-21; this lets the frozen lockfile
+# pass pnpm's release-age policy until they age out.
+minimumReleaseAgeExclude:
+  - '@earendil-works/chord@1.11.0'
+  - '@earendil-works/pi-ai@1.11.0'
+  - '@earendil-works/pi-codemode@1.11.0'
+  - '@earendil-works/pi-durable@1.11.0'
+  - '@earendil-works/pi-schema@1.11.0'
+  - '@earendil-works/pi-telemetry@1.11.0'

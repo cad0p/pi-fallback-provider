@@ -6,6 +6,8 @@
   "exports": {
     ".": "./index.ts",
     "./accounts": "./accounts.ts",
+    "./classify": "./classify.ts",
+    "./durable": "./durable/index.ts",
     "./policy": "./policy.ts",
     "./package.json": "./package.json"
   },
@@ -30,11 +32,13 @@
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "pack:pc": "bash scripts/pack-pc.sh"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.3.0",
     "@earendil-works/pi-coding-agent": "1.3.0",
+    "@earendil-works/pi-durable": "1.11.0",
     "@earendil-works/pi-tui": "1.3.0",
     "@types/node": "22.19.0",
     "typescript": "5.9.3",
