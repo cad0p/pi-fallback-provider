@@ -532,6 +532,30 @@ no rest, and a rest ends by itself at its time. A bare rate limit (a 429 or "too
 many requests" with no reset time) is never written there: it only moves the
 current turn to the next account.
 
+## When the network is down
+
+A request that never left the machine — `fetch failed`, `getaddrinfo EAI_AGAIN`,
+`ENOTFOUND`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, pi's own
+"Connection error." — says nothing about the account that happened to be in
+front of it, and it is not written to the shared rest files.
+
+The first such failure of a stretch moves to the next account once: that is the
+only way to learn whether another endpoint answers. If it answers, the first one
+was down and the run stays where it is. If it fails the same way, the network is
+out and the run **keeps its account**: you get one line ("You're offline.
+Waiting for the network."), the failed attempt leaves model context as any
+fallback's does, and pi re-issues on the same model every 5 seconds until one
+answers. The wait does not grow and never walks the ring, so hours offline cost
+one failed request every 5 seconds — not seven laps around your accounts. Escape
+or `/fallback-cancel` stops the wait like any other, and a turn that ends any
+other way forgets the outage, so the next endpoint is judged on its own answer.
+
+The pacing delay (`PI_FALLBACK_DELAY_MS`) is for repeated failures that nothing
+explains. A hop the account itself caused — a 402, a limit with a reset time, a
+sign-in — is immediate, and so is the hop after an outage once the network
+answers again: allowing the growth to carry over is what turned one dead account
+into a minute of waiting per account after the Wi-Fi came back.
+
 ## Differences from existing extensions
 
 | Extension | Approach | Auto on error? | Cycles models? |

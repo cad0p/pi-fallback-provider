@@ -120,6 +120,81 @@ export type SettleSwitchResult<T> =
   /** Every candidate refused the switch (no auth, a failed configure). */
   | { readonly outcome: "none" };
 
+/** How a wait ended: its time passed, or it was stopped (cancel, abort). */
+export type WaitOutcome = "slept" | "cancelled";
+
+/** What one call to {@link waitCancellable} needs. */
+export interface CancellableWaitOptions {
+  /** How long to wait. */
+  readonly ms: number;
+  /** What the debug lines call this wait ("inter-attempt delay", "offline wait"). */
+  readonly what: string;
+  /** The line logged when a person stopped it. */
+  readonly cancelMessage: string;
+  /** The host's own abort signal, when it has one (pi has none here). */
+  readonly signal?: AbortSignal;
+  /**
+   * Watch for a person's cancel request (Escape, `/fallback-cancel`) for the
+   * length of the wait, and answer a disposer called on every exit path. The
+   * watcher must only OBSERVE the request: the host keeps handling it.
+   */
+  readonly watchCancel?: (onCancel: () => void) => () => void;
+  /** Injectable abortable sleep for tests; defaults to policy's sleepAbortable. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly debug: (...args: unknown[]) => void;
+}
+
+/**
+ * Wait `ms`, stoppable by the host's own abort signal and by a person's cancel
+ * request — ONE implementation for every wait this extension sits in (the
+ * inter-attempt delay and the offline wait), because pi leaves `ctx.signal`
+ * undefined at this boundary (earendil-works/pi#10928) and the watcher is what
+ * makes Escape work. A wait that ends early for any reason (an abort, a
+ * throwing sleep, a host that cannot install its watcher) answers "cancelled":
+ * nothing may be switched after a wait that did not run its time.
+ */
+export async function waitCancellable(options: CancellableWaitOptions): Promise<WaitOutcome> {
+  const { ms, what, cancelMessage, debug } = options;
+  const wait = new AbortController();
+  const bridgeHostSignal = (): void => wait.abort();
+  if (options.signal?.aborted) wait.abort();
+  else options.signal?.addEventListener("abort", bridgeHostSignal, { once: true });
+  let cancelled = false;
+  let stopWatching: () => void = () => {};
+  try {
+    stopWatching =
+      options.watchCancel?.(() => {
+        cancelled = true;
+        wait.abort();
+      }) ?? (() => {});
+  } catch (err) {
+    // A host that cannot install its watcher must not lose the wait's purpose: a
+    // throwing install is not an abort. The wait still runs, uncancellable.
+    debug(`could not watch for a cancel: ${err}`);
+    stopWatching = () => {};
+  }
+  let slept = false;
+  try {
+    await (options.sleep ?? sleepAbortable)(ms, wait.signal);
+    slept = true;
+  } catch (err) {
+    debug(cancelled ? cancelMessage : `${what} aborted: ${err}`);
+  } finally {
+    try {
+      stopWatching();
+    } catch (err) {
+      // A throwing disposer must not skip the switch or the bridge cleanup.
+      debug(`cancel watcher disposal failed: ${err}`);
+    }
+    options.signal?.removeEventListener("abort", bridgeHostSignal);
+  }
+  if (cancelled) {
+    if (slept) debug(cancelMessage);
+    return "cancelled";
+  }
+  return slept ? "slept" : "cancelled";
+}
+
 /**
  * Wait out the inter-attempt delay, then try each candidate in order until one
  * switch succeeds. Returns what happened; never throws for a host-side refusal
@@ -136,44 +211,16 @@ export async function runSettleSwitch<T>(
     debug(
       `inter-attempt delay ${delayMs}ms after ${episode.switches} fallback switch(es) (cycle length ${options.cycleLength})`,
     );
-    const wait = new AbortController();
-    const bridgeHostSignal = (): void => wait.abort();
-    if (options.signal?.aborted) wait.abort();
-    else options.signal?.addEventListener("abort", bridgeHostSignal, { once: true });
-    let cancelled = false;
-    let stopWatching: () => void = () => {};
-    try {
-      stopWatching =
-        options.watchCancel?.(() => {
-          cancelled = true;
-          wait.abort();
-        }) ?? (() => {});
-    } catch (err) {
-      // A host that cannot install its watcher must not lose the switch: a
-      // throwing install is not an abort. The wait still runs, uncancellable.
-      debug(`could not watch for a cancel: ${err}`);
-      stopWatching = () => {};
-    }
-    try {
-      await (options.sleep ?? sleepAbortable)(delayMs, wait.signal);
-    } catch (err) {
-      debug(
-        cancelled ? "fallback switch cancelled by the user" : `inter-attempt delay aborted: ${err}`,
-      );
-      return { outcome: "cancelled" };
-    } finally {
-      try {
-        stopWatching();
-      } catch (err) {
-        // A throwing disposer must not skip the switch or the bridge cleanup.
-        debug(`cancel watcher disposal failed: ${err}`);
-      }
-      options.signal?.removeEventListener("abort", bridgeHostSignal);
-    }
-    if (cancelled) {
-      debug("fallback switch cancelled by the user");
-      return { outcome: "cancelled" };
-    }
+    const waited = await waitCancellable({
+      ms: delayMs,
+      what: "inter-attempt delay",
+      cancelMessage: "fallback switch cancelled by the user",
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.watchCancel ? { watchCancel: options.watchCancel } : {}),
+      ...(options.sleep ? { sleep: options.sleep } : {}),
+      debug,
+    });
+    if (waited === "cancelled") return { outcome: "cancelled" };
   }
 
   for (const candidate of candidates) {

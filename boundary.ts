@@ -32,9 +32,14 @@ import {
   sleepAbortable,
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
-import { classifyAccountError, isBareRateLimit, restUntilFor } from "./classify";
+import {
+  classifyAccountError,
+  isBareRateLimit,
+  isTransportFailure,
+  restUntilFor,
+} from "./classify";
 import type { RestStore } from "./rests";
-import { isTerminalError, runSettleSwitch } from "./settle";
+import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
 
 export {
@@ -198,6 +203,12 @@ export interface BoundaryDeps {
   rests?: RestStore;
   /** The in-memory rests a bare rate limit leaves (never written to disk). */
   bareRests?: BareRests;
+  /**
+   * What the run has learnt about the network (see {@link TransportMemory}). A
+   * host that passes none gets one per handler; `index.ts` shares one with both
+   * handlers so a completed turn clears the evidence.
+   */
+  transport?: TransportMemory;
   /** The clock, for tests; defaults to `Date.now`. */
   now?: () => number;
 }
@@ -240,6 +251,92 @@ export function createBareRests(): BareRests {
       held[account] = existing !== undefined && existing > until ? existing : until;
     },
   };
+}
+
+/** How long a run waits before it asks the network again while offline. */
+export const OFFLINE_WAIT_MS = 5_000;
+
+/** The one line a person gets while the network is out. */
+export const OFFLINE_MESSAGE = "You're offline. Waiting for the network.";
+
+/** The footer status while the network is out (the banner must not promise a switch). */
+export const OFFLINE_STATUS = "⚠ offline — waiting for the network";
+
+/**
+ * What the run has learnt about the network since a provider last answered.
+ *
+ * A transport failure (classify.ts's {@link isTransportFailure}) is not the
+ * account's, but on its own it is not proof that the NETWORK is out either: one
+ * provider may be down while every other host answers. The evidence that
+ * separates the two is what this memory keeps:
+ *
+ *  - the FIRST transport failure of a stretch moves the run to the next
+ *    candidate ONCE — that is the only way to learn whether another endpoint
+ *    answers (a provider outage falls over, as it should);
+ *  - the SECOND transport failure with no provider answer in between IS the
+ *    network: every host that was tried failed the same way, so the run stays on
+ *    its account and waits (boundary.ts's offline branch);
+ *  - any answer (an error that is not transport) clears the evidence: the
+ *    network works, and the next transport failure is that endpoint's again.
+ *
+ * Owner report, 2026-12-22: the laptop's Wi-Fi was off 16:36–16:52Z and every
+ * running agent walked the whole candidate ring about seven times (~110 errors
+ * per account) because nothing told a dead network from a dead account.
+ */
+export interface TransportMemory {
+  /** Record one transport failure by `host`; says what the run now knows. */
+  noteTransportFailure(host: string): { readonly offline: boolean; readonly hosts: readonly string[] };
+  /** A provider answered (any failure that is not transport): forget the failures. */
+  noteAnswer(): void;
+  /** Forget everything (the run finished, a fresh prompt, a person's stop). */
+  reset(): void;
+  /** Whether the evidence says the network is out. */
+  offline(): boolean;
+  /** Whether the offline line was already said in this offline stretch. */
+  noticeShown(): boolean;
+  /** Remember that the offline line was said. */
+  noteNoticeShown(): void;
+}
+
+/** A fresh transport memory (one per process, given to both handlers). */
+export function createTransportMemory(): TransportMemory {
+  let failures = 0;
+  let hosts: string[] = [];
+  let shown = false;
+  return {
+    noteTransportFailure(host: string) {
+      failures += 1;
+      if (!hosts.includes(host)) hosts = [...hosts, host];
+      return { offline: failures >= 2, hosts: [...hosts] };
+    },
+    noteAnswer(): void {
+      failures = 0;
+      hosts = [];
+      shown = false;
+    },
+    reset(): void {
+      failures = 0;
+      hosts = [];
+      shown = false;
+    },
+    offline(): boolean {
+      return failures >= 2;
+    },
+    noticeShown(): boolean {
+      return shown;
+    },
+    noteNoticeShown(): void {
+      shown = true;
+    },
+  };
+}
+
+/**
+ * The host a provider name belongs to: its base, because the sibling accounts of
+ * one provider share one endpoint (`mistral-6-api` and `mistral-6-api-2`).
+ */
+export function transportHost(account: string): string {
+  return parseAliasId(account)?.base ?? account;
 }
 
 export function restingMessage(at: number, now: number): string {
@@ -392,7 +489,9 @@ export function resetEpisodeStatus(
  * the banner once the turn settles without an error.
  */
 export function createPreAnnounceHandler(
-  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests" | "bareRests"> & { now?: () => number },
+  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests" | "bareRests" | "transport"> & {
+    now?: () => number;
+  },
 ): (
   event: { outcome: "completed" | "aborted" | "error" },
   ctx: BoundaryContextLike,
@@ -406,9 +505,18 @@ export function createPreAnnounceHandler(
         noteError(deps.episode, now());
       } else {
         resetEpisode(deps.episode);
+        // A turn that ended any other way is the end of the network trouble too:
+        // the next transport failure starts its evidence from scratch.
+        deps.transport?.reset();
       }
       if (!ctx.hasUI) return;
       if (event.outcome === "error") {
+        // While the network is out the banner must not promise a switch: the
+        // boundary keeps the account and waits (see createBoundaryHandler).
+        if (deps.transport?.offline()) {
+          ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+          return;
+        }
         // The banner names what the switch will actually walk: a resting
         // account is not the next candidate, and naming it would promise a
         // model the boundary then skips.
@@ -449,6 +557,10 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
   // found the ping-pong (two accounts both answering 429, no warning), so the
   // memory cannot depend on the caller remembering to pass it.
   const bareRests = deps.bareRests ?? createBareRests();
+  // The same for the network evidence: a host that wires no memory still gets the
+  // offline wait, and index.ts hands one to BOTH handlers so a completed turn
+  // clears it.
+  const transportMemory = deps.transport ?? createTransportMemory();
   return async (event, ctx) => {
     // The shared rule, not a local one: a terminal error is what settle.ts says
     // it is (any error pi settled on), and a person's stop never reaches here —
@@ -462,6 +574,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     let scoped: readonly ScopedModel[];
     let previous: string;
     let restingNow: RestingUntil = {};
+    let offline = false;
 
     try {
       const targetId = findLastErroredAssistantEntryId(ctx.sessionManager.getBranch());
@@ -484,45 +597,109 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       scoped = ctx.scopedModels ?? [];
       const current = ctx.model;
       registry = ctx.modelRegistry;
+      previous = current ? `${current.provider}/${current.id}` : "unknown";
       const now = deps.now?.() ?? Date.now();
+      const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
+      const text = failed?.text ?? "";
+      // The account that failed is the one the ERRORING message names, not
+      // whatever model the host reports now (owner review, 2026-12-22): after a
+      // switch the two differ, and resting the wrong one spares the account
+      // that is really spent.
+      const account = failed?.provider ?? current?.provider;
+      // A reason another account can fix: a monthly quota, a 402, a sign-in.
+      const category = classifyAccountError(text);
+      // A failure to reach the network at all says nothing about the account.
+      const transport = category === null && isTransportFailure(text);
+      // PACING IS FOR FAILURES NOTHING EXPLAINS (owner report, 2026-12-22): a hop
+      // the account's own answer explains, or one the network caused, waits for
+      // nothing. The 60s cap used to carry over a Wi-Fi outage, so every spent
+      // account that answered 402 cost another minute after the network was back.
+      if (category !== null || transport) deps.episode.switches = 0;
+      if (transport) {
+        // The failure is the network's, not the account's: no rest, and the
+        // evidence decides whether this is one endpoint or no network at all
+        // (see TransportMemory). The first transport failure of a stretch moves
+        // to the next candidate once; the second, with no provider answer in
+        // between, is the network and the run waits on its own account.
+        const host = account === undefined ? (previous.split("/")[0] ?? "unknown") : transportHost(account);
+        const evidence = transportMemory.noteTransportFailure(host);
+        offline = evidence.offline;
+        deps.debug(
+          `no answer from ${host} (${evidence.hosts.join(", ")}): ${
+            offline
+              ? `the network is out — waiting ${String(OFFLINE_WAIT_MS)}ms on ${previous}`
+              : "moving to the next candidate once to find out"
+          }`,
+        );
+      } else if (text.trim() !== "") {
+        // A provider answered, even with an error: the network is up, so the
+        // next transport failure is that endpoint's own trouble again.
+        transportMemory.noteAnswer();
+      }
       // The failed account's own words decide its rest, and the rest is written
       // for EVERY session on this machine (rests.ts): a monthly quota that ends
       // on a date must not be asked again in an hour. Only a reason another
       // account can fix rests it — a bad request would repeat everywhere, so it
       // is switched away from without being rested.
-      if (deps.rests || bareRests) {
-        const failed = lastErroredAssistantMessage(ctx.sessionManager.getBranch());
-        const text = failed?.text ?? "";
-        // The account that failed is the one the ERRORING message names, not
-        // whatever model the host reports now (owner review, 2026-12-22): after a
-        // switch the two differ, and resting the wrong one spares the account
-        // that is really spent.
-        const account = failed?.provider ?? current?.provider;
-        const category = classifyAccountError(text);
+      if (category !== null && account !== undefined) {
         // A bare rate limit (429 / "too many requests" with no reset time) is no
         // machine-wide fact: it switches this turn and rests nothing. A 429 WITH
         // a retry-after is not bare and rests for exactly that long; a 402 or a
         // monthly usage limit keeps its rest until the date it names.
-        if (category !== null && account !== undefined) {
-          if (isBareRateLimit(text, now)) {
-            // No shared rest (owner rule 5) — but the process remembers, so two
-            // accounts that both answer 429 cannot switch back and forth.
-            bareRests.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
-            deps.debug(`bare rate limit on ${account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
-          } else {
-            const until = restUntilFor(text, category, now);
-            deps.rests?.mark(account, until, now);
-            deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
-          }
+        if (isBareRateLimit(text, now)) {
+          // No shared rest (owner rule 5) — but the process remembers, so two
+          // accounts that both answer 429 cannot switch back and forth.
+          bareRests.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
+          deps.debug(`bare rate limit on ${account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
+        } else {
+          const until = restUntilFor(text, category, now);
+          deps.rests?.mark(account, until, now);
+          deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
         }
       }
       restingNow = { ...bareRests.read(now), ...(deps.rests?.read(now) ?? {}) };
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
-      previous = current ? `${current.provider}/${current.id}` : "unknown";
     } catch (err) {
       deps.debug(`host read failed: ${err}`);
       clearStatus(ctx, deps.debug);
       return undefined;
+    }
+
+    if (offline) {
+      // THE NETWORK IS OUT: keep the account, rest nothing, and wait for it. The
+      // person is told once per stretch (a warning every 5s is noise), the failed
+      // attempt leaves model context exactly as a switch's does, and `continue`
+      // re-issues on the SAME model — so when the network comes back this account
+      // is the one that answers, one interval after it returned.
+      if (!transportMemory.noticeShown()) {
+        transportMemory.noteNoticeShown();
+        warn(ctx, deps.debug, OFFLINE_MESSAGE);
+      }
+      try {
+        if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+      } catch (err) {
+        deps.debug(`status update failed: ${err}`);
+      }
+      const waited = await waitCancellable({
+        ms: OFFLINE_WAIT_MS,
+        what: "offline wait",
+        cancelMessage: "offline wait cancelled by the user",
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        ...(deps.watchCancel
+          ? { watchCancel: (onCancel: () => void) => deps.watchCancel!(ctx, onCancel) }
+          : {}),
+        ...(deps.sleep ? { sleep: deps.sleep } : {}),
+        debug: deps.debug,
+      });
+      if (waited === "cancelled") {
+        // The person stopped it: settle without switching, like any other cancel.
+        clearStatus(ctx, deps.debug);
+        return undefined;
+      }
+      return {
+        entries: draft ? [...event.entries, draft] : event.entries,
+        continue: true,
+      };
     }
 
     if (order.length === 0) {

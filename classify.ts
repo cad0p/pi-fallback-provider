@@ -274,6 +274,49 @@ export function restUntilFor(text: string | null | undefined, category: AccountE
 }
 
 /**
+ * Whether the request never reached a provider at all.
+ *
+ * An offline machine answers every host the same way — `fetch failed`,
+ * `getaddrinfo EAI_AGAIN`, `ENOTFOUND`, `ECONNREFUSED`, `ETIMEDOUT` — and
+ * those words say nothing about the ACCOUNT that happened to be in front of
+ * them (owner report, 2026-12-22: a laptop's Wi-Fi was off for 15 minutes and
+ * every running agent walked the whole candidate ring about seven times, ~110
+ * errors per account). A transport failure is therefore never a reason to rest
+ * an account, and never a reason to move off it while the network is out.
+ *
+ * The patterns are what Node's fetch/undici, its DNS layer, and pi's own
+ * wrapper ("Connection error.") actually print. A text that NAMES an HTTP
+ * status is not one of these: the provider answered, so the failure is about it
+ * and the ordinary account rules own it (see {@link classifyAccountError}).
+ */
+const TRANSPORT_RULES: readonly RegExp[] = [
+  /fetch failed/i,
+  /\b(?:EAI_AGAIN|ENOTFOUND|ENETUNREACH|ENETDOWN|EHOSTUNREACH|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|EADDRNOTAVAIL)\b/,
+  /\bUND_ERR_[A-Z_]+\b/,
+  /getaddrinfo/i,
+  /\bconnect(?:ion)? (?:error|refused|reset|timed out|closed|aborted)\b/i,
+  /\bsocket (?:hang up|error|closed)\b/i,
+  /\bnetwork (?:error|failure|is (?:down|unreachable)|unreachable)\b/i,
+  /\b(?:dns|name) (?:lookup|resolution) (?:failed|error)\b/i,
+  /\bcould not (?:resolve|connect to)\b/i,
+  /\brequest to \S+ failed\b/i,
+];
+
+/** An HTTP status in the words: the provider answered, so this is its own fault. */
+const HTTP_STATUS = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*[1-5]\d\d\b/i;
+
+/**
+ * Whether a failure is one of transport (the network, not the account). See
+ * {@link TRANSPORT_RULES}; empty text, and a text that names an HTTP status,
+ * are not transport failures.
+ */
+export function isTransportFailure(text: string | null | undefined): boolean {
+  if (typeof text !== "string" || text.trim() === "") return false;
+  if (HTTP_STATUS.test(text)) return false;
+  return TRANSPORT_RULES.some((rule) => rule.test(text));
+}
+
+/**
  * Whether a failure is a bare rate limit: the provider said "429", "rate limit"
  * or "too many requests" and named NO reset time. The owner's ruling
  * (2026-12-22): a bare 429 is not written to the shared rest file at all — the
