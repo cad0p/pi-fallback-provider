@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - Several accounts per provider, picked inside pi's /login (closes #37)
 - Publish the alias-to-base map on pi.events (closes #26)
 - The durable half switches like the CLI, one round per turn (closes #49)
+- *(pc.json)* The half declares "provides": ["accounts"] (closes #61)
 
 ### 🐛 Bug Fixes
 
