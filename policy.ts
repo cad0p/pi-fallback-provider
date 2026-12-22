@@ -252,8 +252,11 @@ export function isResting(resting: RestingUntil | undefined, account: string, no
 }
 
 /**
- * Mark `account` resting until `until`. A time not in the future clears the
- * rest instead (an expired rest is no rest). Returns whether it now rests.
+ * Mark `account` resting until `until`, KEEPING THE LATER of the two times
+ * (owner review, 2026-12-22): a monthly quota that ends on a date must not be
+ * shortened by the next dateless rate limit the same account meets. A time not
+ * in the future tells nothing new, so it neither shortens nor clears a rest;
+ * clearing is `clearResting`'s own job. Returns whether it now rests.
  */
 export function markResting(
   resting: Record<string, number>,
@@ -261,11 +264,9 @@ export function markResting(
   until: number,
   now: number,
 ): boolean {
-  if (!Number.isFinite(until) || until <= now) {
-    delete resting[account];
-    return false;
-  }
-  resting[account] = until;
+  if (!Number.isFinite(until) || until <= now) return isResting(resting, account, now);
+  const existing = resting[account];
+  resting[account] = existing !== undefined && Number.isFinite(existing) && existing > until ? existing : until;
   return true;
 }
 

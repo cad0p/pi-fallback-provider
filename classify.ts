@@ -207,43 +207,85 @@ function parseClockTime(text: string, now: number): number | undefined {
 export function parseResetAt(text: string | null | undefined, now: number): number | undefined {
   if (typeof text !== "string" || text.trim() === "" || !Number.isFinite(now)) return undefined;
   let candidate: number | undefined;
+  // The FIRST form that names a usable future time wins, in this order. A form
+  // that names only a time already gone does not stop the search (owner review,
+  // 2026-12-22: "usage limit reached (log 2026-12-22); resets in 21 days" used to
+  // fall through to the default hour because the stray date was taken first).
+  const consider = (value: number | undefined): void => {
+    if (candidate === undefined && value !== undefined && Number.isFinite(value) && value > now + 1000) {
+      candidate = value;
+    }
+  };
 
   const iso = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(text);
-  if (iso) {
-    const parsed = Date.parse(iso[1]);
-    if (Number.isFinite(parsed)) candidate = parsed;
+  if (iso) consider(Date.parse(iso[1]));
+
+  // A calendar date, the shape a spent monthly plan names: "resets 2027-01-01
+  // 00:00 UTC", "resets at 2027-01-01", "resets on 2027-03-05 09:30 UTC". ANCHORED
+  // TO "resets" (owner review): a date anywhere else in an error ("403 prefix
+  // 2027-09-09 rate limit") is not a promise about when the account is back. The
+  // clock and the zone are both optional; a bare date means midnight UTC.
+  const calendar = /\bresets?\s+(?:at\s+|on\s+)?(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?(?:\s*(?:Z|UTC|GMT))?\b/i.exec(text);
+  if (calendar) {
+    const [, year, month, day, hour, minute, second] = calendar;
+    const y = Number(year);
+    const mo = Number(month) - 1;
+    const d = Number(day);
+    const h = Number(hour ?? 0);
+    const mi = Number(minute ?? 0);
+    const s = Number(second ?? 0);
+    const plausible =
+      Number.isFinite(y) && Number.isFinite(mo) && Number.isFinite(d) &&
+      mo >= 0 && mo <= 11 && d >= 1 && d <= 31 &&
+      h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 59;
+    if (plausible) consider(Date.UTC(y, mo, d, h, mi, s));
   }
 
-  if (candidate === undefined) {
-    const relative = /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:in|after))\s*:?\s*([^.;,\n]+)/i.exec(text);
-    if (relative) {
-      const duration = parseDuration(relative[1]);
-      if (duration !== undefined) candidate = now + duration;
-    }
+  const relative = /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:in|after))\s*:?\s*([^.;,\n]+)/i.exec(text);
+  if (relative) {
+    const duration = parseDuration(relative[1]);
+    consider(duration === undefined ? undefined : now + duration);
   }
 
-  if (candidate === undefined) {
-    const retryAfter = /retry-after\s*:?\s*(\d+)\s*([a-z]+)?/i.exec(text);
-    if (retryAfter) {
-      const value = Number(retryAfter[1]);
-      const unit = retryAfter[2] !== undefined ? UNIT_MS[retryAfter[2].toLowerCase()] : 1000;
-      if (Number.isFinite(value) && unit !== undefined) candidate = now + value * unit;
-    }
+  // "retry-after: 120", "retry after 60", "retry-after: 2 minutes".
+  const retryAfter = /retry[-\s]?after\s*:?\s*(\d+)\s*([a-z]+)?/i.exec(text);
+  if (retryAfter) {
+    const value = Number(retryAfter[1]);
+    const unit = retryAfter[2] !== undefined ? UNIT_MS[retryAfter[2].toLowerCase()] : 1000;
+    consider(Number.isFinite(value) && unit !== undefined ? now + value * unit : undefined);
   }
 
-  if (candidate === undefined) {
-    candidate = parseClockTime(text, now);
-  }
+  consider(parseClockTime(text, now));
 
-  if (candidate === undefined || !Number.isFinite(candidate) || candidate <= now + 1000) return undefined;
   return candidate;
 }
 
-/** Epoch ms an account that failed with `category` rests until. */
+/** The longest a rest may last: 90 days (owner review, 2026-12-22). A provider
+ * that names a year, or a typo that names 9999, must not hold an account — for
+ * every session on the machine — beyond a quarter. */
+export const MAX_REST_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** Epoch ms an account that failed with `category` rests until, never more than
+ * MAX_REST_MS from `now` (clamped here, and again when the rest is stored). */
 export function restUntilFor(text: string | null | undefined, category: AccountErrorCategory, now: number): number {
   const parsed = parseResetAt(text, now);
-  if (parsed !== undefined) return parsed;
-  return now + (category === "signed-out" ? SIGNED_OUT_REST_MS : DEFAULT_REST_MS);
+  const until = parsed !== undefined ? parsed : now + (category === "signed-out" ? SIGNED_OUT_REST_MS : DEFAULT_REST_MS);
+  return Math.min(until, now + MAX_REST_MS);
+}
+
+/**
+ * Whether a failure is a bare rate limit: the provider said "429", "rate limit"
+ * or "too many requests" and named NO reset time. The owner's ruling
+ * (2026-12-22): a bare 429 is not written to the shared rest file at all — the
+ * turn switches away from it, and the next turn may ask again, because a rate
+ * limit with no time says nothing about a machine-wide rest. A 429 with a
+ * retry-after is not bare and rests for exactly that long; a 402 or a usage
+ * limit keeps its shared rest.
+ */
+export function isBareRateLimit(text: string | null | undefined, now: number): boolean {
+  if (typeof text !== "string" || text.trim() === "") return false;
+  if (parseResetAt(text, now) !== undefined) return false;
+  return /(?<![a-z0-9])429(?![a-z0-9])|too many requests|rate[ _-]?limit/i.test(text);
 }
 
 /** One line, whitespace collapsed, truncated with an ellipsis when longer than `max`. */

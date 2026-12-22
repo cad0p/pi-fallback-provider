@@ -1,4 +1,7 @@
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -42,6 +45,8 @@ import type {
 import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import { scopedEntries, scopedEntry } from "./test-fakes";
+import { createRestStore, readRests, restsDir, writeRest } from "./rests";
+import { createBareRests } from "./boundary";
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -1772,5 +1777,183 @@ describe("createBoundaryHandler — repeated invocations", () => {
     expect(setCursor).toHaveBeenNthCalledWith(2, 0);
     expect(deps.setModel).toHaveBeenNthCalledWith(1, { provider: "b", id: "m2" });
     expect(deps.setModel).toHaveBeenNthCalledWith(2, { provider: "c", id: "m3" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A shared rest for a spent account
+// ---------------------------------------------------------------------------
+
+describe("createBoundaryHandler — the rest every session reads", () => {
+  const NOW = Date.UTC(2026, 11, 22, 15, 8, 0);
+  const QUOTA =
+    'Mistral API error (402): {"message":"Your plan\'s monthly included Vibe usage is used up · resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going."}';
+  const dir = () => restsDir(mkdtempSync(join(tmpdir(), "fb-rests-")));
+  const errored = (text: string, provider = "a"): BranchEntryLike => ({
+    id: "e1",
+    type: "message",
+    message: { role: "assistant", stopReason: "error", errorMessage: text, provider },
+  });
+  const event = () =>
+    makeEvent({ context: { contextEntries: [tailError("e1")], canContinue: false } });
+  const said = (ctx: BoundaryContextLike) =>
+    (ctx.ui.notify as unknown as { mock: { calls: unknown[][] } }).mock.calls.map((call) => String(call[0])).join(" | ");
+  const twoAccounts = () =>
+    makeContext({ branch: [errored(QUOTA)], scopedModels: scoped(["a/m1", "b/m2"]), available: ["a/m1", "b/m2"] });
+
+  it("rests the account until the date the provider named, and moves to the next one", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+
+    const result = await createBoundaryHandler(deps)(event(), twoAccounts());
+
+    expect(result?.continue).toBe(true);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: Date.UTC(2027, 0, 1) });
+  });
+
+  it("rests the account the erroring message names, not the model the host reports now", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored(QUOTA, "b")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(readRests(d, () => {}, NOW)).toEqual({ b: Date.UTC(2027, 0, 1) });
+  });
+
+  it("the next session on this machine never asks that account again", async () => {
+    const d = dir();
+    await createBoundaryHandler(makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW }))(event(), twoAccounts());
+
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("quota exceeded", "b")],
+      model: { provider: "b", id: "m2" },
+      scopedModels: scoped(["a/m1", "b/m2", "c/m3"]),
+      available: ["a/m1", "b/m2", "c/m3"],
+    });
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "c", id: "m3" });
+    expect(deps.setModel).not.toHaveBeenCalledWith({ provider: "a", id: "m1" });
+  });
+
+  it("two accounts that both answer a bare 429 stop after each was tried once", async () => {
+    // Owner rule 5 keeps a bare rate limit out of the shared file; without any
+    // memory two such accounts switch back and forth forever (owner re-check,
+    // 2026-12-22: 8 of 8 settles returned switch+continue, no warning).
+    const deps = makeDeps({ now: () => NOW, bareRests: createBareRests() });
+    const handler = createBoundaryHandler(deps);
+    const scope = () => scoped(["a/m1", "b/m2"]);
+    const available = ["a/m1", "b/m2"];
+    const first = await handler(
+      event(),
+      makeContext({
+        branch: [errored("429 Too Many Requests", "a")],
+        model: { provider: "a", id: "m1" },
+        scopedModels: scope(),
+        available,
+      }),
+    );
+    expect(first?.continue).toBe(true);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+
+    const secondCtx = makeContext({
+      branch: [errored("429 Too Many Requests", "b")],
+      model: { provider: "b", id: "m2" },
+      scopedModels: scope(),
+      available,
+    });
+    const second = await handler(event(), secondCtx);
+
+    expect(second).toBeUndefined();
+    expect(deps.setModel).toHaveBeenCalledTimes(1);
+    expect(said(secondCtx)).toMatch(/resting/i);
+  });
+
+  it("a bare 429 switches this turn and writes no shared rest", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("429 Too Many Requests")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+    expect(existsSync(d)).toBe(false);
+  });
+
+  it("a 429 with a retry-after rests for exactly that long", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("429 Too Many Requests, retry after 60")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: NOW + 60_000 });
+  });
+
+  it("a stray past date does not hide the reset that is really there", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("usage limit reached (log 2026-12-22); resets in 21 days")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(readRests(d, () => {}, NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
+  });
+
+  it("does not rest an account for a failure no reason covers", async () => {
+    const d = dir();
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    const ctx = makeContext({
+      branch: [errored("400 Bad Request: bad tools")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(existsSync(d)).toBe(false);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
+  });
+
+  it("when every candidate rests, the message is worded on the host's clock", async () => {
+    // The rest is ahead of deps.now and behind the wall clock: a message worded
+    // on Date.now() would print today's stamp instead of the real return.
+    const clock = Date.UTC(2020, 0, 1);
+    const d = dir();
+    // Inside the 90-day cap, ahead of the host clock and behind the wall clock.
+    writeRest(d, "a", Date.UTC(2020, 2, 1), () => {}, clock);
+    writeRest(d, "b", Date.UTC(2020, 2, 2), () => {}, clock);
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
+    const ctx = makeContext({
+      branch: [errored("quota exceeded")],
+      scopedModels: scoped(["a/m1", "b/m2"]),
+      available: ["a/m1", "b/m2"],
+    });
+
+    const result = await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(result).toBeUndefined();
+    expect(deps.setModel).not.toHaveBeenCalled();
+    expect(said(ctx)).toMatch(/resting/i);
+    expect(said(ctx)).toContain("2020-03-01 00:00 UTC");
   });
 });

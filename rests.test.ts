@@ -1,0 +1,161 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { MAX_REST_MS } from "./classify";
+import { clearRest, createRestStore, pruneRests, readRests, restFile, restsDir, writeRest } from "./rests";
+
+// The store every session on one machine reads: one file per account, so a mark
+// writes only what it owns and no other writer can lose it (owner review,
+// 2026-12-22: a single map lost 276 of 600 concurrent marks).
+describe("the shared rest store", () => {
+  let dir: string;
+  const warn = () => {};
+  const NOW = Date.UTC(2026, 11, 22, 15, 8, 0);
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "fb-rests-"));
+    dir = restsDir(dir);
+  });
+
+  it("answers no rests when no session has written one, and writes nothing", () => {
+    expect(readRests(dir, warn, NOW)).toEqual({});
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("one file per account: a rest one session writes is what the next one reads", () => {
+    const first = createRestStore(dir, warn);
+    first.mark("mistral-3-polimi", Date.UTC(2027, 0, 1), NOW);
+    first.mark("mistral-6-api", Date.UTC(2027, 0, 2), NOW);
+    expect(readdirSync(dir).sort()).toEqual(["mistral-3-polimi.json", "mistral-6-api.json"].sort());
+    const second = createRestStore(dir, warn);
+    expect(second.read(Date.UTC(2026, 11, 22, 16, 0, 0))).toEqual({
+      "mistral-3-polimi": Date.UTC(2027, 0, 1),
+      "mistral-6-api": Date.UTC(2027, 0, 2),
+    });
+    expect(second.isResting("mistral-3-polimi", NOW)).toBe(true);
+  });
+
+  it("a rest that is over is not a rest, and prune deletes its file", () => {
+    writeRest(dir, "old", Date.UTC(2026, 11, 22, 9, 0, 0), warn, Date.UTC(2026, 11, 22, 8, 0, 0));
+    expect(readRests(dir, warn, NOW)).toEqual({});
+    // Reading never writes: the dead file is still there until a prune.
+    expect(existsSync(restFile(dir, "old"))).toBe(true);
+    pruneRests(dir, NOW, warn);
+    expect(existsSync(restFile(dir, "old"))).toBe(false);
+  });
+
+  it("deleting an account's file clears its rest", () => {
+    writeRest(dir, "a", Date.UTC(2027, 0, 1), warn, NOW);
+    expect(readRests(dir, warn, NOW)).toEqual({ a: Date.UTC(2027, 0, 1) });
+    clearRest(dir, "a", warn);
+    expect(readRests(dir, warn, NOW)).toEqual({});
+  });
+
+  it("a file it cannot use is no rest and one warning, never a thrown error", () => {
+    writeRest(dir, "a", Date.UTC(2027, 0, 1), warn, NOW);
+    writeFileSync(join(dir, "broken.json"), "{not json", "utf-8");
+    writeFileSync(join(dir, "foreign.json"), JSON.stringify({ b: "soon", c: -1, d: 1.5 }), "utf-8");
+    const said: string[] = [];
+    expect(readRests(dir, (m) => said.push(m), NOW)).toEqual({ a: Date.UTC(2027, 0, 1) });
+    expect(said.length).toBe(1);
+  });
+
+  it("writes atomically: the temp file never outlives the write", () => {
+    writeRest(dir, "a", Date.UTC(2027, 0, 1), warn, NOW);
+    expect(readdirSync(dir)).toEqual(["a.json"]);
+    expect(JSON.parse(readFileSync(restFile(dir, "a"), "utf-8"))).toEqual({ a: Date.UTC(2027, 0, 1) });
+  });
+
+  it("clamps at 90 days: a provider that names 9999 cannot hold an account for years", () => {
+    writeRest(dir, "a", Date.UTC(9999, 0, 1), warn, NOW);
+    expect(readRests(dir, warn, NOW)).toEqual({ a: NOW + MAX_REST_MS });
+    // ... and a file written by something else is clamped on the way in too.
+    writeFileSync(join(dir, "b.json"), JSON.stringify({ b: Date.UTC(9999, 0, 1) }), "utf-8");
+    expect(readRests(dir, warn, NOW).b).toBe(NOW + MAX_REST_MS);
+  });
+
+  it("a later, shorter rest never shortens one already there", () => {
+    const store = createRestStore(dir, warn);
+    store.mark("a", NOW + 21 * 86_400_000, NOW);
+    store.mark("a", NOW + 3_600_000, NOW);
+    expect(store.read(NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
+  });
+
+  it("a stale lock does not hang a mark, and the lock is gone afterwards", () => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(`${restFile(dir, "a")}.lock`, "", "utf-8");
+    // A writer that died ten seconds ago: the stale bound breaks it.
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(`${restFile(dir, "a")}.lock`, old, old);
+    const store = createRestStore(dir, warn);
+    const started = Date.now();
+    store.mark("a", NOW + 3_600_000, NOW);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(readRests(dir, warn, NOW)).toEqual({ a: NOW + 3_600_000 });
+    expect(existsSync(`${restFile(dir, "a")}.lock`)).toBe(false);
+  });
+
+  it("imports the one-map file it replaced, once, and deletes it", () => {
+    const agentDir = mkdtempSync(join(tmpdir(), "fb-agent-"));
+    const legacy = join(agentDir, "fallback-rests.json");
+    writeFileSync(
+      legacy,
+      JSON.stringify({ old: Date.UTC(2026, 11, 22, 9, 0, 0), live: Date.UTC(2027, 0, 1), huge: Date.UTC(9999, 0, 1) }),
+      "utf-8",
+    );
+    const said: string[] = [];
+    const store = createRestStore(restsDir(agentDir), (m) => said.push(m));
+    const now = Date.UTC(2026, 11, 22, 15, 0, 0);
+    // A past rest is dropped; a future one is kept; a year-9999 one is clamped.
+    expect(store.read(now)).toEqual({ live: Date.UTC(2027, 0, 1), huge: now + MAX_REST_MS });
+    expect(existsSync(legacy)).toBe(false);
+    expect(said.join(" ")).toMatch(/imported 2/);
+    // Once: a second store finds no legacy file and imports nothing.
+    said.length = 0;
+    createRestStore(restsDir(agentDir), (m) => said.push(m));
+    expect(said).toEqual([]);
+  });
+
+  it("a lock that cannot be removed lets the mark return, and the rest holds in memory", () => {
+    // A DIRECTORY named like the lock: it can be stat'ed, never unlinked. The
+    // loop's deadline ends the wait; the mark is kept in memory with one warning
+    // (owner review, 2026-12-22: a bare retry spun here and froze pi).
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(dir, "a.json.lock"), { recursive: true });
+    const said: string[] = [];
+    const store = createRestStore(dir, (m) => said.push(m));
+    const started = Date.now();
+    store.mark("a", NOW + 3_600_000, NOW);
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(store.read(NOW)).toEqual({ a: NOW + 3_600_000 });
+    expect(said.join(" ")).toMatch(/kept in memory/);
+  });
+
+  it("a mark reads and writes ONLY its own account's file", () => {
+    // A single map had to read everyone's rest to rewrite it — and that read is
+    // what lost another process's mark. This one never looks.
+    writeRest(dir, "a", Date.UTC(2027, 0, 1), warn, NOW);
+    writeFileSync(join(dir, "poison.json"), "{not json", "utf-8");
+    const said: string[] = [];
+    const store = createRestStore(dir, (m) => said.push(m));
+    store.mark("x", NOW + 3_600_000, NOW);
+    expect(said).toEqual([]);
+    expect(readRests(dir, () => {}, NOW)).toEqual({ a: Date.UTC(2027, 0, 1), x: NOW + 3_600_000 });
+  });
+
+  it("two sessions marking at once keep every rest", () => {
+    const first = createRestStore(dir, warn);
+    const second = createRestStore(dir, warn);
+    for (let i = 0; i < 300; i += 1) {
+      first.mark(`a-${i}`, NOW + 3_600_000, NOW);
+      second.mark(`b-${i}`, NOW + 3_600_000, NOW);
+    }
+    const rests = readRests(dir, warn, NOW);
+    expect(Object.keys(rests)).toHaveLength(600);
+    expect(readdirSync(dir)).toHaveLength(600);
+  });
+
+});
