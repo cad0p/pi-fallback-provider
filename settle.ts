@@ -33,7 +33,7 @@ import {
   sleepAbortable,
   type EpisodeState,
   type FallbackDelayPolicy,
-} from "./policy";
+} from "./policy.ts";
 
 /** What one call to {@link runSettleSwitch} needs. */
 export interface SettleSwitchOptions<T> {
