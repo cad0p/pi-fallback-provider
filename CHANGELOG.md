@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - *(pack)* The pc archive carries settle.ts, and the release check waits as long as npm says (closes #53)
 - *(cold start)* The second account is registered before the scope is read, and the line says what is missing (closes #55)
 - *(release)* Publish the pc archive beside every release (closes #57)
+- *(pack)* Pack-pc.sh refuses an archive that misses a module (closes #59)
 
 ### 🚜 Refactor
 
