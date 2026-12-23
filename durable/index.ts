@@ -3,9 +3,14 @@
  *
  * Loaded by a durable host (a server-side durable harness, or the Pi Roam
  * plugin wrapper) from an extension archive. Its default export is a factory `(host) => Extension`
- * whose one hook observes the end of every generation run:
+ * whose first hook observes the end of every generation run:
  *
  *   pi.generation.onRunEnd(end, api, context)
+ *
+ * and whose second names the budget a request spends, for a row that has one
+ * (billing.ts: `mistral-plan`):
+ *
+ *   pi.generation.beforeProviderRequest({ model, payload }, api, context)
  *
  * The rules:
  *  - pi's own retries come first: the hook only acts after a run has ENDED in
@@ -55,6 +60,7 @@
  */
 
 import { parseAliasId } from "../accounts.ts";
+import { planPayload } from "../billing.ts";
 import {
   accountReason,
   decideFailure,
@@ -242,6 +248,9 @@ export type ConversationHost = {
   live(): Promise<LiveLike | undefined>;
   /** The conversation's current agent model. */
   model(): Promise<ModelRefLike | undefined>;
+  /** Resolves once the conversation's NEXT request runs on this model: a
+   * continue follows at once, and on the account that ran out it would fail
+   * again and be blamed on this one. Rejects when that does not happen. */
   configure(change: { readonly model: ModelRefLike }): Promise<void>;
   /** Submit a continue; a known requestId answers "duplicate" without writing. */
   continue(requestId: string): Promise<"placed" | "duplicate" | "busy">;
@@ -312,7 +321,19 @@ export type RunEndSignal = {
 
 export type RunEndApiLike = { readonly conversationId?: ConversationIdLike };
 
+/** The provider request a host is about to send: the model it goes to, and its body. */
+export type ProviderRequestLike = {
+  readonly model?: { readonly provider?: unknown; readonly id?: unknown; readonly api?: unknown };
+  readonly payload?: unknown;
+};
+
 export type GenerationHookHandler = {
+  /** The body to send instead, or undefined to send it as it is. */
+  beforeProviderRequest(
+    request: ProviderRequestLike,
+    api: RunEndApiLike,
+    context?: unknown,
+  ): Promise<{ readonly payload: unknown } | undefined>;
   onRunEnd(end: unknown, api: RunEndApiLike, context?: unknown): Promise<void>;
 };
 
@@ -815,9 +836,11 @@ async function clearRestFor(host: AccountsHost, state: CoreState, conversation: 
     return;
   }
   if (!model || typeof model.provider !== "string" || model.provider === "") return;
+  // Rests are kept by ACCOUNT, which on a Roam is the host's word, not the provider's id.
+  const account = (await currentAccount(host, conversation))?.account ?? model.provider;
   const resting = await loadResting(host, state, now);
-  if (resting[model.provider] === undefined) return;
-  delete resting[model.provider];
+  if (resting[account] === undefined) return;
+  delete resting[account];
   await saveResting(host, state, resting);
 }
 
@@ -1350,6 +1373,25 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
       {
         task: GENERATION_TASK,
         handlers: {
+          // THE ACCOUNT IS READ FROM THE REQUEST, never from the conversation: the
+          // two differ while a switch is under way (measured, 2026-12-23), and the
+          // body has to match the account the request is really sent to.
+          async beforeProviderRequest(request: ProviderRequestLike): Promise<{ readonly payload: unknown } | undefined> {
+            const provider = request?.model?.provider;
+            if (typeof provider !== "string" || provider === "") return undefined;
+            const name = host?.accounts?.accountOf;
+            let account: string | undefined = provider;
+            if (typeof name === "function") {
+              try {
+                account = await name({ provider, modelId: String(request.model?.id ?? "") });
+              } catch (error) {
+                log(host, `fallback-accounts: the account of this request is unreadable: ${errorTextOf(error)}`);
+                return undefined;
+              }
+            }
+            const payload = planPayload(account, request.model?.api, request.payload);
+            return payload === undefined ? undefined : { payload };
+          },
           async onRunEnd(end: unknown, api: RunEndApiLike): Promise<void> {
             if (end === null || typeof end !== "object") return;
             const record = end as Record<string, unknown>;

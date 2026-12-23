@@ -25,7 +25,9 @@ import createAccountsExtension, {
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
 import {
+  PI_ID_SQL,
   PROVIDER_ROWS_SQL,
+  modelApplied,
   modelChoiceOf,
   providerNaming,
   type ProviderNaming,
@@ -87,13 +89,15 @@ let namingMemo: { readonly at: number; readonly naming: ProviderNaming } | undef
 function providerNamingNow(): ProviderNaming {
   const now = Date.now();
   if (namingMemo !== undefined && now - namingMemo.at < NAMING_MEMO_MS) return namingMemo.naming;
-  let naming = providerNaming([]);
+  let naming = providerNaming(undefined, [], []);
   try {
     const file = storeFile();
     if (file !== undefined) {
       const db = new DatabaseSync(file, { readOnly: true });
       try {
-        naming = providerNaming(db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[]);
+        const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
+        const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
+        naming = providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
       } finally {
         db.close();
       }
@@ -173,12 +177,17 @@ function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }
         configure: async (change) => {
           const agent = heldThings?.value?.agent;
           if (agent !== undefined && agent !== null && typeof agent.setModel === "function") {
-            const open = harness.value;
             const conversationId = conversation.id;
-            const thinking = open === undefined || open === null ? "medium" : await thinkingOf(open, conversationId, context);
+            const thinking = await thinkingOf(open, conversationId, context);
             await agent.setModel(
               { conversation: String(conversationId), model: modelChoiceOf(change.model.provider, change.model.modelId, thinking) },
               context,
+            );
+            // Durable takes the row's model on a later pass; the continue that follows must run on it (see modelApplied).
+            await modelApplied(
+              async () => (await open.durable.snapshot(AgentDoc, conversationId, context))?.model,
+              change.model.provider,
+              change.model.modelId,
             );
             return;
           }

@@ -1,46 +1,81 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { PROVIDER_ROWS_SQL, modelChoiceOf, providerNaming } from "./providers";
+import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelApplied, modelChoiceOf, providerNaming } from "./providers";
+
+/** The Pi of a real sandbox on 2026-12-23 (pinned build 202612210324), and the ids it gave its two providers. */
+const PI = "01a2a475-05f3-700f-8cd7-0ca81cfb0f5f";
+const COMPATIBLE = "pi.providers.compatible";
+const FAKE = "802f7ddb-0d89-54c6-b7a2-230b10c82bc4";
+const FAKE_2 = "25650aa8-c0cf-5018-85a0-6bc35f0e1dc8";
+const kept = (kind: string, key: string) => ({ kind, thing: keptThingId(PI, kind, key) });
 
 describe("providerNaming (the two namings of a Roam model provider)", () => {
-  it("translates the person's name and the thing's id both ways", () => {
-    // The rows a real sandbox's Pi held on 2026-12-23 (pinned build 202612210324).
-    const naming = providerNaming([
-      { thing: "f691b9ac-1c52-59be-b30b-ca389fd2c632", name: "fake" },
-      { thing: "25da1001-ceb5-558a-899c-fb1954f0e303", name: "fake-2" },
-    ]);
-    expect(naming.idOf("fake-2")).toBe("25da1001-ceb5-558a-899c-fb1954f0e303");
-    expect(naming.nameOf("f691b9ac-1c52-59be-b30b-ca389fd2c632")).toBe("fake");
+  it("derives the ids a real Pi gave its providers", () => {
+    const rows = [
+      { thing: FAKE, kind: COMPATIBLE },
+      { thing: FAKE_2, kind: COMPATIBLE },
+    ];
+    const naming = providerNaming(PI, rows, ["fake", "fake-2", "fake-3"]);
+    expect(naming.idOf("fake-2")).toBe(FAKE_2);
+    expect(naming.nameOf(FAKE)).toBe("fake");
     expect(naming.idOf("fake-3")).toBeUndefined();
     expect(naming.nameOf("compatible")).toBeUndefined();
   });
 
-  it("drops a row nobody could name, and keeps the first of a repeated name", () => {
-    const naming = providerNaming([
-      { thing: "", name: "nameless" },
-      { thing: "id-a", name: "" },
-      { thing: "id-b", name: "dup" },
-      { thing: "id-c", name: "dup" },
-    ]);
-    expect(naming.idOf("nameless")).toBeUndefined();
-    expect(naming.idOf("dup")).toBe("id-b");
-    expect(naming.nameOf("id-c")).toBe("dup");
+  it("names a slice's entries: a built-in provider, an account of it, and a relay row", () => {
+    const mistral = kept("pi.providers.mistral", "mistral");
+    const second = kept("pi.providers.mistral", "mistral-2");
+    const maple = kept(COMPATIBLE, "pc-relay-maple");
+    const naming = providerNaming(PI, [mistral, second, maple], ["mistral", "mistral-2", "maple"]);
+    expect([mistral, second, maple].map((row) => naming.nameOf(row.thing))).toEqual(["mistral", "mistral-2", "maple"]);
+    expect(naming.idOf("maple")).toBe(maple.thing);
   });
 
+  it("never takes the plan row for the API row of the same kind, listed in the document or not", () => {
+    const api = kept("pi.providers.mistral", "mistral");
+    const plan = kept("pi.providers.mistral", "mistral-plan");
+    const naming = providerNaming(PI, [plan, api], []);
+    expect(naming.nameOf(api.thing)).toBe("mistral");
+    expect(naming.nameOf(plan.thing)).toBe("mistral-plan");
+  });
+
+  it("names nothing it cannot derive: an unknown entry, another Pi's id, or no Pi id at all", () => {
+    const rows = [kept("pi.providers.mistral", "mistral-2")];
+    expect(providerNaming(PI, rows, []).nameOf(rows[0]!.thing)).toBeUndefined();
+    expect(providerNaming(FAKE, rows, ["mistral-2"]).nameOf(rows[0]!.thing)).toBeUndefined();
+    expect(providerNaming(undefined, rows, ["mistral-2"]).idOf("mistral-2")).toBeUndefined();
+  });
+
+  it("asks only for the providers a models.json entry keeps, archived ones left out, and for the root", () => {
+    expect(PROVIDER_ROWS_SQL).toContain("keptFile = 'models.json'");
+    expect(PROVIDER_ROWS_SQL).toContain("kind like 'pi.providers.%'");
+    expect(PROVIDER_ROWS_SQL).toContain("archivedAt = 0");
+    expect(PI_ID_SQL).toContain("kind = 'pi.things.pi'");
+  });
+});
+
+describe("modelChoiceOf", () => {
   it("builds the model choice a switch writes, with the level the chat has", () => {
-    expect(modelChoiceOf("25da1001-ceb5-558a-899c-fb1954f0e303", "sandbox-fake", "high")).toEqual({
-      provider: "25da1001-ceb5-558a-899c-fb1954f0e303",
-      model: "sandbox-fake",
-      thinking: "high",
-    });
+    expect(modelChoiceOf(FAKE_2, "sandbox-fake", "high")).toEqual({ provider: FAKE_2, model: "sandbox-fake", thinking: "high" });
     // A chat whose level nobody wrote still needs one: p4's ModelChoice requires it.
     expect(modelChoiceOf("p", "m", undefined).thinking).toBe("medium");
     expect(modelChoiceOf("p", "m", "").thinking).toBe("medium");
   });
+});
 
-  it("asks only for the providers a models.json entry keeps, archived ones left out", () => {
-    expect(PROVIDER_ROWS_SQL).toContain("keptFile = 'models.json'");
-    expect(PROVIDER_ROWS_SQL).toContain("kind like 'pi.providers.%'");
-    expect(PROVIDER_ROWS_SQL).toContain("archivedAt = 0");
+describe("modelApplied (a switch waits for the harness to take the model)", () => {
+  it("resolves only once the conversation is on the new account's model", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ provider: "old", modelId: "m" })
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValue({ provider: "new", modelId: "m" });
+    await modelApplied(read, "new", "m", 1_000, 1);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects when the harness never takes it, so no continue runs on the old account", async () => {
+    await expect(modelApplied(async () => ({ provider: "old", modelId: "m" }), "new", "m", 5, 1)).rejects.toThrow("did not take the model");
+    await expect(modelApplied(async () => ({ provider: "new", modelId: "other" }), "new", "m", 5, 1)).rejects.toThrow();
   });
 });

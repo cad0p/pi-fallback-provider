@@ -208,6 +208,26 @@ describe("a host whose providers are things (Pi Roam)", () => {
     expect(host.logs.join("\n")).toContain("ghost is no model provider here");
   });
 
+  it("submits no continue on an account the chat did not take, and says no switch", async () => {
+    const { host, conv, ext } = setup();
+    conv.configure = () => Promise.reject(new Error("the chat did not take the model within 10 s"));
+
+    await fire(host, ext, conv.failRun(IDS.fake!, QUOTA, "t1"));
+
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it("ends the rest of an account that answered, by its account and not its thing id", async () => {
+    const { host, conv, ext } = setup();
+    host.restingStore = { fake: NOW + 60_000, "fake-2": NOW + 60_000 };
+    conv.modelRef = { provider: IDS["fake-2"]!, modelId: MODEL_ID };
+
+    await fire(host, ext, { conversationId: "c1", kind: "answered", reason: "stop", taskId: "t1" });
+
+    expect(Object.keys(host.restingStore)).toEqual(["fake"]);
+  });
+
   it("keeps the type-named message from being read as an account (the sandbox's failure)", async () => {
     // Red before the fix: with no translation the half took message.provider
     // ("compatible") for the account, found no row for it and did nothing.
