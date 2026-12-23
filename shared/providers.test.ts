@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
-import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelChoiceOf, piStoreFile, providerNaming, switchModel } from "./providers";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelChoiceOf, providerNaming, readProviderNaming, switchModel } from "./providers.ts";
 
 /** The Pi of a real sandbox on 2026-12-23 (pinned build 202612210324), and the ids it gave its two providers. */
 const PI = "01a2a475-05f3-700f-8cd7-0ca81cfb0f5f";
@@ -9,11 +14,47 @@ const FAKE = "802f7ddb-0d89-54c6-b7a2-230b10c82bc4";
 const FAKE_2 = "25650aa8-c0cf-5018-85a0-6bc35f0e1dc8";
 const kept = (kind: string, key: string) => ({ kind, thing: keptThingId(PI, kind, key) });
 
-describe("piStoreFile", () => {
-  it("finds the store of the Pi whose worker asks, wherever that Pi is served from", () => {
-    expect(piStoreFile("/var/lib/pc-roam/pi-4/workers/01a2a501-51b4-7685-b39a-d6413a3700a3")).toBe(
-      "/var/lib/pc-roam/pi-4/server/store.sqlite",
-    );
+describe("readProviderNaming (the store of the Pi whose worker asks)", () => {
+  const made: string[] = [];
+  afterEach(() => {
+    for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A Pi served from a folder of its own, as a slice's is: its store, and one session worker's folder. */
+  const servedPi = (rows: readonly { thing: string; kind: string; keptFile?: string; archivedAt?: number }[]): string => {
+    const pi = mkdtempSync(join(tmpdir(), "served-pi-"));
+    made.push(pi);
+    mkdirSync(join(pi, "server"));
+    const db = new DatabaseSync(join(pi, "server", "store.sqlite"));
+    db.exec('create table "pi.things.store:pi.things.workspaces" (workspace text, kind text)');
+    db.exec('create table "pi.things.store:pi.things.things" (thing text, kind text, keptFile text, archivedAt integer)');
+    db.prepare('insert into "pi.things.store:pi.things.workspaces" values (?, ?)').run(PI, "pi.things.pi");
+    const add = db.prepare('insert into "pi.things.store:pi.things.things" values (?, ?, ?, ?)');
+    for (const row of rows) add.run(row.thing, row.kind, row.keptFile ?? "models.json", row.archivedAt ?? 0);
+    db.close();
+    const worker = join(pi, "workers", "01a2a501-51b4-7685-b39a-d6413a3700a3");
+    mkdirSync(worker, { recursive: true });
+    return worker;
+  };
+
+  it("names the accounts of a Pi served from any folder", () => {
+    const first = kept("pi.providers.anthropic", "anthropic");
+    const second = kept("pi.providers.anthropic", "anthropic-2");
+    const naming = readProviderNaming(servedPi([first, second]), ["anthropic", "anthropic-2"]);
+    expect(naming.nameOf(second.thing)).toBe("anthropic-2");
+    expect(naming.idOf("anthropic")).toBe(first.thing);
+  });
+
+  it("leaves out an archived entry and a provider the file did not make", () => {
+    const archived = { ...kept(COMPATIBLE, "fake"), archivedAt: 1 };
+    const own = { ...kept(COMPATIBLE, "fake-2"), keptFile: "other.json" };
+    const naming = readProviderNaming(servedPi([archived, own]), ["fake", "fake-2"]);
+    expect([naming.idOf("fake"), naming.idOf("fake-2")]).toEqual([undefined, undefined]);
+  });
+
+  it("throws on a store that is not there, and makes none", () => {
+    const worker = join(tmpdir(), "no-such-pi", "workers", "one");
+    expect(() => readProviderNaming(worker, ["fake"])).toThrow();
   });
 });
 

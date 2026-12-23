@@ -140,6 +140,9 @@ describe("Pi Roam plugin wrapper", () => {
     expect(worker).toContain("./durable/index.ts");
     expect(worker).toContain("recover(");
     expect(worker).toContain("accountsFilePath");
+    // The store is the serving Pi's, found from its worker, never from the home.
+    expect(worker).toContain("() => runtime.value.dir");
+    expect(worker).not.toContain("homedir");
   });
 
   it("pc.json names the durable half and the archive carries its imports", () => {

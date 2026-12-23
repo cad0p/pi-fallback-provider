@@ -8,7 +8,6 @@
 // mutations go through Durable: configure the next account's model, submit a
 // continue with the deterministic request id, and write one passive chat line.
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
 import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
@@ -22,15 +21,7 @@ import createAccountsExtension, {
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
-import {
-  PI_ID_SQL,
-  PROVIDER_ROWS_SQL,
-  piStoreFile,
-  providerNaming,
-  switchModel,
-  type ProviderNaming,
-  type ProviderThing,
-} from "./shared/providers.ts";
+import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
@@ -68,14 +59,8 @@ function providerNamingNow(workerDir: string): ProviderNaming {
   if (namingMemo !== undefined && now - namingMemo.at < NAMING_MEMO_MS) return namingMemo.naming;
   let naming = providerNaming(undefined, [], []);
   try {
-    const db = new DatabaseSync(piStoreFile(workerDir), { readOnly: true });
-    try {
-      const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
-      const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
-      naming = providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
-    } finally {
-      db.close();
-    }
+    const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
+    naming = readProviderNaming(workerDir, accounts);
   } catch (error) {
     try {
       reportError("pc.fallback-accounts: the Pi's model providers are unreadable", error as Error, BACKGROUND_CONTEXT);

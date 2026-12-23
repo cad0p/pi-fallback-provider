@@ -18,6 +18,8 @@
     "classify.ts",
     "durable/index.ts",
     "shared/pi.ts",
+    "shared/providers.ts",
+    "shared/providers.test.ts",
     "aliases.ts",
     "boundary.ts",
     "login-picker.ts",

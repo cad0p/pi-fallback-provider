@@ -24,6 +24,7 @@
 // this file is what it replaces.
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { MISTRAL_PLAN_ROW } from "../billing.ts";
 
@@ -108,6 +109,21 @@ export function providerNaming(pi: string | undefined, rows: readonly ProviderTh
     idOf: (account) => byAccount.get(account),
     nameOf: (thing) => byThing.get(thing),
   };
+}
+
+/**
+ * The naming of the Pi whose session worker runs in `workerDir`, read from its
+ * store, read-only. Throws when the store cannot be read: the caller reports it and
+ * then names nothing.
+ */
+export function readProviderNaming(workerDir: string, accounts: readonly string[]): ProviderNaming {
+  const db = new DatabaseSync(piStoreFile(workerDir), { readOnly: true });
+  try {
+    const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
+    return providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
+  } finally {
+    db.close();
+  }
 }
 
 /** A conversation's model as Durable holds it. */
