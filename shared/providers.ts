@@ -23,6 +23,7 @@
 // for its own settings page. If a build ever hands a worker the provider rows,
 // this file is what it replaces.
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 
 import { MISTRAL_PLAN_ROW } from "../billing.ts";
 
@@ -36,6 +37,20 @@ export const PROVIDER_ROWS_SQL =
 
 /** The Pi's own id: its root workspace's, the namespace of every kept thing's id. */
 export const PI_ID_SQL = "select workspace as pi from \"pi.things.store:pi.things.workspaces\" where kind = 'pi.things.pi'";
+
+/**
+ * The Pi's own store, from a session worker's private directory (`WorkerRuntime.dir`,
+ * `<pi>/workers/<session>`).
+ *
+ * FROM THE WORKER, NEVER FROM THE HOME: a Pi may serve any folder (`server --dir`),
+ * and a slice's serves /var/lib/pc-roam/pi-4. Looking under ~/.local/share/pi/pis
+ * found a store only for a Pi started without --dir, so on a slice no account was
+ * ever named and no switch was ever made (seen in a sandbox on the released build,
+ * 2026-12-23: "the chat moved since this run failed" on a chat nobody had touched).
+ */
+export function piStoreFile(workerDir: string): string {
+  return join(workerDir, "..", "..", "server", "store.sqlite");
+}
 
 /** What a slice's file puts before the id of a row that is no built-in provider's. */
 const RELAY_PREFIX = "pc-relay-";

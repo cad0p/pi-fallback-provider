@@ -7,13 +7,11 @@
 // until then no switch happens, never a wrong one). The conversation reads and
 // mutations go through Durable: configure the next account's model, submit a
 // continue with the deterministic request id, and write one passive chat line.
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
-import { AgentDoc, ConversationBusy, LiveDoc } from "@earendil-works/p4/v1/worker";
+import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
 import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
 import createAccountsExtension, {
   recover,
@@ -27,6 +25,7 @@ import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/p
 import {
   PI_ID_SQL,
   PROVIDER_ROWS_SQL,
+  piStoreFile,
   providerNaming,
   switchModel,
   type ProviderNaming,
@@ -57,27 +56,6 @@ function readModels(): ReturnType<typeof parseModelScope> {
  * needs no faster answer than the turn that follows it. */
 const NAMING_MEMO_MS = 2_000;
 
-/**
- * The Pi's own store, or undefined: <XDG_DATA_HOME|$HOME/.local/share>/pi/pis/<pi>/server/store.sqlite,
- * the pi named "default" first (that is every Pi made by the installer).
- */
-function storeFile(): string | undefined {
-  const data = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
-  const root = join(data, "pi", "pis");
-  let names: string[];
-  try {
-    names = readdirSync(root);
-  } catch {
-    return undefined;
-  }
-  names.sort((a, b) => (a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b)));
-  for (const name of names) {
-    const file = join(root, name, "server", "store.sqlite");
-    if (existsSync(file)) return file;
-  }
-  return undefined;
-}
-
 let namingMemo: { readonly at: number; readonly naming: ProviderNaming } | undefined;
 
 /**
@@ -85,21 +63,18 @@ let namingMemo: { readonly at: number; readonly naming: ProviderNaming } | undef
  * A store this cannot read is NO provider, never a wrong one: every translation
  * answers undefined, and the half then configures nothing and claims nothing.
  */
-function providerNamingNow(): ProviderNaming {
+function providerNamingNow(workerDir: string): ProviderNaming {
   const now = Date.now();
   if (namingMemo !== undefined && now - namingMemo.at < NAMING_MEMO_MS) return namingMemo.naming;
   let naming = providerNaming(undefined, [], []);
   try {
-    const file = storeFile();
-    if (file !== undefined) {
-      const db = new DatabaseSync(file, { readOnly: true });
-      try {
-        const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
-        const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
-        naming = providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
-      } finally {
-        db.close();
-      }
+    const db = new DatabaseSync(piStoreFile(workerDir), { readOnly: true });
+    try {
+      const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
+      const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
+      naming = providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
+    } finally {
+      db.close();
     }
   } catch (error) {
     try {
@@ -113,7 +88,7 @@ function providerNamingNow(): ProviderNaming {
 }
 
 /** The host contract over Durable's harness; reads the current harness at each call. */
-function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }): AccountsHost {
+function roamHost(harness: { value: any }, workerDir: () => string, heldThings?: { readonly value?: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
   return {
     accounts: {
@@ -123,12 +98,12 @@ function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }
       // shared/providers.ts), so the adapter — the only side that knows its own
       // namings — names the conversation's model provider.
       accountOf: (model: ModelRefLike) =>
-        typeof model?.provider === "string" && model.provider !== "" ? providerNamingNow().nameOf(model.provider) : undefined,
+        typeof model?.provider === "string" && model.provider !== "" ? providerNamingNow(workerDir()).nameOf(model.provider) : undefined,
       // WHAT TO CONFIGURE FOR ONE OF THE DOCUMENT'S ACCOUNTS: the SAME model id on
       // the model provider that account is (an account switch, never a model one).
       // An account with no kept provider here is undefined: nothing is configured.
       modelFor: (account: string, modelId: string) => {
-        const provider = providerNamingNow().idOf(account);
+        const provider = providerNamingNow(workerDir()).idOf(account);
         return provider === undefined ? undefined : { provider, modelId };
       },
     },
@@ -217,7 +192,8 @@ export default defineFacet((host) => {
     const settings = self.registry(SessionSettings);
     // The session's own objects (its agent thing, its workspace): where a model
     // switch is written so the chat follows it (see configure in roamHost).
-    const adapter = roamHost(harness, self.registry(HeldThings));
+    const runtime = self.registry(WorkerRuntime);
+    const adapter = roamHost(harness, () => runtime.value.dir, self.registry(HeldThings));
     self.contribute(HarnessPlugins, [createAccountsExtension(adapter)]);
 
     // A crash between a failed run's end and the continue leaves pi.live.runFailure

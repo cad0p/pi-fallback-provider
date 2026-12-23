@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelChoiceOf, providerNaming, switchModel } from "./providers";
+import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelChoiceOf, piStoreFile, providerNaming, switchModel } from "./providers";
 
 /** The Pi of a real sandbox on 2026-12-23 (pinned build 202612210324), and the ids it gave its two providers. */
 const PI = "01a2a475-05f3-700f-8cd7-0ca81cfb0f5f";
@@ -8,6 +8,14 @@ const COMPATIBLE = "pi.providers.compatible";
 const FAKE = "802f7ddb-0d89-54c6-b7a2-230b10c82bc4";
 const FAKE_2 = "25650aa8-c0cf-5018-85a0-6bc35f0e1dc8";
 const kept = (kind: string, key: string) => ({ kind, thing: keptThingId(PI, kind, key) });
+
+describe("piStoreFile", () => {
+  it("finds the store of the Pi whose worker asks, wherever that Pi is served from", () => {
+    expect(piStoreFile("/var/lib/pc-roam/pi-4/workers/01a2a501-51b4-7685-b39a-d6413a3700a3")).toBe(
+      "/var/lib/pc-roam/pi-4/server/store.sqlite",
+    );
+  });
+});
 
 describe("providerNaming (the two namings of a Roam model provider)", () => {
   it("derives the ids a real Pi gave its providers", () => {
