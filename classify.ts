@@ -121,11 +121,55 @@ export function classifyAccountError(text: string | null | undefined): AccountEr
   return null;
 }
 
-/** The words the one chat line uses for each reason. */
+/** The words a status line uses for each reason, with no account and no clock
+ * (the chat line's own sentence is {@link accountReason}). */
 export function accountErrorLabel(category: AccountErrorCategory): string {
   if (category === "credit") return "out of credit";
   if (category === "signed-out") return "signed out";
   return "limit reached";
+}
+
+/** An epoch as the clock a person reads beside a reset: "17:00 UTC". */
+function clockOf(at: number): string {
+  const date = new Date(at);
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${hours}:${minutes} UTC`;
+}
+
+/**
+ * Why an account failed, as the one chat line says it AFTER the account's name,
+ * with the clock the PROVIDER named when it named one:
+ *
+ *   "reached its usage limit (resets 17:00 UTC)"
+ *   "is out of credit"
+ *   "is signed out"
+ *   "failed (a provider error)"
+ *
+ * Two rules, both measured (owner, 2026-12-23; the sandbox's 402 says
+ * "usage limit reached · resets 5pm (UTC)"):
+ *
+ *  - the clock is the one `parseResetAt` reads and the rest uses (clamped the
+ *    same way), never the default hour: a sentence that promised a time the
+ *    provider never said would lie about the person's own account;
+ *  - a quota that NAMES a reset is told as a usage limit, not as "out of credit".
+ *    A window that frees itself at 17:00 is not a bill to pay, and sending a
+ *    person to a billing page for it is the wrong advice. "out of credit" is
+ *    kept for the credit errors that name no time, which are the ones only the
+ *    person's own top-up can fix.
+ */
+export function accountReason(
+  category: AccountErrorCategory | null,
+  text: string | null | undefined,
+  now: number,
+): string {
+  const parsed = parseResetAt(text, now);
+  const until = parsed === undefined ? undefined : Math.min(parsed, now + MAX_REST_MS);
+  const clock = until === undefined ? "" : ` (resets ${clockOf(until)})`;
+  if (category === "signed-out") return "is signed out";
+  if (category === "limit") return `reached its usage limit${clock}`;
+  if (category === "credit") return until === undefined ? "is out of credit" : `reached its usage limit${clock}`;
+  return "failed (a provider error)";
 }
 
 const UNIT_MS: Readonly<Record<string, number>> = {
