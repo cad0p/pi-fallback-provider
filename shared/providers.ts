@@ -35,6 +35,17 @@ export type ProviderThing = { readonly thing: string; readonly name: string };
 export const PROVIDER_ROWS_SQL =
   "select thing, name from \"pi.things.store:pi.things.things\" where keptFile = 'models.json' and kind like 'pi.providers.%' and archivedAt = 0";
 
+/**
+ * A model choice as p4's `setModel` takes it (`ModelChoice`): the model provider's
+ * id, the model id there, and the thinking level the conversation has now.
+ */
+export type ModelChoice = { readonly provider: string; readonly model: string; readonly thinking: string };
+
+/** The choice a switch writes for `account`'s provider on `modelId`. */
+export function modelChoiceOf(provider: string, modelId: string, thinking: string | undefined): ModelChoice {
+  return { provider, model: modelId, thinking: thinking === undefined || thinking === "" ? "medium" : thinking };
+}
+
 /** What the Roam adapter translates between (see the file's head). */
 export type ProviderNaming = {
   /** The thing's id for one of the person's names. */

@@ -14,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
 import { AgentDoc, ConversationBusy, LiveDoc } from "@earendil-works/p4/v1/worker";
-import { HarnessPlugins, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
+import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
 import createAccountsExtension, {
   recover,
   type AccountsHost,
@@ -24,7 +24,13 @@ import createAccountsExtension, {
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
-import { PROVIDER_ROWS_SQL, providerNaming, type ProviderNaming, type ProviderThing } from "./shared/providers.ts";
+import {
+  PROVIDER_ROWS_SQL,
+  modelChoiceOf,
+  providerNaming,
+  type ProviderNaming,
+  type ProviderThing,
+} from "./shared/providers.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
@@ -103,8 +109,20 @@ function providerNamingNow(): ProviderNaming {
   return naming;
 }
 
+/** The thinking level the conversation has now, for the model choice a switch
+ * writes (p4's ModelChoice carries one); "medium" when the agent doc is mute. */
+async function thinkingOf(open: any, conversationId: number, context: any): Promise<string> {
+  try {
+    const agent = await open.durable.snapshot(AgentDoc, conversationId, context);
+    const level = agent?.thinkingLevel;
+    return typeof level === "string" ? level : "medium";
+  } catch {
+    return "medium";
+  }
+}
+
 /** The host contract over Durable's harness; reads the current harness at each call. */
-function roamHost(harness: { value: any }): AccountsHost {
+function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
   return {
     accounts: {
@@ -140,7 +158,32 @@ function roamHost(harness: { value: any }): AccountsHost {
           const agent = await open.durable.snapshot(AgentDoc, conversation.id, context);
           return agent?.model;
         },
-        configure: (change) => conversation.configure({ model: change.model }, context),
+        // THE MODEL MOVES THROUGH THE SESSION'S OWN DOOR, NOT DURABLE'S.
+        // A conversation's model written straight into Durable stands only until
+        // the harness walks the session's row again (p4's KnownSettings says so:
+        // "the harness overwrites a change made in Durable directly when it walks
+        // the entry next"), and the other account's model is never DEFINED for the
+        // session — the run then ends "no_model". Measured in a throwaway sandbox
+        // on 2026-12-23: the configured chat showed the next account in the
+        // composer and failed every message after it, and the next person's
+        // message put the chat back on the account that had run out.
+        // The session's agent thing is where a person's own model pick goes: its
+        // setModel writes the session's row, the providers fetch the model's
+        // definition, and the conversation follows it.
+        configure: async (change) => {
+          const agent = heldThings?.value?.agent;
+          if (agent !== undefined && agent !== null && typeof agent.setModel === "function") {
+            const open = harness.value;
+            const conversationId = conversation.id;
+            const thinking = open === undefined || open === null ? "medium" : await thinkingOf(open, conversationId, context);
+            await agent.setModel(
+              { conversation: String(conversationId), model: modelChoiceOf(change.model.provider, change.model.modelId, thinking) },
+              context,
+            );
+            return;
+          }
+          await conversation.configure({ model: change.model }, context);
+        },
         continue: async (requestId) => {
           try {
             await conversation.submit({ type: "continue", requestId }, context);
@@ -174,7 +217,9 @@ export default defineFacet((host) => {
   contribute(host, fallbackAccountsPlugin.id("accounts"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
-    const adapter = roamHost(harness);
+    // The session's own objects (its agent thing, its workspace): where a model
+    // switch is written so the chat follows it (see configure in roamHost).
+    const adapter = roamHost(harness, self.registry(HeldThings));
     self.contribute(HarnessPlugins, [createAccountsExtension(adapter)]);
 
     // A crash between a failed run's end and the continue leaves pi.live.runFailure

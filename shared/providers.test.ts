@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PROVIDER_ROWS_SQL, providerNaming } from "./providers";
+import { PROVIDER_ROWS_SQL, modelChoiceOf, providerNaming } from "./providers";
 
 describe("providerNaming (the two namings of a Roam model provider)", () => {
   it("translates the person's name and the thing's id both ways", () => {
@@ -25,6 +25,17 @@ describe("providerNaming (the two namings of a Roam model provider)", () => {
     expect(naming.idOf("nameless")).toBeUndefined();
     expect(naming.idOf("dup")).toBe("id-b");
     expect(naming.nameOf("id-c")).toBe("dup");
+  });
+
+  it("builds the model choice a switch writes, with the level the chat has", () => {
+    expect(modelChoiceOf("25da1001-ceb5-558a-899c-fb1954f0e303", "sandbox-fake", "high")).toEqual({
+      provider: "25da1001-ceb5-558a-899c-fb1954f0e303",
+      model: "sandbox-fake",
+      thinking: "high",
+    });
+    // A chat whose level nobody wrote still needs one: p4's ModelChoice requires it.
+    expect(modelChoiceOf("p", "m", undefined).thinking).toBe("medium");
+    expect(modelChoiceOf("p", "m", "").thinking).toBe("medium");
   });
 
   it("asks only for the providers a models.json entry keeps, archived ones left out", () => {
