@@ -453,7 +453,8 @@ It then configures the next servable account in the person's order with the
 same model id, writes **one passive chat line** saying from which account, to
 which, and why, and submits a continue. When every account is resting it writes
 one clear `fallback.accounts-resting` line and continues nothing, so it never
-loops. A successful run clears its account's rest.
+loops. A successful run clears its account's shared rest (a bare rate limit's
+minute in memory is left to expire, as the CLI leaves it).
 
 The failed attempt is never replayed: pi-ai's `transformMessages` skips
 assistant messages whose `stopReason` is `error`/`aborted`, and the durable

@@ -317,6 +317,10 @@ describe("durable account switching", () => {
 
     expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
     expect(conv.continues).toHaveLength(1);
+    // Exactly two lines: t1's switch and t2's closing one. A second resting line
+    // standing in for the closing line would still pass a last-line assertion.
+    expect(conv.lines).toHaveLength(2);
+    expect(conv.lines.filter((line) => line.kind === EXHAUSTED_LINE_KIND)).toHaveLength(1);
     const closing = conv.lines.at(-1)!;
     expect(closing.kind).toBe(EXHAUSTED_LINE_KIND);
     expect(closing.text).toContain("Every anthropic account failed this turn");
