@@ -313,12 +313,25 @@ const TRANSPORT_RULES: readonly RegExp[] = [
 const HTTP_STATUS = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*[1-5]\d\d\b/i;
 
 /**
+ * The relay's own reachability sentence, in its two measured shapes:
+ * "Couldn't reach <Row>: no answer after 5 seconds." and "Couldn't reach <Row>:
+ * the connection could not be opened." (pc-tenant #5118). It is a fact about the
+ * ENDPOINT — no account did anything wrong — and pi's client composes every
+ * answer as "<status> <body>", so it arrives behind a 502.
+ */
+const UNREACHABLE = /\bcouldn't reach\b|\bthe connection could not be opened\b|\bno answer after \d+ seconds?\b/i;
+
+/**
  * Whether a failure is one of transport (the network, not the account). See
  * {@link TRANSPORT_RULES}; empty text, and a text that names an HTTP status,
- * are not transport failures.
+ * are not transport failures — EXCEPT the relay's own reachability sentence,
+ * which is checked FIRST because the client hangs its status prefix on it
+ * ("502 Couldn't reach Anthropic: ..."): a provider that could not be opened
+ * never answered, whatever the prefix says.
  */
 export function isTransportFailure(text: string | null | undefined): boolean {
   if (typeof text !== "string" || text.trim() === "") return false;
+  if (UNREACHABLE.test(text)) return true;
   if (HTTP_STATUS.test(text)) return false;
   return TRANSPORT_RULES.some((rule) => rule.test(text));
 }

@@ -409,6 +409,11 @@ describe("durable account switching", () => {
     ["context overflow", "context_length_exceeded: maximum context length is 128000 tokens"],
     ["content filter", "content_filter: request rejected by the safety system"],
     ["model not found", "404 model_not_found: the model does not exist"],
+    // A provider's own 502 IS an answer: #70's classify change makes the relay's
+    // reachability sentence transport (it is checked before the status test), but
+    // a plain "502 Bad Gateway" is still the provider answering, so it switches
+    // and is told as a provider error.
+    ["bad gateway", "502 Bad Gateway"],
     ["timeout", "The request timed out"],
     ["server failure", "500 Internal Server Error"],
     ["overloaded", "overloaded_error: Overloaded"],
@@ -657,10 +662,14 @@ describe("durable account switching", () => {
     // nothing. On a slice every account of the row goes through the one relay, so
     // the rule holds: no rest, no configure, no continue, and one line saying so.
     const { host, conv, ext } = setup();
-    // "fetch failed" is transport on this branch's classify.ts; the relay's own
-    // reachability sentence ("502 Couldn't reach …") becomes one with #70's
-    // classify piece, which this branch does not carry.
-    const signal = conv.failRun("anthropic", "fetch failed", "t1");
+    // THE RELAY'S OWN SENTENCE, behind pi's status prefix: #70's classify change
+    // checks it BEFORE the HTTP-status test, so it is transport — and the shared
+    // rule then holds, because every account of the row is behind that endpoint.
+    const signal = conv.failRun(
+      "anthropic",
+      "502 Couldn't reach anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+      "t1",
+    );
 
     await fire(host, ext, signal);
 
@@ -707,3 +716,68 @@ describe("durable account switching", () => {
     expect(conv.lines).toHaveLength(1);
   });
 });
+
+describe("a provider that cannot be reached is not an account's fault", () => {
+  const UNREACHABLE =
+    "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.";
+
+  it("rests nothing, switches nothing, and says so once", async () => {
+    // Measured on pier 2026-12-23 with the relay's own reachability sentence
+    // (pc-tenant #5118): a dead endpoint used to rest a healthy account for an
+    // hour and to move the chat to its sibling account, which is the same host.
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", UNREACHABLE, "t1"));
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(host.restingStore).toEqual({});
+    expect(conv.lines).toHaveLength(1);
+    const line = conv.lines[0];
+    expect(line.kind).toBe(UNREACHABLE_LINE_KIND);
+    expect(line.requestId).toBe("fallback-unreachable:t1");
+    expect(line.text).toContain("Couldn't reach anthropic");
+    expect(line.data).toMatchObject({ base: "anthropic", taskId: "t1" });
+    // A second delivery of the same run end says nothing more.
+    await fire(host, ext, conv.failRun("anthropic", UNREACHABLE, "t1"));
+    expect(conv.lines).toHaveLength(1);
+  });
+
+  it("leaves an account that answers with its own error to the account rules", async () => {
+    // The provider ANSWERED (its own 402): the account is spent and rests.
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "Mistral API error (402): usage is used up", "t1"));
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(Object.keys(host.restingStore)).toEqual(["anthropic"]);
+  });
+});
+
+describe("a stale failure never moves a chat the person already moved", () => {
+  it("does nothing when the conversation runs on another model than the failed one", async () => {
+    // Measured on pier 2026-12-23: the pill said Mistral, then the chat ran
+    // DeepSeek again, because the hook configured the failed row over a model
+    // the person picked in between.
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1");
+    conv.modelRef = { provider: "openai-codex", modelId: "gpt-5.1-codex" };
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+    expect(host.restingStore).toEqual({});
+  });
+
+  it("leaves the chat alone when the model changed under the same account", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1");
+    conv.modelRef = { provider: "anthropic", modelId: "claude-opus-5-6" };
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.lines).toEqual([]);
+    expect(host.restingStore).toEqual({});
+  });
+});
+

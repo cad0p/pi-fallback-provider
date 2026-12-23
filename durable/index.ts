@@ -137,6 +137,12 @@ export type ChatLineData =
   | {
       readonly text: string;
       readonly base: string;
+      readonly detail: string;
+      readonly taskId: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
       readonly until?: number;
       readonly accounts: readonly { readonly account: string; readonly until: number }[];
       readonly taskId: string;
@@ -366,6 +372,28 @@ async function latestAssistantEntry(conversation: ConversationHost): Promise<Ent
   return undefined;
 }
 
+/**
+ * Whether the conversation has MOVED since the run that failed: it runs on a
+ * model that is not the one which failed, so this failure is history and nothing
+ * here may change where the chat is.
+ *
+ * WHY (measured on pier, 2026-12-23): the run end is observed after the run, and
+ * a person can pick another model in the seconds before the hook acts; the half
+ * then configured the failed row's next account with the failed model OVER the
+ * person's pick (the composer said Mistral, the chat ran DeepSeek again). A
+ * read that fails is "cannot say", never a reason to skip a switch it could make.
+ */
+async function movedSince(conversation: ConversationHost, provider: string, modelId: string): Promise<boolean> {
+  let current: ModelRefLike | undefined;
+  try {
+    current = await conversation.model();
+  } catch {
+    return false;
+  }
+  if (!current || typeof current.provider !== "string" || typeof current.modelId !== "string") return false;
+  return current.provider !== provider || current.modelId !== modelId;
+}
+
 async function clearRestFor(host: AccountsHost, state: CoreState, conversation: ConversationHost, now: number): Promise<void> {
   let model: ModelRefLike | undefined;
   try {
@@ -457,6 +485,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     signal.detail ||
     live.runFailure.detail ||
     "";
+  // A PERSON'S OWN PICK WINS OVER A STALE FAILURE (#70, measured on pier
+  // 2026-12-23): the run end is observed after the run, and a person can pick
+  // another model in the seconds before the hook acts; without this the half
+  // configured the failed row's next account with the FAILED model over their
+  // pick. A read that fails is "cannot say", never a reason to skip a switch.
+  if (await movedSince(conversation, from, modelId)) {
+    log(host, "fallback-accounts: the chat moved since this run failed — leaving it where it is");
+    return;
+  }
 
   let groups: readonly AccountGroup[] = [];
   try {

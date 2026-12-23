@@ -69,6 +69,19 @@ describe("isTransportFailure: the network, never the account", () => {
     expect(isTransportFailure(text)).toBe(false);
   });
 
+  it.each([
+    // The relay's own reachability sentence (pc-tenant #5118): the provider could
+    // not be opened at all, and pi's client prefixes the relay's 502 status.
+    "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+    "502 Couldn't reach Anthropic: the connection could not be opened. Pick another model, or try again later.",
+  ])("names the relay's own reachability sentence as transport: %s", (text) => {
+    // THE SENTENCE BEFORE THE STATUS (pier, 2026-12-23): the status prefix is how
+    // pi's client composes any HTTP answer, so it must not turn a reachability
+    // report into "the provider answered".
+    expect(isTransportFailure(text)).toBe(true);
+    expect(classifyAccountError(text)).toBeNull();
+  });
+
   it("is out of the account rules' way: a transport failure names no account reason", () => {
     // The two rules answer different questions and must never both answer yes:
     // classify says why another ACCOUNT can fix it, this says the request never
