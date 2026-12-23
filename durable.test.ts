@@ -391,7 +391,7 @@ describe("durable account switching", () => {
   });
 
   it.each([
-    ["limit", "Rate limit reached: 429 Too Many Requests", "limit reached"],
+    ["limit", "Rate limit reached: 429 Too Many Requests", "reached its usage limit"],
     ["credit", "Your credit balance is too low to access the Anthropic API", "out of credit"],
     ["signed-out", "401 Unauthorized: invalid x-api-key", "signed out"],
   ])("switches for %s errors with the right chat line", async (why, error, label) => {

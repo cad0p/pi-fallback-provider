@@ -136,12 +136,22 @@ export function accountErrorLabel(category: AccountErrorCategory): string {
   return "limit reached";
 }
 
-/** An epoch as the clock a person reads beside a reset: "17:00 UTC". */
-function clockOf(at: number): string {
+/**
+ * An epoch as the clock a person reads beside a reset: "17:00 UTC" when the
+ * moment is on this UTC day, "2027-03-22 12:00 UTC" when it is not.
+ *
+ * WHY THE DATE (2026-12-23, caught by CI on the first cut): a rest clamped by
+ * MAX_REST_MS is up to ninety days away, and "resets 12:00 UTC" for a June
+ * reset reads as twelve o'clock TODAY. The clock is a fact about the person's
+ * own window, so it must say which day it is.
+ */
+function clockOf(at: number, now: number): string {
   const date = new Date(at);
   const hours = String(date.getUTCHours()).padStart(2, "0");
   const minutes = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${hours}:${minutes} UTC`;
+  const clock = `${hours}:${minutes} UTC`;
+  const sameDay = new Date(now).toISOString().slice(0, 10) === date.toISOString().slice(0, 10);
+  return sameDay ? clock : `${date.toISOString().slice(0, 10)} ${clock}`;
 }
 
 /**
@@ -172,7 +182,7 @@ export function accountReason(
 ): string {
   const parsed = parseResetAt(text, now);
   const until = parsed === undefined ? undefined : Math.min(parsed, now + MAX_REST_MS);
-  const clock = until === undefined ? "" : ` (resets ${clockOf(until)})`;
+  const clock = until === undefined ? "" : ` (resets ${clockOf(until, now)})`;
   if (category === "signed-out") return "is signed out";
   if (category === "limit") return `reached its usage limit${clock}`;
   if (category === "credit") return until === undefined ? "is out of credit" : `reached its usage limit${clock}`;
