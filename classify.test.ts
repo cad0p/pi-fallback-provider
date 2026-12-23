@@ -363,8 +363,10 @@ describe("decideFailure: what one failure means for the account", () => {
       rest: { account: "account 1", until: Date.UTC(2026, 11, 22, 17, 0, 0), placement: "shared" },
       anotherEndpoint: false,
     });
+    // OUT OF CREDIT RESTS FIVE MINUTES, NOT AN HOUR (#74): an hour is an hour a
+    // top-up cannot be used in.
     expect(decideFailure({ text: "credit balance is too low", account: "account 1", now }).rest?.until).toBe(
-      now + DEFAULT_REST_MS,
+      now + CREDIT_REST_MS,
     );
     expect(decideFailure({ text: "sign-in expired", account: "account 1", now }).rest?.until).toBe(
       now + SIGNED_OUT_REST_MS,
