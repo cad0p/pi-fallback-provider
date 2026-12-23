@@ -56,6 +56,7 @@ and rebuild.
 - *(pack)* Pack-pc.sh refuses an archive that misses a module (closes #59)
 - *(rests)* One rest file per account, ruled by the provider’s own reset (closes #63)
 - *(offline)* The network is nobody's account, and an outage no longer carries the hop delay (closes #65)
+- *(transport)* One rule — move once, and only when another endpoint can answer (closes #77)
 
 ### 🚜 Refactor
 
