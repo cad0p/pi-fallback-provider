@@ -59,6 +59,7 @@ and rebuild.
 - *(offline)* The network is nobody's account, and an outage no longer carries the hop delay (closes #65)
 - *(transport)* One rule — move once, and only when another endpoint can answer (closes #77)
 - *(durable)* The relay's own reachability is transport, and a stale failure never moves the chat (closes #69)
+- *(line)* The switch and auto-off sentences name the reason and the clock the provider gave (closes #71)
 
 ### 🚜 Refactor
 
