@@ -428,6 +428,21 @@ which, and why, and submits a continue. When every account is resting it writes
 one clear `fallback.accounts-resting` line and continues nothing, so it never
 loops. A successful run clears its account's rest.
 
+**Going on with the next model.** When the account walk of the current model's
+provider has nowhere left to go — every account of that row is resting, tried,
+or there is only the one — the half walks the person's ordered model scope, if
+the host supplies one (`host.models()`): the same walk the CLI runs
+(`policy.ts` `buildModelOrder`/`indexOfScoped`, from the current model's place,
+wrapping, the current model skipped, each model at most once per turn), with the
+same pacing, and it skips any model whose own row has no account awake. It then
+configures the conversation on that model, on the first awake account of that
+model's row in the person's order, writes one `fallback.model-switch` line
+naming both models and the reason, and submits the same one continue. The list
+is OFF unless it says `auto: true`: a cross-model move changes who receives the
+conversation, so it never happens on its own. The switch configures that one
+conversation and nothing else, so a new chat still starts on the default once
+the first model's accounts are back.
+
 The failed attempt is never replayed: pi-ai's `transformMessages` skips
 assistant messages whose `stopReason` is `error`/`aborted`, and the durable
 half injects no user message and edits no context. Switching provider id also
@@ -456,6 +471,8 @@ type AccountsHost = {
     line(line: ChatLine): Promise<void>;
   };
   resting?: { load(): RestingUntil; save(resting: RestingUntil): void };
+  // The person's ordered model scope, read at each run end: ["<row>/<model-id>", ...]
+  models?(): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
   on?(event: "run_end", handler: (event: RunEndSignal) => unknown): unknown;
   now?(): number;
   log?(message: string): void;
@@ -463,10 +480,13 @@ type AccountsHost = {
 ```
 
 `AccountGroup` is `{ base, order: string[], auto?, accounts?: { id, servable? }[] }`.
-`ChatLine` carries `kind` (`fallback.account-switch` or
-`fallback.accounts-resting`), a `requestId`, `text`, and `data` (`text`,
-`from`, `to`, `why`, `detail`, `taskId` for a switch; `text`, `base`,
-`accounts`, `taskId`, `detail` for the all-resting stop). The host writes the
+`ChatLine` carries `kind` (`fallback.account-switch`,
+`fallback.model-switch` or `fallback.accounts-resting`), a `requestId`,
+`text`, and `data` (`text`, `from`, `to`, `why`, `detail`, `taskId` for a
+switch; `text`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
+model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
+the account it landed on; `text`, `base`, `accounts`, `taskId`, `detail` for
+the all-resting stop). The host writes the
 line as a passive entry (no model messages) and never calls a relay: the relay
 only stores and serves accounts; the harness switches.
 
@@ -474,7 +494,10 @@ The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
 `worker.ts`, `shared/pi.ts`): it contributes the extension through
 `HarnessPlugins`, reads account groups from `/etc/pi/accounts.json`
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
-or the root object as the row map), and needs the host's model catalog to carry
+or the root object as the row map) and the model scope from the same
+document's
+`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`, and needs
+the host's model catalog to carry
 the per-account provider ids (for example `anthropic-2`) the relay routes.
 `pnpm pack:pc` builds the reproducible `pi-fallback-provider-<version>-pc.tar.gz`
 carrying `pc.json`, the durable half, the shared modules, and the plugin files.
