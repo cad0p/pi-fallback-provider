@@ -388,8 +388,10 @@ API or on Node:
   `leadingAccountNumber`, `accountNumberOf`, `usedAccountNumbers`,
   `nextFreeNumber`, `accountIdFor`, `parseNicknameInput`.
 - `@cad0p/pi-fallback-provider/classify` — which provider errors another
-  account can fix (`classifyAccountError`, `accountErrorLabel`) and reset-time
-  parsing (`parseResetAt`, `restUntilFor`, `oneLine`).
+  account can fix (`classifyAccountError`, `accountErrorLabel`), what one
+  failure means for the account (`decideFailure`: the reason, whether the
+  network is to blame, and the rest it earns — shared, process-only or none)
+  and reset-time parsing (`parseResetAt`, `restUntilFor`, `oneLine`).
 - `@cad0p/pi-fallback-provider/policy` — scoped-model ordering
   (`parseModelEntry`, `buildModelOrder`, `indexOfScoped`), inter-attempt
   pacing and the error episode (`buildDelayPolicy`, `fallbackDelayMs`,
@@ -397,6 +399,16 @@ API or on Node:
   ordered-account selection with resting accounts (`nextAccount`,
   `earliestRestEnd`, `markResting`, `isResting`, `clearResting`,
   `pruneResting`).
+
+The deciding itself is one piece of code, not one per surface: the CLI
+extension (`boundary.ts`) and the durable half (`durable/index.ts`, loaded by
+pi-durable, Pi Roam and pc-agentd) call the same `settle.ts`
+(`isTerminalError`, `runSettleSwitch`) for *whether* to switch and the same
+`decideFailure` for *what the failure means*. Only the resume differs, because
+the hosts run an agent differently: the CLI omits the failed attempt from model
+context and pi continues, while a durable half submits one idempotent
+`continue`. A host that answers a different rule for either question is a bug,
+not a variation.
 
 `accounts.cases.json` records the naming cases behind `accounts.ts`;
 `accounts.test.ts` runs them and a host in another language can pin a copy
@@ -411,22 +423,38 @@ through `host.on("run_end", event)`. It switches accounts only when:
 
 - the run has **ended** in `model_error` (pi's own retries come first) and the
   conversation is idle (no live run);
-- the failure is one another account can fix — the provider's limit was
-  reached, the account is out of credit, or the account is signed out
-  (`classify.ts` holds the patterns from pi-ai's error shapes). A bad request,
-  context overflow, content filter, missing model, network/transport failure,
-  provider overload/5xx, a person's stop/abort or anything unknown never
-  switches;
 - automatic switching is on for the provider's account group.
 
-It marks the failed account resting until the reset time in the error text
-(`Resets in 5h 18m`, `resets 5pm (UTC)`, `try again in 20s`,
-`retry-after: 120`, ISO timestamps; else one hour, or 24 hours for a signed-out
-account), configures the next servable account in the person's order with the
+**WHETHER a failure switches is the pi CLI's rule, not a rule of its own**
+(`settle.ts`'s `isTerminalError`, owner ruling 2026-12-22: "The cli approach is
+tried and tested don't reinvent the wheel reuse it."): any error pi settled on
+moves the run — a bad request or a context overflow too, which every account
+repeats, so one turn tries each account at most once and then writes one
+`fallback.accounts-exhausted` line instead of cycling. A person's stop never
+switches. The pacing (the inter-attempt delay), the candidate walk and the
+episode count are the same `settle.ts` loop the CLI runs.
+
+**WHAT a failure means for the account** is one decision too
+(`classify.ts`'s `decideFailure`), the same one the CLI makes:
+
+- a reason another account can fix — the provider's limit was reached, the
+  account is out of credit, or the account is signed out — marks the failed
+  account resting until the reset time in the error text (`Resets in 5h 18m`,
+  `resets 5pm (UTC)`, `try again in 20s`, `retry-after: 120`, ISO timestamps;
+  else one hour, or 24 hours for a signed-out account);
+- a **bare rate limit** — a 429 or "too many requests" naming no reset time —
+  rests `process` for one minute and writes nothing to the host's store, so two
+  accounts that both answer 429 cannot switch back and forth (owner rule 5);
+- an error every account would repeat (a bad request, a context overflow, a
+  content filter), an unreachable host, and anything unknown rest **nothing**:
+  they are switched away from, not rested, so the person's order is untouched.
+
+It then configures the next servable account in the person's order with the
 same model id, writes **one passive chat line** saying from which account, to
 which, and why, and submits a continue. When every account is resting it writes
 one clear `fallback.accounts-resting` line and continues nothing, so it never
-loops. A successful run clears its account's rest.
+loops. A successful run clears its account's shared rest (a bare rate limit's
+minute in memory is left to expire, as the CLI leaves it).
 
 **Going on with the next model.** When the account walk of the current model's
 provider has nowhere left to go — every account of that row is resting or tried,
