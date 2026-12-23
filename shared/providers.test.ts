@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelApplied, modelChoiceOf, providerNaming } from "./providers";
+import { PI_ID_SQL, PROVIDER_ROWS_SQL, keptThingId, modelChoiceOf, providerNaming, switchModel } from "./providers";
 
 /** The Pi of a real sandbox on 2026-12-23 (pinned build 202612210324), and the ids it gave its two providers. */
 const PI = "01a2a475-05f3-700f-8cd7-0ca81cfb0f5f";
@@ -63,19 +63,44 @@ describe("modelChoiceOf", () => {
   });
 });
 
-describe("modelApplied (a switch waits for the harness to take the model)", () => {
-  it("resolves only once the conversation is on the new account's model", async () => {
-    const read = vi
-      .fn()
-      .mockResolvedValueOnce({ provider: "old", modelId: "m" })
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValue({ provider: "new", modelId: "m" });
-    await modelApplied(read, "new", "m", 1_000, 1);
-    expect(read).toHaveBeenCalledTimes(3);
+describe("switchModel (a switch waits for the harness to take the model)", () => {
+  /** A session whose harness takes the row's model `after` reads (never: undefined). */
+  const session = (after: number | undefined) => {
+    let inUse = { provider: "old", modelId: "m", thinking: "high" };
+    let row = inUse;
+    let reads = 0;
+    const written: unknown[] = [];
+    return {
+      written,
+      inUse: () => inUse,
+      door: {
+        setModel: async (choice: { provider: string; model: string; thinking: string }) => {
+          written.push(choice);
+          row = { provider: choice.provider, modelId: choice.model, thinking: choice.thinking };
+        },
+        read: async () => {
+          if (written.length > 0 && after !== undefined && ++reads >= after) inUse = row;
+          return inUse;
+        },
+      },
+    };
+  };
+
+  it("resolves only once the conversation is on the new account's model, keeping its level", async () => {
+    const one = session(3);
+    await switchModel(one.door, "new", "m", 1_000, 1);
+    expect(one.inUse()).toEqual({ provider: "new", modelId: "m", thinking: "high" });
+    expect(one.written).toEqual([{ provider: "new", model: "m", thinking: "high" }]);
   });
 
-  it("rejects when the harness never takes it, so no continue runs on the old account", async () => {
-    await expect(modelApplied(async () => ({ provider: "old", modelId: "m" }), "new", "m", 5, 1)).rejects.toThrow("did not take the model");
-    await expect(modelApplied(async () => ({ provider: "new", modelId: "other" }), "new", "m", 5, 1)).rejects.toThrow();
+  it("rejects when the harness never takes it, and puts the row back so the chat does not move later", async () => {
+    const one = session(undefined);
+    await expect(switchModel(one.door, "new", "m", 5, 1)).rejects.toThrow("did not take the model");
+    expect(one.written.at(-1)).toEqual({ provider: "old", model: "m", thinking: "high" });
+  });
+
+  it("does not take another model of the new account for the one asked for", async () => {
+    const door = { setModel: async () => {}, read: async () => ({ provider: "new", modelId: "other" }) };
+    await expect(switchModel(door, "new", "m", 5, 1)).rejects.toThrow("did not take the model");
   });
 });

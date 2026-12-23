@@ -98,8 +98,16 @@ export function providerNaming(pi: string | undefined, rows: readonly ProviderTh
 /** A conversation's model as Durable holds it. */
 type AppliedModel = { readonly provider?: string; readonly modelId?: string };
 
+/** What a switch needs of a session: write a model choice, read the model in use and the thinking level. */
+export type ModelDoor = {
+  readonly setModel: (choice: ModelChoice) => Promise<unknown>;
+  readonly read: () => Promise<(AppliedModel & { readonly thinking?: string }) | undefined>;
+};
+
 /**
- * Resolves once `read` answers `provider`'s `modelId`; rejects after `timeoutMs`.
+ * Moves a conversation to `provider`'s `modelId` and resolves once it is really
+ * there, so a continue placed next runs on it. Writing and waiting are ONE act: a
+ * caller cannot do the first without the second.
  *
  * WHY (measured in a sandbox, 2026-12-23, three runs of three): the session's
  * setModel writes the session's ROW, and the harness brings Durable to it on a
@@ -107,8 +115,33 @@ type AppliedModel = { readonly provider?: string; readonly modelId?: string };
  * said "Switched from fake to fake-2", the next request went to fake again, its
  * failure was put down to fake-2, and the chat stopped with every account resting
  * and fake-2 never asked.
+ *
+ * When the harness does not take it in time this rejects, and puts the row back
+ * first: a row left behind would move the chat later, with no line saying so.
  */
-export async function modelApplied(
+export async function switchModel(
+  door: ModelDoor,
+  provider: string,
+  modelId: string,
+  timeoutMs = 10_000,
+  stepMs = 25,
+): Promise<void> {
+  const before = await door.read();
+  await door.setModel(modelChoiceOf(provider, modelId, before?.thinking));
+  try {
+    await modelApplied(door.read, provider, modelId, timeoutMs, stepMs);
+  } catch (error) {
+    if (before?.provider !== undefined && before.modelId !== undefined) {
+      await door.setModel(modelChoiceOf(before.provider, before.modelId, before.thinking)).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+/**
+ * Resolves once `read` answers `provider`'s `modelId`; rejects after `timeoutMs`.
+ */
+async function modelApplied(
   read: () => Promise<AppliedModel | undefined>,
   provider: string,
   modelId: string,

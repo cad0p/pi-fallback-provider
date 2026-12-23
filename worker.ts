@@ -27,9 +27,8 @@ import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/p
 import {
   PI_ID_SQL,
   PROVIDER_ROWS_SQL,
-  modelApplied,
-  modelChoiceOf,
   providerNaming,
+  switchModel,
   type ProviderNaming,
   type ProviderThing,
 } from "./shared/providers.ts";
@@ -113,18 +112,6 @@ function providerNamingNow(): ProviderNaming {
   return naming;
 }
 
-/** The thinking level the conversation has now, for the model choice a switch
- * writes (p4's ModelChoice carries one); "medium" when the agent doc is mute. */
-async function thinkingOf(open: any, conversationId: number, context: any): Promise<string> {
-  try {
-    const agent = await open.durable.snapshot(AgentDoc, conversationId, context);
-    const level = agent?.thinkingLevel;
-    return typeof level === "string" ? level : "medium";
-  } catch {
-    return "medium";
-  }
-}
-
 /** The host contract over Durable's harness; reads the current harness at each call. */
 function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
@@ -178,14 +165,16 @@ function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }
           const agent = heldThings?.value?.agent;
           if (agent !== undefined && agent !== null && typeof agent.setModel === "function") {
             const conversationId = conversation.id;
-            const thinking = await thinkingOf(open, conversationId, context);
-            await agent.setModel(
-              { conversation: String(conversationId), model: modelChoiceOf(change.model.provider, change.model.modelId, thinking) },
-              context,
-            );
-            // Durable takes the row's model on a later pass; the continue that follows must run on it (see modelApplied).
-            await modelApplied(
-              async () => (await open.durable.snapshot(AgentDoc, conversationId, context))?.model,
+            await switchModel(
+              {
+                setModel: (model) => agent.setModel({ conversation: String(conversationId), model }, context),
+                read: async () => {
+                  const doc = await open.durable.snapshot(AgentDoc, conversationId, context);
+                  return doc?.model === undefined
+                    ? undefined
+                    : { provider: doc.model.provider, modelId: doc.model.modelId, thinking: doc.thinkingLevel };
+                },
+              },
               change.model.provider,
               change.model.modelId,
             );
