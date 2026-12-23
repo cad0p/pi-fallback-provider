@@ -266,6 +266,7 @@ describe("decideFailure: what one failure means for the account", () => {
       transport: false,
       bareRateLimit: false,
       rest: { account: "account 1", until: Date.UTC(2026, 11, 22, 17, 0, 0), placement: "shared" },
+      anotherEndpoint: false,
     });
     expect(decideFailure({ text: "credit balance is too low", account: "account 1", now }).rest?.until).toBe(
       now + DEFAULT_REST_MS,
@@ -293,7 +294,7 @@ describe("decideFailure: what one failure means for the account", () => {
 
   it("rests nothing for an error every account would repeat", () => {
     const verdict = decideFailure({ text: "400 Bad Request: unsupported tool schema", account: "account 1", now });
-    expect(verdict).toEqual({ category: null, transport: false, bareRateLimit: false, rest: null });
+    expect(verdict).toEqual({ category: null, transport: false, bareRateLimit: false, rest: null, anotherEndpoint: false });
   });
 
   it("rests nothing for an unreachable host, and blames the network", () => {
@@ -337,6 +338,7 @@ describe("decideFailure: what one failure means for the account", () => {
         transport: false,
         bareRateLimit: false,
         rest: null,
+        anotherEndpoint: false,
       });
     }
   });

@@ -400,12 +400,15 @@ describe("durable account switching", () => {
   // error pi settles on moves the run to the next account — including the ones
   // another account will repeat. What keeps that from cycling forever is the
   // one-round limit tested above, not a filter here.
+  // NOT in this list: a NETWORK failure. It is transport, and moving to another
+  // account of the row would land on the endpoint that did not answer, so the
+  // shared rule holds instead (owner ruling 2026-12-23; the hold has its own
+  // test, and "a provider that cannot be reached" is the shape it covers).
   it.each([
     ["bad request", '400 invalid_request_error: messages: text content blocks must be non-empty'],
     ["context overflow", "context_length_exceeded: maximum context length is 128000 tokens"],
     ["content filter", "content_filter: request rejected by the safety system"],
     ["model not found", "404 model_not_found: the model does not exist"],
-    ["network failure", "fetch failed"],
     ["timeout", "The request timed out"],
     ["server failure", "500 Internal Server Error"],
     ["overloaded", "overloaded_error: Overloaded"],
@@ -654,7 +657,10 @@ describe("durable account switching", () => {
     // nothing. On a slice every account of the row goes through the one relay, so
     // the rule holds: no rest, no configure, no continue, and one line saying so.
     const { host, conv, ext } = setup();
-    const signal = conv.failRun("anthropic", "502 Couldn't reach anthropic: no answer after 5 seconds.", "t1");
+    // "fetch failed" is transport on this branch's classify.ts; the relay's own
+    // reachability sentence ("502 Couldn't reach …") becomes one with #70's
+    // classify piece, which this branch does not carry.
+    const signal = conv.failRun("anthropic", "fetch failed", "t1");
 
     await fire(host, ext, signal);
 
@@ -663,6 +669,7 @@ describe("durable account switching", () => {
     expect(conv.lines).toHaveLength(1);
     expect(conv.lines[0].kind).toBe(UNREACHABLE_LINE_KIND);
     expect(conv.lines[0].text).toContain("Couldn't reach anthropic");
+    expect(conv.lines[0].data).toMatchObject({ base: "anthropic", account: "anthropic" });
     expect(conv.lines[0].text).toContain("nothing was switched");
     expect(host.restingStore).toEqual({});
     // A second delivery of the same run end says nothing more.

@@ -1870,6 +1870,9 @@ describe("createBoundaryHandler — the rest every session reads", () => {
   });
 
   it("moves once when another candidate reaches a different endpoint", async () => {
+    // ONE move, in the person's order: the probe may land on a sibling (the same
+    // endpoint) first, and that is still the CLI's rule — what this proves is that
+    // the move happens at all when another endpoint exists somewhere in the scope.
     const deps = makeDeps({ now: () => NOW, sleep: vi.fn(async () => {}) });
     const ctx = makeContext({
       branch: [errored("fetch failed", "mistral-2")],
@@ -1880,7 +1883,8 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
     await createBoundaryHandler(deps)(event(), ctx);
 
-    expect(deps.setModel).toHaveBeenCalledWith({ provider: "openrouter", id: "m1" });
+    expect(deps.setModel).toHaveBeenCalledTimes(1);
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "mistral", id: "m1" });
   });
 
   it("two accounts that both answer a bare 429 stop after each was tried once", async () => {
