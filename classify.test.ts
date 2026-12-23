@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BARE_RATE_LIMIT_REST_MS,
   CREDIT_REST_MS,
   DEFAULT_REST_MS,
   MAX_REST_MS,
@@ -8,6 +9,7 @@ import {
   accountErrorLabel,
   accountReason,
   classifyAccountError,
+  decideFailure,
   isBareRateLimit,
   isSelfFixable,
   isTransportFailure,
@@ -338,6 +340,102 @@ describe("reset time parsing", () => {
     expect(restUntilFor("credit balance is too low", "credit", now)).toBe(now + CREDIT_REST_MS);
     expect(restUntilFor("sign-in expired", "signed-out", now)).toBe(now + SIGNED_OUT_REST_MS);
     expect(restUntilFor("resets in 0s", "limit", now)).toBe(now + DEFAULT_REST_MS);
+  });
+});
+
+// WHAT ONE FAILURE MEANS is one decision for every host (owner ruling
+// 2026-12-22: the CLI's behaviour IS the behaviour), so these cases are the CLI's
+// own rules — boundary.test.ts runs the same ones through the extension, and
+// durable.test.ts through the slice, and neither may answer differently.
+describe("decideFailure: what one failure means for the account", () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0, 0);
+
+  it("rests an account that ran out until the reset it named, in the shared store", () => {
+    const verdict = decideFailure({
+      text: "You've hit your limit · resets 5pm (UTC)",
+      account: "account 1",
+      now,
+    });
+    expect(verdict).toEqual({
+      category: "limit",
+      transport: false,
+      bareRateLimit: false,
+      rest: { account: "account 1", until: Date.UTC(2026, 11, 22, 17, 0, 0), placement: "shared" },
+      anotherEndpoint: false,
+    });
+    expect(decideFailure({ text: "credit balance is too low", account: "account 1", now }).rest?.until).toBe(
+      now + DEFAULT_REST_MS,
+    );
+    expect(decideFailure({ text: "sign-in expired", account: "account 1", now }).rest?.until).toBe(
+      now + SIGNED_OUT_REST_MS,
+    );
+  });
+
+  it("rests a bare rate limit in this process only, because it names no time", () => {
+    const verdict = decideFailure({ text: "429 Too Many Requests", account: "account 1", now });
+    expect(verdict.bareRateLimit).toBe(true);
+    expect(verdict.rest).toEqual({
+      account: "account 1",
+      until: now + BARE_RATE_LIMIT_REST_MS,
+      placement: "process",
+    });
+  });
+
+  it("shares a 429 that names a reset time, for exactly that long", () => {
+    const verdict = decideFailure({ text: "429 Too Many Requests, retry after 60", account: "account 1", now });
+    expect(verdict.bareRateLimit).toBe(false);
+    expect(verdict.rest).toEqual({ account: "account 1", until: now + 60_000, placement: "shared" });
+  });
+
+  it("rests nothing for an error every account would repeat", () => {
+    const verdict = decideFailure({ text: "400 Bad Request: unsupported tool schema", account: "account 1", now });
+    expect(verdict).toEqual({ category: null, transport: false, bareRateLimit: false, rest: null, anotherEndpoint: false });
+  });
+
+  it("rests nothing for an unreachable host, and blames the network", () => {
+    const verdict = decideFailure({ text: "fetch failed", account: "account 1", now });
+    expect(verdict.transport).toBe(true);
+    expect(verdict.category).toBeNull();
+    expect(verdict.rest).toBeNull();
+  });
+
+  it("says whether a move could teach anything, from the host's routes", () => {
+    // OWNER RULING 2026-12-23: ONE rule, the CLI's — move once to learn whether
+    // another endpoint answers — and the rule itself says a move to the SAME
+    // endpoint teaches nothing (a slice's siblings are behind one relay).
+    const t = (text: string, endpoints?: { failed: string; candidates: readonly string[] }) =>
+      decideFailure({ text, account: "account 1", now, ...(endpoints === undefined ? {} : { endpoints }) }).anotherEndpoint;
+
+    // A bare 429 is not transport, so this field is never about it.
+    expect(t("429 Too Many Requests")).toBe(false);
+    // Transport with no route facts keeps the CLI's move-once behaviour.
+    expect(t("fetch failed")).toBe(true);
+    // Every candidate is the same endpoint: moving would land on the dead host.
+    expect(t("fetch failed", { failed: "relay", candidates: ["relay", "relay"] })).toBe(false);
+    // One candidate on another endpoint is worth one move.
+    expect(t("fetch failed", { failed: "relay", candidates: ["relay", "elsewhere"] })).toBe(true);
+    // No candidates is not "the same endpoint": the no-candidate path owns it.
+    expect(t("fetch failed", { failed: "relay", candidates: [] })).toBe(true);
+  });
+
+  it("answers the reason with no account to rest", () => {
+    const verdict = decideFailure({ text: "quota exceeded", now });
+    expect(verdict.category).toBe("limit");
+    expect(verdict.rest).toBeNull();
+    // An account-less transport failure is still the network's.
+    expect(decideFailure({ text: "getaddrinfo EAI_AGAIN", now }).transport).toBe(true);
+  });
+
+  it("names no reason and rests nothing for empty or missing text", () => {
+    for (const text of [undefined, null, "", "   "]) {
+      expect(decideFailure({ text, account: "account 1", now })).toEqual({
+        category: null,
+        transport: false,
+        bareRateLimit: false,
+        rest: null,
+        anotherEndpoint: false,
+      });
+    }
   });
 });
 

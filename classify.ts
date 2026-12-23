@@ -1,6 +1,7 @@
 /**
- * Which model errors another account can fix, and how long an account that
- * ran out should rest (framework-free, Node-free).
+ * Which model errors another account can fix, what one failure means for the
+ * account that answered, and how long an account that ran out should rest
+ * (framework-free, Node-free).
  *
  * The durable half only switches accounts after a run has ENDED in
  * `model_error` and only when the error is one a different account can fix:
@@ -38,6 +39,12 @@ export const CREDIT_REST_MS = 5 * 60 * 1000;
 
 /** Rest for a signed-out account: only the person can fix it. */
 export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
+
+/** How long a BARE rate limit — a 429, "too many requests" or "rate limit"
+ * that names NO reset time — rests an account, and only in the process that
+ * saw it (owner rule 5, 2026-12-22: a limit with no time says nothing about a
+ * machine-wide rest). */
+export const BARE_RATE_LIMIT_REST_MS = 60_000;
 
 type Rule = { readonly category: AccountErrorCategory; readonly pattern: RegExp };
 
@@ -173,9 +180,10 @@ function clockOf(at: number, now: number = Date.now()): string {
  * Two rules, both measured (owner, 2026-12-23; the sandbox's 402 says
  * "usage limit reached · resets 5pm (UTC)"):
  *
- *  - the clock is the one `parseResetAt` reads and the rest uses (clamped the
- *    same way), never the default hour: a sentence that promised a time the
- *    provider never said would lie about the person's own account;
+ *  - the clock is the one `parseResetAt` reads, never the default hour and never
+ *    our own cap: the cap bounds how long THIS half pauses, and a sentence that
+ *    printed it as the provider's reset would put a time on the account that its
+ *    provider never named;
  *  - a quota that NAMES a reset is told as a usage limit, not as "out of credit".
  *    A window that frees itself at 17:00 is not a bill to pay, and sending a
  *    person to a billing page for it is the wrong advice. "out of credit" is
@@ -483,6 +491,140 @@ export function isBareRateLimit(text: string | null | undefined, now: number): b
   if (typeof text !== "string" || text.trim() === "") return false;
   if (parseResetAt(text, now) !== undefined) return false;
   return /(?<![a-z0-9])429(?![a-z0-9])|too many requests|rate[ _-]?limit/i.test(text);
+}
+
+// ---------------------------------------------------------------------------
+// What one failure means: the decision every host makes the same way
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a rest is written. `"shared"` is the host's own store — the CLI's
+ * machine-wide rest files (rests.ts), a durable host's `resting` document — so
+ * every session on the machine honours it. `"process"` is this process's
+ * memory only, and dies with it: a bare rate limit is no machine-wide fact.
+ */
+export type RestPlacement = "shared" | "process";
+
+/** The rest one failure earns: whose, until when, and where it is written. */
+export interface RestVerdict {
+  readonly account: string;
+  readonly until: number;
+  readonly placement: RestPlacement;
+}
+
+/**
+ * The endpoints a failure could be about, when the host can say: the one the
+ * failing model/account reaches, and the one every candidate would reach.
+ *
+ * The host supplies these because only it knows its own routes — the CLI's
+ * account ids collapse to a base provider (sibling accounts are one host), and a
+ * slice's rows all reach the same relay. The RULE that reads them lives in
+ * {@link decideFailure}, so no host gets an opinion of its own.
+ */
+export interface EndpointsLike {
+  /** The endpoint the failing model/account reaches. */
+  readonly failed: string;
+  /** The endpoint each candidate would reach; empty is "there are none". */
+  readonly candidates: readonly string[];
+}
+
+/** What one failed turn means for the account that answered. */
+export interface FailureVerdict {
+  /** The reason another account can fix, or null when nothing names one. */
+  readonly category: AccountErrorCategory | null;
+  /** The network, not the account: no rest, and never an account's fault. */
+  readonly transport: boolean;
+  /** A rate limit that named no reset time ({@link isBareRateLimit}). Answered
+   * only once a reason was named at all: it describes the rest this verdict
+   * chose, and is not the standalone answer to "is this a bare 429?". */
+  readonly bareRateLimit: boolean;
+  /** The rest this failure earns, or null when it rests nothing. */
+  readonly rest: RestVerdict | null;
+  /**
+   * For a TRANSPORT failure: whether trying the next candidate can teach
+   * anything — true only when some candidate reaches an endpoint other than the
+   * one that did not answer.
+   *
+   * The owner's ruling (2026-12-23) is ONE rule for every surface: move once, to
+   * learn whether another endpoint answers. That move teaches nothing when every
+   * candidate is the same endpoint — a slice's sibling accounts are behind the
+   * one relay that did not answer — so there the same rule says hold: wait (the
+   * CLI's offline wait) or say so once (a durable host) instead of walking to an
+   * account that reaches the dead host too. This is a property of the ROUTES, not
+   * of the surface: the CLI, bb and Pi Roam read the same field, and a host that
+   * cannot name its endpoints leaves it true (the move-once rule, unchanged).
+   *
+   * Always false for a failure that is not transport: the ordinary switch owns
+   * the move, not this.
+   */
+  readonly anotherEndpoint: boolean;
+}
+
+/**
+ * Decide what ONE provider failure means for the account that answered it.
+ *
+ * This is the decision the pi CLI has always made `agent_before_settle`, and it
+ * is the decision every other host follows — not a second opinion (owner ruling
+ * 2026-12-22: "The cli approach is tried and tested don't reinvent the wheel
+ * reuse it. It has worked well."). Both halves of this package call it, so a
+ * failure cannot mean one thing in the CLI and another on a slice:
+ *
+ *  - the reason is the classify table's ({@link classifyAccountError});
+ *  - when nothing names a reason and the words are transport's
+ *    ({@link isTransportFailure}), the network is to blame and no account rests
+ *    — an unreachable host is nobody's account;
+ *  - only a reason another account can fix rests the account AT ALL. A bad
+ *    request, a context overflow or a content filter repeats on every account,
+ *    so it is switched away from and rests nothing;
+ *  - a bare rate limit rests `process` for {@link BARE_RATE_LIMIT_REST_MS}, so
+ *    two accounts that both answer 429 cannot switch back and forth, while a
+ *    429 WITH a reset time is not bare and rests `shared` for exactly that long;
+ *  - every other account-fixable reason rests `shared` until the reset the
+ *    provider named (or the reason's own default), clamped by
+ *    {@link restUntilFor}.
+ *
+ * A host that names no `account` still gets `category`, `transport` and
+ * `bareRateLimit`, and `rest` is null because there is nobody to rest.
+ *
+ * A transport failure also answers {@link FailureVerdict.anotherEndpoint}: a
+ * host that names its `endpoints` gets "move, or hold" from the route fact, and
+ * one that cannot gets the move-once rule the CLI has always followed.
+ *
+ * ZERO pi imports and ZERO Node imports: pure functions only.
+ */
+export function decideFailure(input: {
+  readonly text: string | null | undefined;
+  readonly account?: string | undefined;
+  readonly now: number;
+  /** The route facts, when the host knows them (see {@link EndpointsLike}). */
+  readonly endpoints?: EndpointsLike | undefined;
+}): FailureVerdict {
+  const { text, account, now } = input;
+  const category = classifyAccountError(text);
+  const transport = category === null && isTransportFailure(text);
+  // MOVING MUST TEACH SOMETHING (owner ruling 2026-12-23): a transport failure is
+  // worth one move only if another endpoint can answer. No candidate list is not
+  // "the same endpoint" — there is simply nothing to move to, and the ordinary
+  // no-candidate path owns that — so an empty list, like an absent one, keeps the
+  // move-once rule.
+  const anotherEndpoint =
+    transport &&
+    (input.endpoints === undefined ||
+      input.endpoints.candidates.length === 0 ||
+      input.endpoints.candidates.some((endpoint) => endpoint !== input.endpoints!.failed));
+  if (category === null) {
+    // Nothing another account can fix: no rest, whether the network is to blame
+    // or the error repeats on every account.
+    return { category, transport, bareRateLimit: false, rest: null, anotherEndpoint };
+  }
+  const bareRateLimit = isBareRateLimit(text, now);
+  if (account === undefined) {
+    return { category, transport, bareRateLimit, rest: null, anotherEndpoint: false };
+  }
+  const rest: RestVerdict = bareRateLimit
+    ? { account, until: now + BARE_RATE_LIMIT_REST_MS, placement: "process" }
+    : { account, until: restUntilFor(text, category, now), placement: "shared" };
+  return { category, transport, bareRateLimit, rest, anotherEndpoint: false };
 }
 
 /** One line, whitespace collapsed, truncated with an ellipsis when longer than `max`. */

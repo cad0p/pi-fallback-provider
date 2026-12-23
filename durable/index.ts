@@ -12,13 +12,18 @@
  *    `model_error` (never during a retry, never on a run that answered);
  *  - the conversation must be idle (no live run);
  *  - a person's stop (abort) or any other failure reason never switches;
- *  - only errors another account can fix switch: limit reached, out of credit,
- *    signed out (classify.ts holds the table); a bad request, context overflow,
- *    content filter, missing model, network/transport failure or provider
- *    overload/5xx never does;
- *  - the failed account rests until the reset time in the error text (else a
- *    default by reason), and the next account in the person's order that is not
- *    resting (and is servable) is configured with the same model id;
+ *  - WHETHER to switch is the CLI's rule, not ours (settle.ts's isTerminalError):
+ *    any error pi settled on, so a bad request, a context overflow or a content
+ *    filter moves the run too — one round per turn, then one line;
+ *  - WHAT the failure means for the account is the CLI's decision too
+ *    (classify.ts's decideFailure): the reason, whether the network is to blame,
+ *    and the rest the account earns. Only a reason another account can fix rests
+ *    an account, until the reset the provider named; a bare rate limit rests in
+ *    this process only (shared by every conversation this process serves, as the
+ *    CLI's is by every session it serves); an unreachable host and an error every
+ *    account repeats rest nothing;
+ *  - the next account in the person's order that is not resting (and is
+ *    servable) is configured with the same model id;
  *  - one passive line is written to the chat saying from which account, to
  *    which, and why;
  *  - a continue is submitted with a deterministic request id, so a restart
@@ -52,8 +57,7 @@
 import { parseAliasId } from "../accounts.ts";
 import {
   accountReason,
-  classifyAccountError,
-  isTransportFailure,
+  decideFailure,
   oneLine,
   restFor,
   restingWords,
@@ -85,7 +89,7 @@ export const SWITCH_LINE_KIND = "fallback.account-switch";
 /** The run moved to another MODEL of the person's ordered list. */
 export const MODEL_SWITCH_LINE_KIND = "fallback.model-switch";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
-/** The provider could not be reached: no account is blamed, none is rested. */
+/** The endpoint that did not answer, and every candidate of it is behind it. */
 export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
 /** Every account of the row was tried this turn and each one failed. */
 export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
@@ -194,6 +198,13 @@ export type ChatLineData =
       readonly base: string;
       readonly until?: number;
       readonly accounts: readonly { readonly account: string; readonly until: number }[];
+      readonly taskId: string;
+      readonly detail: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
+      readonly account: string;
       readonly taskId: string;
       readonly detail: string;
     }
@@ -316,6 +327,12 @@ export type ExtensionLike = {
 type CoreState = {
   handled: Set<string>;
   resting: Record<string, RestingStored>;
+  /** Rests that live in THIS PROCESS only - a bare rate limit (decideFailure's
+   * placement: "process"). Never written to the host's store, and gone when the
+   * process is: the CLI keeps the same memory for the same reason. Carries its
+   * reason like any other rest - a bare 429's cause is known, a limit - so a
+   * line never says "did not record why" about a cause we have. */
+  bare: Record<string, RestingStored>;
   /** The consecutive-error episode — the SAME shape the CLI runs: it counts the
    * errors that fed the fallback and the switches this episode made, which is
    * what the inter-attempt delay reads. */
@@ -326,7 +343,13 @@ type CoreState = {
 };
 
 function newState(delay?: FallbackDelayPolicy): CoreState {
-  return { handled: new Set(), resting: {}, episode: createEpisodeState(), delay: delay ?? buildDelayPolicy({}) };
+  return {
+    handled: new Set(),
+    resting: {},
+    bare: {},
+    episode: createEpisodeState(),
+    delay: delay ?? buildDelayPolicy({}),
+  };
 }
 
 function log(host: AccountsHost, message: string): void {
@@ -521,6 +544,9 @@ function modelCandidates(options: {
   groups: readonly AccountGroup[];
   resting: RestingUntil;
   now: number;
+  /** Never a model of `row`: an endpoint that did not answer is not made
+   * reachable by moving to another model served behind it. */
+  skipRow?: boolean;
 }): ModelCandidate[] {
   const walk = buildModelOrder(options.scope, options.row, options.model, 0);
   const awake = (group: AccountGroup): string[] =>
@@ -535,7 +561,7 @@ function modelCandidates(options: {
     if (seen.has(key)) continue;
     // The model the conversation is already on is never a candidate (belt to
     // buildModelOrder's braces: an entry may spell it with an account id).
-    if (group.base === options.row && entry.id === options.model) continue;
+    if (group.base === options.row && (options.skipRow === true || entry.id === options.model)) continue;
     const available = awake(group);
     if (available.length === 0) continue;
     seen.add(key);
@@ -587,6 +613,9 @@ async function switchModel(options: {
   /** A delay to use instead of the episode's (an account pass that already
    * waited this run end gives the model walk no second wait). */
   delay?: FallbackDelayPolicy;
+  /** Never take a model of the failed account's row (an unreachable endpoint
+   * is not made reachable by another model behind it; see {@link modelCandidates}). */
+  skipFailedRow?: boolean;
 }): Promise<ModelWalkOutcome> {
   const { host, state, conversation } = options;
   if (typeof host.modelScope !== "function") return "absent";
@@ -609,6 +638,7 @@ async function switchModel(options: {
     groups: options.groups,
     resting: options.resting,
     now: options.now,
+    ...(options.skipFailedRow === true ? { skipRow: true } : {}),
   });
   if (candidates.length === 0) return "none";
 
@@ -875,22 +905,11 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     signal.detail ||
     live.runFailure.detail ||
     "";
-  // WHETHER to switch is settle.ts's rule (isTerminalError), never classify's:
-  // classify only says WHY in the chat line and reads a reset time out of the
-  // text, so an error it does not name still moves the run to the next account
-  // and is told as "a provider error".
-  const category = classifyAccountError(errorText);
-  // The provider's own words, one line and cut. Every line this half writes carries
-  // them in `data.detail` and never in `text`: the sentence a person reads is a
-  // sentence (the sandbox measured "because out of credit: 402: {\"type\":\"insufficient_quota\"…}",
-  // which is the words that say what happened, buried in a JSON body).
-  const detail = oneLine(errorText, 140);
-  // The failure is the network's when nothing the provider SAID explains it and
-  // the words are one of transport's: an endpoint that could not be opened did
-  // nothing wrong, so no account is blamed for it, none is rested, and moving to
-  // another account of the SAME row would ask the same host again.
-  const transport = category === null && isTransportFailure(errorText);
-  // A person's own pick wins over a stale failure (see movedSince).
+  // A PERSON'S OWN PICK WINS OVER A STALE FAILURE (#70, measured on pier
+  // 2026-12-23): the run end is observed after the run, and a person can pick
+  // another model in the seconds before the hook acts; without this the half
+  // configured the failed row's next account with the FAILED model over their
+  // pick. A read that fails is "cannot say", never a reason to skip a switch.
   if (await movedSince(host, conversation, from, modelId, known)) {
     log(host, "fallback-accounts: the chat moved since this run failed — leaving it where it is");
     return;
@@ -907,6 +926,26 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (groups.length === 0) return;
   const group = findGroup(groups, from);
   if (!group) return;
+
+  // WHETHER to switch is settle.ts's rule (isTerminalError), never this one's:
+  // an error classify does not name still moves the run to the next account and
+  // is told as "a provider error". WHAT it means — the reason, whether the
+  // network is to blame, the rest it earns, and whether moving could teach
+  // anything — is the CLI's decision (classify.ts's decideFailure), given this
+  // host's routes, so no surface can drift.
+  const verdict = decideFailure({
+    text: errorText,
+    account: from,
+    now,
+    endpoints: { failed: baseOf(from), candidates: orderOf(group).map(baseOf) },
+  });
+  const category = verdict.category;
+  // The provider's own words, one line and cut. Every line this half writes
+  // carries them in data.detail and never in text: the sentence a person reads
+  // is a sentence (the sandbox measured "because out of credit: 402: ...", the
+  // words that say what happened, buried in a JSON body).
+  const detail = oneLine(errorText, 140);
+
   // AUTOMATIC SWITCHING IS OFF FOR THIS ROW (2026-12-23). Nothing moves, and
   // the person is still TOLD: pi's own "The run ended without an answer" is what
   // an outage shows too, so a chat that stays silent here cannot be told from a
@@ -930,14 +969,18 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return;
   }
 
-  state.handled.add(key);
-
-  if (transport) {
-    // NO REST AND NO ACCOUNT SWITCH: the row could not be reached, and asking
-    // another account of it would ask the same host again. The person's model
-    // list is the one thing that can still answer, so it is walked here — and
-    // when it cannot, one line says the row was not reached and nobody is
-    // blamed (a provider that never answered cannot have run out of credit).
+  // A TRANSPORT FAILURE A MOVE CANNOT HELP (owner ruling 2026-12-23): every
+  // account of this row is behind the endpoint that did not answer — a slice's
+  // siblings all go through the one relay — so switching to one of them would
+  // land on the same dead host. Nothing rests, nothing is configured, nothing is
+  // continued, and the person is told once; the failed attempt is the whole story
+  // of the turn.
+  //
+  // THE PERSON'S MODEL LIST IS THE ONE MOVE LEFT (#68): another model of another
+  // ROW is another endpoint, so it may answer where this row cannot. Never a
+  // model of the failed row itself — that is the host that did not answer.
+  if (verdict.transport && !verdict.anotherEndpoint) {
+    state.handled.add(key);
     const restingAt = await loadResting(host, state, now);
     let attempts: Array<{ account: string; model: string; reason: string }> = [];
     try {
@@ -955,17 +998,18 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       from,
       modelId,
       category,
-      detail: oneLine(errorText, 140),
+      detail,
       taskId,
       now,
+      skipFailedRow: true,
     });
     if (walked === "switched") return;
-    const text = modelUnreachableText(group.base, walked);
+    const unreachable = unreachableText(group.base, walked);
     const line: ChatLine = {
       kind: UNREACHABLE_LINE_KIND,
       requestId: `fallback-unreachable:${taskId}`,
-      text,
-      data: { text, base: group.base, detail: oneLine(errorText, 140), taskId },
+      text: unreachable,
+      data: { text: unreachable, base: group.base, account: from, taskId, detail },
     };
     try {
       await conversation.line(line);
@@ -975,23 +1019,36 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return;
   }
 
+  state.handled.add(key);
+
+
   // The episode this failure belongs to: the CLI counts an errored turn here,
   // which is what paces the switches (settle.ts) and gives a person the count.
   noteError(state.episode, now);
 
-  const resting = await loadResting(host, state, now);
-  // A classified failure rests until the reset the provider named (or the
-  // reason's own default); one nothing names rests the plain default, so a
-  // repeated error cannot pull the run back to the same account on the next
-  // turn.
+
+  // The rests, written where the decision says they belong: a reason another
+  // account can fix until the reset the provider named (or the reason's own
+  // default), a bare rate limit in this process only, and NOTHING for an error
+  // every account would repeat - a bad request is switched away from, not
+  // rested, exactly as the CLI has always done it.
   //
   // THE REASON AND THE PROVIDER'S OWN CLOCK ARE STORED WITH THE REST
   // (2026-12-23): a panel, a chat line and this half after a restart all have to
-  // say WHICH reason and WHEN without the error text in hand. `until` is our
-  // pause; `reset` exists only when the provider named a time.
-  const rest = restFor(errorText, category, now);
-  markResting(resting, from, rest.until, now, rest.why, rest.reset);
-  await saveResting(host, state, resting);
+  // say WHICH reason and WHEN without the error text in hand. until is our
+  // pause; reset exists only when the provider named a time.
+  const shared = await loadResting(host, state, now);
+  if (verdict.rest !== null) {
+    const earned = restFor(errorText, category, now);
+    if (verdict.rest.placement === "process") {
+      pruneResting(state.bare, now);
+      markResting(state.bare, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
+    } else {
+      markResting(shared, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
+      await saveResting(host, state, shared);
+    }
+  }
+  const resting: RestingUntil = { ...state.bare, ...shared };
 
   const order = orderOf(group);
   const servable = servableOf(group);
@@ -1012,10 +1069,11 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // A turn that has already been closed out is spent: the person was told once,
   // and no further failure of it switches or tells again.
   if (closed) return;
-  // The candidates: every other account that is not resting and not tried yet,
-  // servable ones first (a stale "not servable" then costs one try, never the
-  // only account).
-  const eligible = order.filter((id) => id !== from && !isResting(resting, id, now));
+  // The candidates: every other account that is not resting and not tried yet
+  // (`settle.ts`'s walk skips a tried one anyway, so leaving it in the list only
+  // invented a pass that could come back with nothing), servable ones first (a
+  // stale "not servable" then costs one try, never the only account).
+  const eligible = order.filter((id) => id !== from && !tried.has(id) && !isResting(resting, id, now));
   const candidates = [
     ...eligible.filter((id) => servable.includes(id)),
     ...eligible.filter((id) => !servable.includes(id)),
@@ -1047,14 +1105,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     });
 
   // Every account of the row has been tried this turn and each one failed: ONE
-  // closing line names them and why, and nothing is continued. This is the
-  // unclassified case (a bad request, a context overflow): the error is not a
-  // reason any account can fix, and no reset time is coming, so the person is
-  // told what each account said. A CLASSIFIED failure is the resting line's
-  // business below — a limit's reset time is what a person needs there.
-  // classifyAccountError answers null (never undefined) when nothing names the
-  // error, so this is the null test: an unclassified repeat ends the turn.
-  if (category === null && order.length > 0 && order.every((id) => tried.has(id))) {
+  // closing line names them and why, and nothing is continued. WHETHER the last
+  // failure was classified decides nothing here: a turn whose first account
+  // answered a bad request rests nothing, so once the last account's limit is
+  // reached there is no candidate left to walk and no rest to wait for — and
+  // that turn ended in silence before (reviewer finding, 2026-12-23). The ONE
+  // exception is a row where every account is now resting: the reset time is
+  // what a person needs there, and the resting line below says it.
+  const everyoneResting = order.length > 0 && order.every((id) => isResting(resting, id, now));
+  if (order.length > 0 && order.every((id) => tried.has(id)) && !everyoneResting) {
     if ((await walkModel()) === "switched") return;
     const reasons = [...attempts];
     if (!reasons.some((attempt) => attempt.account === from)) reasons.push({ account: from, model: modelId, reason: errorText });
@@ -1227,13 +1286,11 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
 }
 
 /** The words for a provider that could not be reached, with or without a model
- * list to go on with. */
-function modelUnreachableText(base: string, walked: ModelWalkOutcome): string {
-  const tail =
-    walked === "none"
-      ? " Nothing in your model list could be taken either."
-      : "";
-  return `Couldn't reach ${base}; stopped. No account was switched or rested.${tail}`;
+ * list to go on with: the endpoint fact, then what the person's list could not
+ * do, and that nothing about their accounts changed. */
+function unreachableText(base: string, walked: ModelWalkOutcome): string {
+  const tail = walked === "none" ? " Nothing in your model list could be taken either." : "";
+  return `Couldn't reach ${base}: every account of it goes through the endpoint that did not answer, so nothing was switched.${tail} The next turn tries again.`;
 }
 
 /**

@@ -345,7 +345,9 @@ describe("durable account switching against real pi-durable and a fake provider"
       const transformed = transformMessages(second.messages, second.model);
       expect(transformed.some((message: any) => message.role === "assistant" && message.stopReason === "error")).toBe(false);
       expect(transformed.map((message: any) => message.role)).toEqual(["user"]);
-      expect(world.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+      // The rest carries why it happened (2026-12-23): a panel and this half
+      // after a restart say the reason without the error text in hand.
+      expect(world.restingStore["anthropic"]).toMatchObject({ until: Date.UTC(2026, 11, 22, 17, 0, 0), why: "limit" });
     } finally {
       await world.close();
     }
@@ -425,10 +427,15 @@ describe("durable account switching against real pi-durable and a fake provider"
     }
   });
 
-  it("switches on a bad request or a network failure too, once, and says it as a provider error", async () => {
+  it("switches on a bad request or the provider's own 502, once, and says it as a provider error", async () => {
+    // NOT a bare network failure: that is transport and holds (owner ruling
+    // 2026-12-23). A provider that ANSWERS 502 is answering, so it switches.
     // The CLI's rule (owner ruling 2026-12-22): any error pi settles on moves the
     // run. The one-round limit is what stops a repeated error: anthropic-2 is the
     // only other account, it is tried once, and the turn ends there.
+    // A NETWORK failure is no longer in this list: it holds when every account is
+    // behind the endpoint that did not answer (owner ruling 2026-12-23), which is
+    // this row, and "a provider that cannot be reached" covers it.
     for (const errorMessage of [
       "400 invalid_request_error: messages: text content blocks must be non-empty",
       "502 Bad Gateway",
