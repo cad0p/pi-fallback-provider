@@ -181,6 +181,8 @@ export type ChatLineData =
       readonly text: string;
       readonly from: string;
       readonly to: string;
+      /** The account the run was on: what the turn's earlier messages ran on. */
+      readonly fromProvider: string;
       /** The account of the new model's row the conversation was configured on. */
       readonly toProvider: string;
       readonly why: AccountErrorCategory | "error";
@@ -469,14 +471,23 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
  * message after the person's own last message, in order. The journal is the
  * record, so a restart, a recovery scan or a second event reads the same list —
  * no host has to keep it.
+ *
+ * `failed` is the account the newest message ran on, given where the host names
+ * accounts: there a message's provider is the provider TYPE, and a type can spell
+ * another account of the same row. The switch lines between the messages then say
+ * which account each earlier one ran on. (Measured in a Pi Roam sandbox,
+ * 2026-12-23: anthropic-2 ran out, its message said "anthropic", and the chat
+ * stopped with "Every anthropic account failed" with anthropic never asked.)
  */
 async function turnAttempts(
   conversation: ConversationHost,
+  failed: string | undefined,
 ): Promise<{ attempts: Array<{ account: string; model: string; reason: string }>; closed: boolean }> {
   const page = await conversation.entries({ order: "descending" }, 50);
   const items = Array.isArray(page?.items) ? page.items : [];
   const out: Array<{ account: string; model: string; reason: string }> = [];
   let closed = false;
+  let named = failed;
   for (const entry of items) {
     // A person's turn is the boundary: what came before it is another turn.
     if (entry.kind === "pi.user") break;
@@ -487,9 +498,14 @@ async function turnAttempts(
       closed = true;
       break;
     }
+    if (named !== undefined && (entry.kind === SWITCH_LINE_KIND || entry.kind === MODEL_SWITCH_LINE_KIND)) {
+      const data = entry.data as { from?: unknown; fromProvider?: unknown } | undefined;
+      const before = entry.kind === SWITCH_LINE_KIND ? data?.from : data?.fromProvider;
+      if (typeof before === "string" && before !== "") named = before;
+    }
     const message = assistantMessageOf(entry);
     if (!message) continue;
-    const account = typeof message.provider === "string" ? message.provider : "";
+    const account = named ?? (typeof message.provider === "string" ? message.provider : "");
     if (account === "") continue;
     out.push({
       account,
@@ -709,6 +725,7 @@ async function switchModel(options: {
           text,
           from: fromModel,
           to: candidate.to,
+          fromProvider: options.from,
           toProvider: account,
           why: options.category ?? "error",
           detail: options.detail,
@@ -1007,7 +1024,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     const restingAt = await loadResting(host, state, now);
     let attempts: Array<{ account: string; model: string; reason: string }> = [];
     try {
-      attempts = (await turnAttempts(conversation)).attempts;
+      attempts = (await turnAttempts(conversation, known?.account)).attempts;
     } catch (error) {
       log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
     }
@@ -1081,7 +1098,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   let attempts: Array<{ account: string; model: string; reason: string }> = [];
   let closed = false;
   try {
-    const turn = await turnAttempts(conversation);
+    const turn = await turnAttempts(conversation, known?.account);
     attempts = turn.attempts;
     closed = turn.closed;
   } catch (error) {

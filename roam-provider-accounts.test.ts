@@ -72,14 +72,14 @@ class RoamConversation implements ConversationHost {
   }
 
   /** A run that ended in model_error, exactly as Roam writes it: the message names the TYPE. */
-  failRun(providerId: string, errorMessage: string, taskId: string, modelId = MODEL_ID): RunEndSignal {
+  failRun(providerId: string, errorMessage: string, taskId: string, modelId = MODEL_ID, type = TYPE): RunEndSignal {
     const entry: EntryLike = {
       id: "assistant-" + taskId,
       kind: "pi.assistant",
       model: [
         {
           role: "assistant",
-          provider: TYPE,
+          provider: type,
           api: "openai-completions",
           model: modelId,
           stopReason: "error",
@@ -206,6 +206,30 @@ describe("a host whose providers are things (Pi Roam)", () => {
     expect(conv.continues).toEqual([]);
     expect(conv.lines).toEqual([]);
     expect(host.logs.join("\n")).toContain("ghost is no model provider here");
+  });
+
+  it("asks the first account when the second runs out and the type spells the first", async () => {
+    // A built-in provider's type is its first account's id: "anthropic-2" ran out,
+    // its message said "anthropic", and the half closed the turn with "Every
+    // anthropic account failed" (measured in a sandbox, 2026-12-23).
+    const { host, conv, ext } = setup();
+
+    await fire(host, ext, conv.failRun(IDS["fake-2"]!, "400 bad request", "t1", MODEL_ID, "fake"));
+
+    expect(conv.configured).toEqual([{ provider: IDS.fake!, modelId: MODEL_ID }]);
+    expect(conv.lines.map((line) => line.kind)).toEqual([SWITCH_LINE_KIND]);
+
+    // Then the first fails as well: each is named with its own answer, and it ends.
+    await fire(host, ext, conv.failRun(IDS.fake!, "400 other request", "t2", MODEL_ID, "fake"));
+
+    expect(conv.configured).toHaveLength(1);
+    expect(conv.lines).toHaveLength(2);
+    expect(conv.lines[1]!.data).toMatchObject({
+      accounts: [
+        { account: "fake", reason: "400 other request" },
+        { account: "fake-2", reason: "400 bad request" },
+      ],
+    });
   });
 
   it("submits no continue on an account the chat did not take, and says no switch", async () => {
