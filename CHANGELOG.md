@@ -60,6 +60,7 @@ and rebuild.
 - *(transport)* One rule — move once, and only when another endpoint can answer (closes #77)
 - *(durable)* The relay's own reachability is transport, and a stale failure never moves the chat (closes #69)
 - *(line)* The switch and auto-off sentences name the reason and the clock the provider gave (closes #71)
+- *(rest)* A rest carries its reason, and the clock is the provider's own (closes #73)
 
 ### 🚜 Refactor
 
