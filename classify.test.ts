@@ -266,6 +266,7 @@ describe("decideFailure: what one failure means for the account", () => {
       transport: false,
       bareRateLimit: false,
       rest: { account: "account 1", until: Date.UTC(2026, 11, 22, 17, 0, 0), placement: "shared" },
+      anotherEndpoint: false,
     });
     expect(decideFailure({ text: "credit balance is too low", account: "account 1", now }).rest?.until).toBe(
       now + DEFAULT_REST_MS,
@@ -293,7 +294,7 @@ describe("decideFailure: what one failure means for the account", () => {
 
   it("rests nothing for an error every account would repeat", () => {
     const verdict = decideFailure({ text: "400 Bad Request: unsupported tool schema", account: "account 1", now });
-    expect(verdict).toEqual({ category: null, transport: false, bareRateLimit: false, rest: null });
+    expect(verdict).toEqual({ category: null, transport: false, bareRateLimit: false, rest: null, anotherEndpoint: false });
   });
 
   it("rests nothing for an unreachable host, and blames the network", () => {
@@ -301,6 +302,25 @@ describe("decideFailure: what one failure means for the account", () => {
     expect(verdict.transport).toBe(true);
     expect(verdict.category).toBeNull();
     expect(verdict.rest).toBeNull();
+  });
+
+  it("says whether a move could teach anything, from the host's routes", () => {
+    // OWNER RULING 2026-12-23: ONE rule, the CLI's — move once to learn whether
+    // another endpoint answers — and the rule itself says a move to the SAME
+    // endpoint teaches nothing (a slice's siblings are behind one relay).
+    const t = (text: string, endpoints?: { failed: string; candidates: readonly string[] }) =>
+      decideFailure({ text, account: "account 1", now, ...(endpoints === undefined ? {} : { endpoints }) }).anotherEndpoint;
+
+    // A bare 429 is not transport, so this field is never about it.
+    expect(t("429 Too Many Requests")).toBe(false);
+    // Transport with no route facts keeps the CLI's move-once behaviour.
+    expect(t("fetch failed")).toBe(true);
+    // Every candidate is the same endpoint: moving would land on the dead host.
+    expect(t("fetch failed", { failed: "relay", candidates: ["relay", "relay"] })).toBe(false);
+    // One candidate on another endpoint is worth one move.
+    expect(t("fetch failed", { failed: "relay", candidates: ["relay", "elsewhere"] })).toBe(true);
+    // No candidates is not "the same endpoint": the no-candidate path owns it.
+    expect(t("fetch failed", { failed: "relay", candidates: [] })).toBe(true);
   });
 
   it("answers the reason with no account to rest", () => {
@@ -318,6 +338,7 @@ describe("decideFailure: what one failure means for the account", () => {
         transport: false,
         bareRateLimit: false,
         rest: null,
+        anotherEndpoint: false,
       });
     }
   });

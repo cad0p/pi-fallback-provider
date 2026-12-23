@@ -357,6 +357,22 @@ export interface RestVerdict {
   readonly placement: RestPlacement;
 }
 
+/**
+ * The endpoints a failure could be about, when the host can say: the one the
+ * failing model/account reaches, and the one every candidate would reach.
+ *
+ * The host supplies these because only it knows its own routes — the CLI's
+ * account ids collapse to a base provider (sibling accounts are one host), and a
+ * slice's rows all reach the same relay. The RULE that reads them lives in
+ * {@link decideFailure}, so no host gets an opinion of its own.
+ */
+export interface EndpointsLike {
+  /** The endpoint the failing model/account reaches. */
+  readonly failed: string;
+  /** The endpoint each candidate would reach; empty is "there are none". */
+  readonly candidates: readonly string[];
+}
+
 /** What one failed turn means for the account that answered. */
 export interface FailureVerdict {
   /** The reason another account can fix, or null when nothing names one. */
@@ -369,6 +385,24 @@ export interface FailureVerdict {
   readonly bareRateLimit: boolean;
   /** The rest this failure earns, or null when it rests nothing. */
   readonly rest: RestVerdict | null;
+  /**
+   * For a TRANSPORT failure: whether trying the next candidate can teach
+   * anything — true only when some candidate reaches an endpoint other than the
+   * one that did not answer.
+   *
+   * The owner's ruling (2026-12-23) is ONE rule for every surface: move once, to
+   * learn whether another endpoint answers. That move teaches nothing when every
+   * candidate is the same endpoint — a slice's sibling accounts are behind the
+   * one relay that did not answer — so there the same rule says hold: wait (the
+   * CLI's offline wait) or say so once (a durable host) instead of walking to an
+   * account that reaches the dead host too. This is a property of the ROUTES, not
+   * of the surface: the CLI, bb and Pi Roam read the same field, and a host that
+   * cannot name its endpoints leaves it true (the move-once rule, unchanged).
+   *
+   * Always false for a failure that is not transport: the ordinary switch owns
+   * the move, not this.
+   */
+  readonly anotherEndpoint: boolean;
 }
 
 /**
@@ -397,29 +431,45 @@ export interface FailureVerdict {
  * A host that names no `account` still gets `category`, `transport` and
  * `bareRateLimit`, and `rest` is null because there is nobody to rest.
  *
+ * A transport failure also answers {@link FailureVerdict.anotherEndpoint}: a
+ * host that names its `endpoints` gets "move, or hold" from the route fact, and
+ * one that cannot gets the move-once rule the CLI has always followed.
+ *
  * ZERO pi imports and ZERO Node imports: pure functions only.
  */
 export function decideFailure(input: {
   readonly text: string | null | undefined;
   readonly account?: string | undefined;
   readonly now: number;
+  /** The route facts, when the host knows them (see {@link EndpointsLike}). */
+  readonly endpoints?: EndpointsLike | undefined;
 }): FailureVerdict {
   const { text, account, now } = input;
   const category = classifyAccountError(text);
   const transport = category === null && isTransportFailure(text);
+  // MOVING MUST TEACH SOMETHING (owner ruling 2026-12-23): a transport failure is
+  // worth one move only if another endpoint can answer. No candidate list is not
+  // "the same endpoint" — there is simply nothing to move to, and the ordinary
+  // no-candidate path owns that — so an empty list, like an absent one, keeps the
+  // move-once rule.
+  const anotherEndpoint =
+    transport &&
+    (input.endpoints === undefined ||
+      input.endpoints.candidates.length === 0 ||
+      input.endpoints.candidates.some((endpoint) => endpoint !== input.endpoints!.failed));
   if (category === null) {
     // Nothing another account can fix: no rest, whether the network is to blame
     // or the error repeats on every account.
-    return { category, transport, bareRateLimit: false, rest: null };
+    return { category, transport, bareRateLimit: false, rest: null, anotherEndpoint };
   }
   const bareRateLimit = isBareRateLimit(text, now);
   if (account === undefined) {
-    return { category, transport, bareRateLimit, rest: null };
+    return { category, transport, bareRateLimit, rest: null, anotherEndpoint: false };
   }
   const rest: RestVerdict = bareRateLimit
     ? { account, until: now + BARE_RATE_LIMIT_REST_MS, placement: "process" }
     : { account, until: restUntilFor(text, category, now), placement: "shared" };
-  return { category, transport, bareRateLimit, rest };
+  return { category, transport, bareRateLimit, rest, anotherEndpoint: false };
 }
 
 /** One line, whitespace collapsed, truncated with an ellipsis when longer than `max`. */
