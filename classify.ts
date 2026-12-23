@@ -1,6 +1,7 @@
 /**
- * Which model errors another account can fix, and how long an account that
- * ran out should rest (framework-free, Node-free).
+ * Which model errors another account can fix, what one failure means for the
+ * account that answered, and how long an account that ran out should rest
+ * (framework-free, Node-free).
  *
  * The durable half only switches accounts after a run has ENDED in
  * `model_error` and only when the error is one a different account can fix:
@@ -25,6 +26,12 @@ export const DEFAULT_REST_MS = 60 * 60 * 1000;
 
 /** Rest for a signed-out account: only the person can fix it. */
 export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
+
+/** How long a BARE rate limit — a 429, "too many requests" or "rate limit"
+ * that names NO reset time — rests an account, and only in the process that
+ * saw it (owner rule 5, 2026-12-22: a limit with no time says nothing about a
+ * machine-wide rest). */
+export const BARE_RATE_LIMIT_REST_MS = 60_000;
 
 type Rule = { readonly category: AccountErrorCategory; readonly pattern: RegExp };
 
@@ -329,6 +336,88 @@ export function isBareRateLimit(text: string | null | undefined, now: number): b
   if (typeof text !== "string" || text.trim() === "") return false;
   if (parseResetAt(text, now) !== undefined) return false;
   return /(?<![a-z0-9])429(?![a-z0-9])|too many requests|rate[ _-]?limit/i.test(text);
+}
+
+// ---------------------------------------------------------------------------
+// What one failure means: the decision every host makes the same way
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a rest is written. `"shared"` is the host's own store — the CLI's
+ * machine-wide rest files (rests.ts), a durable host's `resting` document — so
+ * every session on the machine honours it. `"process"` is this process's
+ * memory only, and dies with it: a bare rate limit is no machine-wide fact.
+ */
+export type RestPlacement = "shared" | "process";
+
+/** The rest one failure earns: whose, until when, and where it is written. */
+export interface RestVerdict {
+  readonly account: string;
+  readonly until: number;
+  readonly placement: RestPlacement;
+}
+
+/** What one failed turn means for the account that answered. */
+export interface FailureVerdict {
+  /** The reason another account can fix, or null when nothing names one. */
+  readonly category: AccountErrorCategory | null;
+  /** The network, not the account: no rest, and never an account's fault. */
+  readonly transport: boolean;
+  /** A rate limit that named no reset time (see {@link isBareRateLimit}). */
+  readonly bareRateLimit: boolean;
+  /** The rest this failure earns, or null when it rests nothing. */
+  readonly rest: RestVerdict | null;
+}
+
+/**
+ * Decide what ONE provider failure means for the account that answered it.
+ *
+ * This is the decision the pi CLI has always made `agent_before_settle`, and it
+ * is the decision every other host follows — not a second opinion (owner ruling
+ * 2026-12-22: "The cli approach is tried and tested don't reinvent the wheel
+ * reuse it. It has worked well."). Both halves of this package call it, so a
+ * failure cannot mean one thing in the CLI and another on a slice:
+ *
+ *  - the reason is the classify table's ({@link classifyAccountError});
+ *  - when nothing names a reason and the words are transport's
+ *    ({@link isTransportFailure}), the network is to blame and no account rests
+ *    — an unreachable host is nobody's account;
+ *  - only a reason another account can fix rests the account AT ALL. A bad
+ *    request, a context overflow or a content filter repeats on every account,
+ *    so it is switched away from and rests nothing;
+ *  - a bare rate limit rests `process` for {@link BARE_RATE_LIMIT_REST_MS}, so
+ *    two accounts that both answer 429 cannot switch back and forth, while a
+ *    429 WITH a reset time is not bare and rests `shared` for exactly that long;
+ *  - every other account-fixable reason rests `shared` until the reset the
+ *    provider named (or the reason's own default), clamped by
+ *    {@link restUntilFor}.
+ *
+ * A host that names no `account` still gets `category`, `transport` and
+ * `bareRateLimit`, and `rest` is null because there is nobody to rest.
+ *
+ * ZERO pi imports and ZERO Node imports: pure functions only.
+ */
+export function decideFailure(input: {
+  readonly text: string | null | undefined;
+  readonly account?: string | undefined;
+  readonly now: number;
+}): FailureVerdict {
+  const { text, account, now } = input;
+  const category = classifyAccountError(text);
+  const transport = category === null && isTransportFailure(text);
+  if (category === null) {
+    // Nothing another account can fix: no rest, whether the network is to blame
+    // or the error repeats on every account.
+    return { category, transport, bareRateLimit: false, rest: null };
+  }
+  const bareRateLimit = isBareRateLimit(text, now);
+  if (account === undefined) {
+    return { category, transport, bareRateLimit, rest: null };
+  }
+  const rest: RestVerdict = bareRateLimit
+    ? { account, until: now + BARE_RATE_LIMIT_REST_MS, placement: "process" }
+    : { account, until: restUntilFor(text, category, now), placement: "shared" };
+  return { category, transport, bareRateLimit, rest };
 }
 
 /** One line, whitespace collapsed, truncated with an ellipsis when longer than `max`. */

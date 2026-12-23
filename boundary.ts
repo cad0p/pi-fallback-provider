@@ -32,12 +32,7 @@ import {
   sleepAbortable,
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
-import {
-  classifyAccountError,
-  isBareRateLimit,
-  isTransportFailure,
-  restUntilFor,
-} from "./classify";
+import { BARE_RATE_LIMIT_REST_MS, decideFailure } from "./classify";
 import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
@@ -215,8 +210,10 @@ export interface BoundaryDeps {
 
 /** Warning shown when every candidate of the scope is resting after a limit. */
 /** How long a bare rate limit rests an account IN THIS PROCESS (owner rule 5:
- * never written to the shared file, but a minute of memory here). */
-export const BARE_RATE_LIMIT_REST_MS = 60_000;
+ * never written to the shared file, but a minute of memory here). The constant
+ * lives in classify.ts, beside the decideFailure that places it; re-exported
+ * here because this half's tests and callers name it. */
+export { BARE_RATE_LIMIT_REST_MS } from "./classify";
 
 /**
  * The rests a bare rate limit leaves, kept in memory and only in this process.
@@ -606,10 +603,16 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // switch the two differ, and resting the wrong one spares the account
       // that is really spent.
       const account = failed?.provider ?? current?.provider;
+      // WHAT THE FAILURE MEANS — why, whether the network is to blame, and the
+      // rest the account earns — is one decision (classify.ts's decideFailure),
+      // the same one the durable half makes, so a failure cannot mean one thing
+      // here and another on a slice. What stays in this host is WHERE a rest is
+      // written: the machine-wide rest files (rests.ts) or this process's memory.
+      const verdict = decideFailure({ text, account, now });
       // A reason another account can fix: a monthly quota, a 402, a sign-in.
-      const category = classifyAccountError(text);
+      const category = verdict.category;
       // A failure to reach the network at all says nothing about the account.
-      const transport = category === null && isTransportFailure(text);
+      const transport = verdict.transport;
       // PACING IS FOR FAILURES NOTHING EXPLAINS (owner report, 2026-12-22): a hop
       // the account's own answer explains, or one the network caused, waits for
       // nothing. The 60s cap used to carry over a Wi-Fi outage, so every spent
@@ -641,20 +644,17 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // on a date must not be asked again in an hour. Only a reason another
       // account can fix rests it — a bad request would repeat everywhere, so it
       // is switched away from without being rested.
-      if (category !== null && account !== undefined) {
-        // A bare rate limit (429 / "too many requests" with no reset time) is no
-        // machine-wide fact: it switches this turn and rests nothing. A 429 WITH
-        // a retry-after is not bare and rests for exactly that long; a 402 or a
-        // monthly usage limit keeps its rest until the date it names.
-        if (isBareRateLimit(text, now)) {
-          // No shared rest (owner rule 5) — but the process remembers, so two
-          // accounts that both answer 429 cannot switch back and forth.
-          bareRests.mark(account, now + BARE_RATE_LIMIT_REST_MS, now);
-          deps.debug(`bare rate limit on ${account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
+      if (verdict.rest !== null) {
+        const rest = verdict.rest;
+        if (rest.placement === "process") {
+          // A bare rate limit writes no shared rest (owner rule 5) — but the
+          // process remembers, so two accounts that both answer 429 cannot
+          // switch back and forth.
+          bareRests.mark(rest.account, rest.until, now);
+          deps.debug(`bare rate limit on ${rest.account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
         } else {
-          const until = restUntilFor(text, category, now);
-          deps.rests?.mark(account, until, now);
-          deps.debug(`resting ${account} until ${new Date(until).toISOString()} (${category})`);
+          deps.rests?.mark(rest.account, rest.until, now);
+          deps.debug(`resting ${rest.account} until ${new Date(rest.until).toISOString()} (${category})`);
         }
       }
       restingNow = { ...bareRests.read(now), ...(deps.rests?.read(now) ?? {}) };
