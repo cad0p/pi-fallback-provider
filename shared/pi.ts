@@ -10,7 +10,21 @@
 //   { "rows": { ... } } or the root object itself as the row map;
 //   accounts as an array of strings/objects or an object keyed by account id.
 
+import { readFileSync } from "node:fs";
+
 export const ACCOUNTS_FILE = "/etc/pi/accounts.json";
+
+/**
+ * Where the document is READ from: the slice's own path, unless PC_ACCOUNTS_FILE
+ * names another. The seam exists for the one host that has no root — a throwing
+ * sandbox (`tools/roam-sandbox --accounts`) — so a switch can be exercised
+ * without becoming root on pier. A slice never sets it, and an empty value is no
+ * seam at all.
+ */
+export function accountsFilePath(env: { readonly [name: string]: string | undefined } = process.env): string {
+  const override = typeof env.PC_ACCOUNTS_FILE === "string" ? env.PC_ACCOUNTS_FILE.trim() : "";
+  return override === "" ? ACCOUNTS_FILE : override;
+}
 
 export type PiAccountInfo = { readonly id: string; readonly servable?: boolean };
 export type PiAccountGroup = {
@@ -65,7 +79,10 @@ export function parseAccountsJson(text: string): PiAccountGroup[] {
   const providers = asRecord(record.providers) ?? asRecord(record.rows) ?? record;
   const groups: PiAccountGroup[] = [];
   for (const [base, raw] of Object.entries(providers)) {
-    if (base === "" || base === "providers" || base === "rows") continue;
+    // The document's own top-level settings are not provider rows: "models"
+    // carries the ordered model list, whose entries would otherwise read as one
+    // row of accounts named by model ids.
+    if (base === "" || base === "providers" || base === "rows" || base === "models") continue;
     const entry = asRecord(raw);
     if (!entry) continue;
     const accounts = parseAccounts(entry.accounts);
@@ -84,3 +101,48 @@ export function parseAccountsJson(text: string): PiAccountGroup[] {
   }
   return groups;
 }
+
+/** The person's ordered MODEL list, as the same document carries it: what the
+ * half may go on with once a provider's accounts are spent. Entries are
+ * "<row>/<model-id>" in the person's own order, and auto is OFF unless the
+ * document says true (a cross-model move hands the conversation to another
+ * provider). */
+export type PiModelScope = { readonly order: readonly string[]; readonly auto: boolean };
+
+/** One entry of the list: a row id, a slash, and a model id pi-ai's catalogs
+ * carry (openrouter's own ids carry slashes too). */
+const MODEL_ENTRY = /^[a-z0-9][a-z0-9._-]{0,127}\/[A-Za-z0-9._:@+~-][A-Za-z0-9._:@+~/-]{0,199}$/;
+
+/** Parse the model list out of one /etc/pi/accounts.json document. Absent or
+ * empty is NO list (the behaviour every slice had before models); a malformed
+ * entry costs that entry, never the list; a duplicate is one entry. */
+export function parseModelScope(text: string): PiModelScope | undefined {
+  let root: unknown;
+  try {
+    root = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const models = asRecord(asRecord(root)?.models);
+  if (!models) return undefined;
+  const order: string[] = [];
+  for (const entry of Array.isArray(models.order) ? models.order : []) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!MODEL_ENTRY.test(trimmed) || order.includes(trimmed)) continue;
+    order.push(trimmed);
+  }
+  if (order.length === 0) return undefined;
+  return { order, auto: models.auto === true };
+}
+
+/** The model list at path; a file that is absent, unreadable or says nothing
+ * about models is no list. Read at each run end, so a change needs no restart. */
+export function readModelScope(path: string = accountsFilePath()): PiModelScope | undefined {
+  try {
+    return parseModelScope(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+

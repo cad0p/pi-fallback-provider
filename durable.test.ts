@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import createAccountsExtension, {
   EXHAUSTED_LINE_KIND,
+  MODEL_SWITCH_LINE_KIND,
   NAME,
   RESTING_LINE_KIND,
   SWITCH_LINE_KIND,
@@ -97,13 +98,13 @@ class FakeConversation implements ConversationHost {
     this.entriesList.push({ id: "line-" + this.nextId++, kind: line.kind, data: line.data });
   }
 
-  /** Simulates a run ending in model_error on the given account. */
-  failRun(provider: string, errorMessage: string, taskId: string): RunEndSignal {
-    const message = assistantMessage(provider, MODEL_ID, "error", errorMessage);
+  /** Simulates a run ending in model_error on the given account (and model). */
+  failRun(provider: string, errorMessage: string, taskId: string, modelId: string = MODEL_ID): RunEndSignal {
+    const message = assistantMessage(provider, modelId, "error", errorMessage);
     const entry: EntryLike = { id: "assistant-" + taskId, kind: "pi.assistant", model: [message] };
     this.entriesList.push(entry);
     this.liveState = { runFailure: { taskId, reason: "model_error", detail: errorMessage, first: "user-1" } };
-    this.modelRef = { provider, modelId: MODEL_ID };
+    this.modelRef = { provider, modelId };
     return {
       conversationId: "c1",
       kind: "unanswered",
@@ -158,12 +159,15 @@ class FakeHost implements AccountsHost {
   ];
   conversations = new Map<string, FakeConversation>([["c1", new FakeConversation()]]);
   restingStore: Record<string, number> = {};
+  /** The person's ordered model scope, as the host reads it (absent = none). */
+  modelScopeState: { order: readonly string[]; auto?: boolean } | undefined = undefined;
   logs: string[] = [];
   relayCalls = 0;
   runEndHandlers: Array<(event: RunEndSignal) => unknown> = [];
   refuseUnknownEvents = false;
 
   readonly accounts = { groups: () => this.groups };
+  readonly modelScope = () => this.modelScopeState;
   readonly resting = {
     load: () => ({ ...this.restingStore }),
     save: (resting: Record<string, number>) => {
@@ -226,9 +230,13 @@ async function fire(host: FakeHost, extension: ReturnType<typeof createAccountsE
   await hookOf(extension)(end, { conversationId: String(signal.conversationId) }, {});
 }
 
-function setup(groups?: AccountGroup[]): { host: FakeHost; conv: FakeConversation; ext: ReturnType<typeof createAccountsExtension> } {
+function setup(
+  groups?: AccountGroup[],
+  modelScope?: { order: readonly string[]; auto?: boolean },
+): { host: FakeHost; conv: FakeConversation; ext: ReturnType<typeof createAccountsExtension> } {
   const host = new FakeHost();
   if (groups) host.groups = groups;
+  if (modelScope) host.modelScopeState = modelScope;
   const conv = host.conversation("c1");
   const ext = createAccountsExtension(host);
   return { host, conv, ext };
@@ -714,6 +722,286 @@ describe("durable account switching", () => {
     await handleRunEnd(host, signal);
     expect(conv.continues).toHaveLength(1);
     expect(conv.lines).toHaveLength(1);
+  });
+});
+
+describe("durable model fallback (the person's ordered model scope)", () => {
+  const ROWS: AccountGroup[] = [
+    {
+      base: "anthropic",
+      order: ["anthropic", "anthropic-2"],
+      auto: true,
+      accounts: [{ id: "anthropic" }, { id: "anthropic-2" }],
+    },
+    { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+    { base: "google", order: ["google"], auto: true, accounts: [{ id: "google" }] },
+  ];
+  const SCOPE = {
+    order: ["anthropic/claude-sonnet-4", "openai-codex/gpt-5.1-codex", "google/gemini-3-pro"],
+    auto: true,
+  };
+  const LIMIT = "You've hit your limit · resets 5pm (UTC)";
+
+  /** Runs out both anthropic accounts, so the account walk has nowhere left to go. */
+  async function exhaustAnthropic(host: FakeHost, conv: FakeConversation, ext: ReturnType<typeof createAccountsExtension>): Promise<void> {
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+    const second = conv.failRun("anthropic-2", LIMIT, "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+  }
+
+  it("moves to the next model in the person's order when the account walk is exhausted, and says so", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured).toEqual([
+      { provider: "anthropic-2", modelId: "claude-sonnet-4" },
+      { provider: "openai-codex", modelId: "gpt-5.1-codex" },
+    ]);
+    expect(conv.lines).toHaveLength(2);
+    const line = conv.lines[1];
+    expect(line.kind).toBe(MODEL_SWITCH_LINE_KIND);
+    expect(line.requestId).toBe("fallback-model-line:t2");
+    expect(line.text).toContain("from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex");
+    expect(line.text).toContain("limit reached");
+    expect(line.text).not.toContain("\n");
+    expect(line.data).toMatchObject({
+      from: "anthropic/claude-sonnet-4",
+      to: "openai-codex/gpt-5.1-codex",
+      toProvider: "openai-codex",
+      why: "limit",
+      taskId: "t2",
+    });
+    // The model line is passive: the person sees it, the model never receives it.
+    expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)[0].model).toBeUndefined();
+    expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
+    // One continue per switch, carrying the interrupted turn on under the new model.
+    expect(conv.continues).toEqual([
+      { requestId: "fallback-continue:t1", status: "placed" },
+      { requestId: "fallback-continue:t2", status: "placed" },
+    ]);
+    // The account of the next model is the person's first usable one.
+    expect(conv.modelRef).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+  });
+
+  it("skips a model whose every account is resting and takes the next one", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    host.restingStore = { "openai-codex": NOW + 60 * 60 * 1000 };
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "google", modelId: "gemini-3-pro" });
+    expect(conv.lines.at(-1)!.data).toMatchObject({ to: "google/gemini-3-pro", toProvider: "google" });
+  });
+
+  it("skips a model whose row the person's list has no account for", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    const rows = ROWS.filter((group) => group.base !== "openai-codex");
+    host.groups = rows;
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "google", modelId: "gemini-3-pro" });
+  });
+
+  it("tries each model at most once per turn: the walk ends in the resting line, not a loop", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    await exhaustAnthropic(host, conv, ext);
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+
+    // The new model runs out too. Every other model of the scope is spent
+    // (anthropic's accounts rest, openai-codex was just tried with this model),
+    // and google's account is resting as well.
+    host.restingStore = { ...host.restingStore, google: NOW + 60 * 60 * 1000 };
+    const third = conv.failRun("openai-codex", LIMIT, "t3", "gpt-5.1-codex");
+    conv.liveState = { runFailure: { taskId: "t3", reason: "model_error", detail: third.detail } };
+    await fire(host, ext, third);
+
+    expect(conv.configured).toHaveLength(2);
+    expect(conv.continues).toHaveLength(2);
+    const last = conv.lines.at(-1)!;
+    expect(last.kind).toBe(RESTING_LINE_KIND);
+    expect(last.requestId).toBe("fallback-resting:t3");
+    expect(last.text).toContain("Every openai-codex account is resting");
+  });
+
+  it("does not walk models when the person's list is absent (today's behaviour exactly)", async () => {
+    const { host, conv, ext } = setup(ROWS);
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
+    expect(conv.continues).toHaveLength(1);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+    expect(conv.lines.at(-1)!.text).toContain("Every anthropic account is resting");
+  });
+
+  it("does not walk models when automatic model switching is off", async () => {
+    const { host, conv, ext } = setup(ROWS, { order: SCOPE.order, auto: false });
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+  });
+
+  it("reads the person's list at each call, so a change needs no restart", async () => {
+    const { host, conv, ext } = setup(ROWS);
+
+    await exhaustAnthropic(host, conv, ext);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+
+    // The person turns it on and tries again in a new turn: the very next
+    // failure walks the list, with no restart anywhere.
+    host.modelScopeState = { order: SCOPE.order, auto: true };
+    conv.entriesList.push({ id: "user-2", kind: "pi.user", model: [{ role: "user", content: "try again" }] });
+    const third = conv.failRun("anthropic-2", LIMIT, "t3");
+    conv.liveState = { runFailure: { taskId: "t3", reason: "model_error", detail: third.detail } };
+    await fire(host, ext, third);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+    expect(conv.lines.at(-1)!.kind).toBe(MODEL_SWITCH_LINE_KIND);
+  });
+
+  it("writes the model line and the continue once, however often the run end arrives", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+    const second = conv.failRun("anthropic-2", LIMIT, "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+    await fire(host, ext, second);
+    await recover(host, ["c1"]);
+
+    expect(conv.configured).toHaveLength(2);
+    expect(conv.continues).toHaveLength(2);
+    expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)).toHaveLength(1);
+  });
+
+  it("walks the person's list from the top, skipping the model the chat is already on", async () => {
+    // The CLI's fresh cursor: the list is walked from its first entry, and the
+    // current model is skipped. Here the chat is on second, so the FIRST model
+    // wins — the person's own first choice, not "the one after where I am".
+    const { host, conv, ext } = setup(ROWS, {
+      order: ["openai-codex/gpt-5.1-codex", "anthropic/claude-sonnet-4", "google/gemini-3-pro"],
+      auto: true,
+    });
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+  });
+
+  it("moves on after an error no account of the row can fix: one account, the provider unreachable, the next model answers", async () => {
+    // Tonight's case on pier: the provider cannot be reached at all, the error
+    // is one classify names nothing for, and the row holds ONE account. The CLI
+    // moves on after any terminal error, so the chat must reach the next model.
+    const { host, conv, ext } = setup(
+      [
+        { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+        { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+      ],
+      { order: ["anthropic/claude-sonnet-4", "openai-codex/gpt-5.1-codex"], auto: true },
+    );
+    const signal = conv.failRun(
+      "anthropic",
+      "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+      "t1",
+    );
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([{ provider: "openai-codex", modelId: "gpt-5.1-codex" }]);
+    const line = conv.lines.at(-1)!;
+    expect(line.kind).toBe(MODEL_SWITCH_LINE_KIND);
+    expect(line.data).toMatchObject({ why: "error", to: "openai-codex/gpt-5.1-codex" });
+    expect(line.text).toContain("a provider error");
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+  });
+
+  it("falls through to the row's next account when one refuses the configure", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    // The model's row has two accounts; the first one cannot be configured.
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      {
+        base: "openai-codex",
+        order: ["openai-codex", "openai-codex-2"],
+        auto: true,
+        accounts: [{ id: "openai-codex" }, { id: "openai-codex-2" }],
+      },
+    ];
+    let refused = 0;
+    const configure = conv.configure.bind(conv);
+    conv.configure = async (change: { model: { provider: string; modelId: string } }) => {
+      if (change.model.provider === "openai-codex") {
+        refused += 1;
+        throw new Error("no auth for this account");
+      }
+      await configure(change);
+    };
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(refused).toBe(1);
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex-2", modelId: "gpt-5.1-codex" });
+    expect(conv.lines.at(-1)!.data).toMatchObject({ toProvider: "openai-codex-2" });
+  });
+
+  it("an exact row id wins over parsing: a row called custom-x-2 is its own row", async () => {
+    const { host, conv, ext } = setup(
+      [
+        { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+        { base: "custom-x", order: ["custom-x"], auto: true, accounts: [{ id: "custom-x" }] },
+        { base: "custom-x-2", order: ["custom-x-2"], auto: true, accounts: [{ id: "custom-x-2" }] },
+      ],
+      { order: ["anthropic/claude-sonnet-4", "custom-x-2/custom-large"], auto: true },
+    );
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "custom-x-2", modelId: "custom-large" }]);
+    expect(conv.lines.at(-1)!.data).toMatchObject({ to: "custom-x-2/custom-large", toProvider: "custom-x-2" });
+  });
+
+  it("honours an entry spelled with an account id, and says the model as the person wrote it", async () => {
+    const { host, conv, ext } = setup(ROWS, {
+      order: ["anthropic/claude-sonnet-4", "openai-codex-2/gpt-5.1-codex"],
+      auto: true,
+    });
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      {
+        base: "openai-codex",
+        order: ["openai-codex", "openai-codex-2"],
+        auto: true,
+        accounts: [{ id: "openai-codex" }, { id: "openai-codex-2" }],
+      },
+    ];
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "openai-codex-2", modelId: "gpt-5.1-codex" }]);
+    expect(conv.lines.at(-1)!.data).toMatchObject({
+      to: "openai-codex-2/gpt-5.1-codex",
+      toProvider: "openai-codex-2",
+    });
+  });
+
+  it("changes nothing on a host with no modelScope at all (the shape every host had until today)", async () => {
+    const host = new FakeHost();
+    delete (host as unknown as Record<string, unknown>).modelScope;
+    const conv = host.conversation("c1");
+    const ext = createAccountsExtension(host);
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+    const second = conv.failRun("anthropic-2", LIMIT, "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
+    expect(conv.lines.map((line) => line.kind)).toEqual([SWITCH_LINE_KIND, RESTING_LINE_KIND]);
+    expect(conv.lines.at(-1)!.text).toBe("Every anthropic account is resting; stopped. Next one is back in 5h0m0s.");
   });
 });
 

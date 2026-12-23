@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import createAccountsExtension, {
+  MODEL_SWITCH_LINE_KIND,
   recover,
   RESTING_LINE_KIND,
   SWITCH_LINE_KIND,
@@ -46,10 +47,10 @@ afterAll(() => {
   // nothing to tear down
 });
 
-function modelFor(provider: string): any {
+function modelFor(provider: string, id: string = MODEL_ID): any {
   return {
-    id: MODEL_ID,
-    name: MODEL_ID,
+    id,
+    name: id,
     provider,
     api: "anthropic-messages",
     baseUrl: "http://localhost:1",
@@ -89,8 +90,9 @@ function fakeProvider(
   provider: string,
   calls: FakeCall[],
   reply: (callIndex: number) => Reply,
+  modelId: string = MODEL_ID,
 ): any {
-  const model = modelFor(provider);
+  const model = modelFor(provider, modelId);
   let callIndex = 0;
   const stream = (requestModel: any, context: any, options: any) => {
     const index = callIndex++;
@@ -157,6 +159,10 @@ type WorldOptions = {
   groups?: any[];
   now?: () => number;
   restingStore?: Record<string, number>;
+  /** The person's ordered model scope, as the host reads it (absent = off). */
+  modelsOrder?: { order: readonly string[]; auto?: boolean };
+  /** The model id each fake provider serves (default MODEL_ID). */
+  modelIds?: Record<string, string>;
 };
 
 type World = {
@@ -179,7 +185,7 @@ async function openWorld(options: WorldOptions): Promise<World> {
   const calls: FakeCall[] = [];
   const models = piAi.createModels();
   for (const [provider, reply] of Object.entries(options.providers)) {
-    models.setProvider(fakeProvider(provider, calls, reply));
+    models.setProvider(fakeProvider(provider, calls, reply, options.modelIds?.[provider] ?? MODEL_ID));
   }
   const registry = piDurable.createRegistry();
   const storage = options.storage ?? new piDurable.MemoryStorage();
@@ -196,6 +202,7 @@ async function openWorld(options: WorldOptions): Promise<World> {
   let harness: any;
   const host: any = {
     accounts: { groups: () => groups },
+    modelScope: () => options.modelsOrder,
     conversation: async (id: any) => {
       const conversation = await harness.conversation(Number(id), chord.BACKGROUND_CONTEXT);
       if (!conversation) return undefined;
@@ -613,3 +620,72 @@ describe("durable account switching against real pi-durable and a fake provider"
     }
   });
 });
+
+describe("durable model fallback against real pi-durable", () => {
+  const LIMIT = "You've hit your limit · resets 5pm (UTC)";
+  const ROWS = [
+    {
+      base: "anthropic",
+      order: ["anthropic", "anthropic-2"],
+      auto: true,
+      accounts: [{ id: "anthropic" }, { id: "anthropic-2" }],
+    },
+    { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+  ];
+
+  it("goes on with the next model of the person's list, says which model and why, and leaves a new chat on the default", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: () => ({ stopReason: "error", errorMessage: LIMIT }),
+        "anthropic-2": () => ({ stopReason: "error", errorMessage: LIMIT }),
+        "openai-codex": () => ({ stopReason: "stop", text: "hello from the next model" }),
+      },
+      modelIds: { "openai-codex": "gpt-5.1-codex" },
+      groups: ROWS,
+      modelsOrder: { order: ["anthropic/" + MODEL_ID, "openai-codex/gpt-5.1-codex"], auto: true },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.status).toBe("unanswered");
+
+      await world.waitFor(async () => {
+        const entries = await world.entries();
+        return entries.some((entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "stop");
+      });
+
+      const entries = await world.entries();
+      expect(entries.map((entry) => entry.kind)).toEqual([
+        "pi.user",
+        "pi.assistant",
+        SWITCH_LINE_KIND,
+        "pi.assistant",
+        MODEL_SWITCH_LINE_KIND,
+        "pi.assistant",
+      ]);
+      const modelLines = lineEntries(entries, MODEL_SWITCH_LINE_KIND);
+      expect(modelLines).toHaveLength(1);
+      expect(modelLines[0].data).toMatchObject({
+        from: "anthropic/" + MODEL_ID,
+        to: "openai-codex/gpt-5.1-codex",
+        toProvider: "openai-codex",
+        why: "limit",
+      });
+      expect(modelLines[0].data.text).toContain("Switched model from anthropic/" + MODEL_ID + " to openai-codex/gpt-5.1-codex");
+      expect(modelLines[0].model).toBeUndefined();
+      // WHAT THE COMPOSER READS: the conversation's own agent model is the one the run went on with.
+      expect(await world.agentModel()).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+      // And the run really went there: the last request was made for that model.
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic-2", "openai-codex"]);
+      expect(world.calls.at(-1)!.model.id).toBe("gpt-5.1-codex");
+
+      // A new chat is NOT moved: the switch configured this conversation and nothing else.
+      const fresh = await world.harness.createConversation({ ownership: "session" as any }, chord.BACKGROUND_CONTEXT);
+      const freshAgent = await world.harness.snapshot(piDurable.AgentDoc, fresh.id, chord.BACKGROUND_CONTEXT);
+      expect(freshAgent?.model).not.toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+    } finally {
+      await world.close();
+    }
+  });
+});
+
