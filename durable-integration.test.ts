@@ -4,7 +4,12 @@ import { pathToFileURL } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import createAccountsExtension, { recover, RESTING_LINE_KIND, SWITCH_LINE_KIND } from "./durable/index";
+import createAccountsExtension, {
+  recover,
+  RESTING_LINE_KIND,
+  SWITCH_LINE_KIND,
+  UNREACHABLE_LINE_KIND,
+} from "./durable/index";
 
 const require = createRequire(process.cwd() + "/package.json");
 
@@ -419,7 +424,7 @@ describe("durable account switching against real pi-durable and a fake provider"
     // only other account, it is tried once, and the turn ends there.
     for (const errorMessage of [
       "400 invalid_request_error: messages: text content blocks must be non-empty",
-      "fetch failed",
+      "502 Bad Gateway",
     ]) {
       const world = await openWorld({
         providers: {
@@ -441,6 +446,35 @@ describe("durable account switching against real pi-durable and a fake provider"
       } finally {
         await world.close();
       }
+    }
+  });
+
+  it("does not switch, does not rest and says so when the provider cannot be reached", async () => {
+    // The relay's own reachability sentence (pc-tenant #5118), behind pi's status
+    // prefix. A dead endpoint is nobody's account: no rest, no switch, one line.
+    const world = await openWorld({
+      providers: {
+        anthropic: () => ({
+          stopReason: "error",
+          errorMessage: "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+        }),
+        "anthropic-2": () => ({ stopReason: "stop", text: "should never be asked" }),
+      },
+      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.reason).toBe("model_error");
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const entries = await world.entries();
+      expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
+      expect(lineEntries(entries, UNREACHABLE_LINE_KIND)).toHaveLength(1);
+      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic"]);
+      expect((await world.agentModel())?.provider).toBe("anthropic");
+      expect(world.restingStore).toEqual({});
+    } finally {
+      await world.close();
     }
   });
 

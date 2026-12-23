@@ -48,6 +48,7 @@ import {
   DEFAULT_REST_MS,
   accountErrorLabel,
   classifyAccountError,
+  isTransportFailure,
   oneLine,
   restUntilFor,
   type AccountErrorCategory,
@@ -72,6 +73,8 @@ export const NAME = "fallback-accounts";
 export const GENERATION_TASK = "pi.generation";
 export const SWITCH_LINE_KIND = "fallback.account-switch";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
+/** The provider could not be reached: no account is blamed, none is rested. */
+export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
 /** Every account of the row was tried this turn and each one failed. */
 export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
 
@@ -132,6 +135,12 @@ export type ChatLineData =
   | {
       readonly text: string;
       readonly base: string;
+      readonly detail: string;
+      readonly taskId: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
       readonly until?: number;
       readonly accounts: readonly { readonly account: string; readonly until: number }[];
       readonly taskId: string;
@@ -139,7 +148,11 @@ export type ChatLineData =
     };
 
 export type ChatLine = {
-  readonly kind: typeof SWITCH_LINE_KIND | typeof RESTING_LINE_KIND | typeof EXHAUSTED_LINE_KIND;
+  readonly kind:
+    | typeof SWITCH_LINE_KIND
+    | typeof RESTING_LINE_KIND
+    | typeof EXHAUSTED_LINE_KIND
+    | typeof UNREACHABLE_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -340,6 +353,28 @@ async function latestAssistantEntry(conversation: ConversationHost): Promise<Ent
   return undefined;
 }
 
+/**
+ * Whether the conversation has MOVED since the run that failed: it runs on a
+ * model that is not the one which failed, so this failure is history and nothing
+ * here may change where the chat is.
+ *
+ * WHY (measured on pier, 2026-12-23): the run end is observed after the run, and
+ * a person can pick another model in the seconds before the hook acts; the half
+ * then configured the failed row's next account with the failed model OVER the
+ * person's pick (the composer said Mistral, the chat ran DeepSeek again). A
+ * read that fails is "cannot say", never a reason to skip a switch it could make.
+ */
+async function movedSince(conversation: ConversationHost, provider: string, modelId: string): Promise<boolean> {
+  let current: ModelRefLike | undefined;
+  try {
+    current = await conversation.model();
+  } catch {
+    return false;
+  }
+  if (!current || typeof current.provider !== "string" || typeof current.modelId !== "string") return false;
+  return current.provider !== provider || current.modelId !== modelId;
+}
+
 async function clearRestFor(host: AccountsHost, state: CoreState, conversation: ConversationHost, now: number): Promise<void> {
   let model: ModelRefLike | undefined;
   try {
@@ -436,6 +471,16 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // text, so an error it does not name still moves the run to the next account
   // and is told as "a provider error".
   const category = classifyAccountError(errorText);
+  // The failure is the network's when nothing the provider SAID explains it and
+  // the words are one of transport's: an endpoint that could not be opened did
+  // nothing wrong, so no account is blamed for it, none is rested, and moving to
+  // another account of the SAME row would ask the same host again.
+  const transport = category === null && isTransportFailure(errorText);
+  // A person's own pick wins over a stale failure (see movedSince).
+  if (await movedSince(conversation, from, modelId)) {
+    log(host, "fallback-accounts: the chat moved since this run failed — leaving it where it is");
+    return;
+  }
 
   let groups: readonly AccountGroup[] = [];
   try {
@@ -451,6 +496,24 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (group.auto === false) return;
 
   state.handled.add(key);
+
+  if (transport) {
+    // One line, no rest, no configure: the row could not be reached, and asking
+    // another account of it would reach the same host.
+    const text = `Couldn't reach ${group.base}; stopped. No account was switched or rested.`;
+    const line: ChatLine = {
+      kind: UNREACHABLE_LINE_KIND,
+      requestId: `fallback-unreachable:${taskId}`,
+      text,
+      data: { text, base: group.base, detail: oneLine(errorText, 140), taskId },
+    };
+    try {
+      await conversation.line(line);
+    } catch (error) {
+      log(host, `fallback-accounts: unreachable line failed: ${errorTextOf(error)}`);
+    }
+    return;
+  }
 
   // The episode this failure belongs to: the CLI counts an errored turn here,
   // which is what paces the switches (settle.ts) and gives a person the count.
