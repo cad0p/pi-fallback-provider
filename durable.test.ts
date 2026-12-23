@@ -777,9 +777,10 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)).toHaveLength(1);
   });
 
-  it("follows the list from the current model's place, wrapping, and skips the current model", async () => {
-    // The person put the model the chat is ALREADY on second: the walk starts
-    // where the conversation is and goes forward, so it lands on google.
+  it("walks the person's list from the top, skipping the model the chat is already on", async () => {
+    // The CLI's fresh cursor: the list is walked from its first entry, and the
+    // current model is skipped. Here the chat is on second, so the FIRST model
+    // wins — the person's own first choice, not "the one after where I am".
     const { host, conv, ext } = setup(ROWS, {
       order: ["openai-codex/gpt-5.1-codex", "anthropic/claude-sonnet-4", "google/gemini-3-pro"],
       auto: true,
@@ -787,7 +788,119 @@ describe("durable model fallback (the person's ordered model scope)", () => {
 
     await exhaustAnthropic(host, conv, ext);
 
-    expect(conv.configured.at(-1)).toEqual({ provider: "google", modelId: "gemini-3-pro" });
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+  });
+
+  it("moves on after an error no account of the row can fix: one account, the provider unreachable, the next model answers", async () => {
+    // Tonight's case on pier: the provider cannot be reached at all, the error
+    // is one classify names nothing for, and the row holds ONE account. The CLI
+    // moves on after any terminal error, so the chat must reach the next model.
+    const { host, conv, ext } = setup(
+      [
+        { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+        { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+      ],
+      { order: ["anthropic/claude-sonnet-4", "openai-codex/gpt-5.1-codex"], auto: true },
+    );
+    const signal = conv.failRun(
+      "anthropic",
+      "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+      "t1",
+    );
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([{ provider: "openai-codex", modelId: "gpt-5.1-codex" }]);
+    const line = conv.lines.at(-1)!;
+    expect(line.kind).toBe(MODEL_SWITCH_LINE_KIND);
+    expect(line.data).toMatchObject({ why: "error", to: "openai-codex/gpt-5.1-codex" });
+    expect(line.text).toContain("a provider error");
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+  });
+
+  it("falls through to the row's next account when one refuses the configure", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    // The model's row has two accounts; the first one cannot be configured.
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      {
+        base: "openai-codex",
+        order: ["openai-codex", "openai-codex-2"],
+        auto: true,
+        accounts: [{ id: "openai-codex" }, { id: "openai-codex-2" }],
+      },
+    ];
+    let refused = 0;
+    const configure = conv.configure.bind(conv);
+    conv.configure = async (change: { model: { provider: string; modelId: string } }) => {
+      if (change.model.provider === "openai-codex") {
+        refused += 1;
+        throw new Error("no auth for this account");
+      }
+      await configure(change);
+    };
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(refused).toBe(1);
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex-2", modelId: "gpt-5.1-codex" });
+    expect(conv.lines.at(-1)!.data).toMatchObject({ toProvider: "openai-codex-2" });
+  });
+
+  it("an exact row id wins over parsing: a row called custom-x-2 is its own row", async () => {
+    const { host, conv, ext } = setup(
+      [
+        { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+        { base: "custom-x", order: ["custom-x"], auto: true, accounts: [{ id: "custom-x" }] },
+        { base: "custom-x-2", order: ["custom-x-2"], auto: true, accounts: [{ id: "custom-x-2" }] },
+      ],
+      { order: ["anthropic/claude-sonnet-4", "custom-x-2/custom-large"], auto: true },
+    );
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "custom-x-2", modelId: "custom-large" }]);
+    expect(conv.lines.at(-1)!.data).toMatchObject({ to: "custom-x-2/custom-large", toProvider: "custom-x-2" });
+  });
+
+  it("honours an entry spelled with an account id, and says the model as the person wrote it", async () => {
+    const { host, conv, ext } = setup(ROWS, {
+      order: ["anthropic/claude-sonnet-4", "openai-codex-2/gpt-5.1-codex"],
+      auto: true,
+    });
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      {
+        base: "openai-codex",
+        order: ["openai-codex", "openai-codex-2"],
+        auto: true,
+        accounts: [{ id: "openai-codex" }, { id: "openai-codex-2" }],
+      },
+    ];
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "openai-codex-2", modelId: "gpt-5.1-codex" }]);
+    expect(conv.lines.at(-1)!.data).toMatchObject({
+      to: "openai-codex-2/gpt-5.1-codex",
+      toProvider: "openai-codex-2",
+    });
+  });
+
+  it("changes nothing on a host with no modelScope at all (the shape every host had until today)", async () => {
+    const host = new FakeHost();
+    delete (host as unknown as Record<string, unknown>).modelScope;
+    const conv = host.conversation("c1");
+    const ext = createAccountsExtension(host);
+
+    await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));
+    const second = conv.failRun("anthropic-2", LIMIT, "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
+    expect(conv.lines.map((line) => line.kind)).toEqual([SWITCH_LINE_KIND, RESTING_LINE_KIND]);
+    expect(conv.lines.at(-1)!.text).toBe("Every anthropic account is resting; stopped. Next one is back in 5h0m0s.");
   });
 });
 

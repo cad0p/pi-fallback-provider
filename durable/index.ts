@@ -27,10 +27,14 @@
  *  - the failed attempt is never replayed: pi-ai's transformMessages skips
  *    assistant messages whose stopReason is `error`/`aborted`, and this
  *    module injects no user message and edits no context;
- *  - when every account is resting, one clear line says so and nothing is
- *    continued (no loop);
+ *  - when every account is resting — and every model of the person's list is
+ *    spent or resting as well — one clear line says so and nothing is continued
+ *    (no loop);
  *  - the relay never switches: the durable half only reads the account list
- *    and configures the conversation's model + submits a continue.
+ *    (and, when the host supplies one, the person's model list) and configures
+ *    the conversation's model + submits a continue. configure() is the host's
+ *    only way to say "this conversation is on that model now", so a host that
+ *    shows a model label must read what configure() wrote.
  *
  * The host contract (implemented by each harness adapter; nothing shared
  * depends on one host):
@@ -38,6 +42,8 @@
  *   host.accounts.groups() -> AccountGroup[]        (read only)
  *   host.conversation(id)  -> ConversationHost      (committed reads + mutations)
  *   host.resting?.load()/save(map)                  (optional durable rest store)
+ *   host.modelScope?.()    -> ModelScopeLike        (optional: the person's ordered
+ *                                                    model list; off unless auto is true)
  *   host.on?.("run_end", handler)                   (hosts without pi-durable 1.10 onRunEnd)
  *   host.now?.()                                    (clock, default Date.now)
  *   host.log?.(message)
@@ -58,7 +64,6 @@ import {
   createEpisodeState,
   earliestRestEnd,
   formatDuration,
-  indexOfScoped,
   isResting,
   markResting,
   noteError,
@@ -309,14 +314,28 @@ function baseOf(provider: string): string {
   return parseAliasId(provider)?.base ?? provider;
 }
 
+/**
+ * The group a provider id belongs to. AN EXACT ROW ID ALWAYS WINS over parsing
+ * (pc-agentd's naming rule): a row may be called custom-x-2 and hold its own
+ * key, and parsing that id would hand the row to custom-x instead. Then
+ * membership (the id is one of a row's accounts), then the parsed base.
+ */
 function findGroup(groups: readonly AccountGroup[], provider: string): AccountGroup | undefined {
   const base = baseOf(provider);
+  for (const group of groups) if (group.base === provider) return group;
   for (const group of groups) {
-    if (group.base === provider || group.base === base) return group;
     if (group.order.includes(provider)) return group;
     if ((group.accounts ?? []).some((account) => account.id === provider)) return group;
   }
+  for (const group of groups) if (group.base === base) return group;
   return undefined;
+}
+
+/** The ROW an account id belongs to: the row's own name when the id is exactly a
+ * row, else the group's base it is an account of (the same order of
+ * preference as {@link findGroup}), else the id as it came. */
+function rowOf(groups: readonly AccountGroup[], provider: string): string {
+  return findGroup(groups, provider)?.base ?? baseOf(provider);
 }
 
 function orderOf(group: AccountGroup): string[] {
@@ -399,30 +418,46 @@ function modelScopeOf(order: readonly string[]): ScopedModelLike[] {
 /** The models this turn has already run with, keyed "row/model-id": the journal's
  * own record, so a restart reads the same list and no model is tried twice in a
  * turn. The account is the carrier; the model is what the walk is about. */
-function modelsTriedOf(attempts: ReadonlyArray<{ account: string; model: string }>): Set<string> {
+function modelsTriedOf(
+  attempts: ReadonlyArray<{ account: string; model: string }>,
+  groups: readonly AccountGroup[],
+): Set<string> {
   const tried = new Set<string>();
   for (const attempt of attempts) {
     if (attempt.account === "" || attempt.model === "") continue;
-    tried.add(`${baseOf(attempt.account)}/${attempt.model}`);
+    tried.add(`${rowOf(groups, attempt.account)}/${attempt.model}`);
   }
   return tried;
 }
 
-/** One model of the person's list, with the ACCOUNT of its row that would serve
- * it: a model is only a candidate while one of its accounts can be served. */
-type ModelCandidate = { readonly row: string; readonly id: string; readonly account: string };
+/** One model of the person's list, with the ACCOUNTS of its row that could serve
+ * it (the person's order, servable ones first): a model is only a candidate
+ * while one of its accounts is awake, and a refused configure falls through to
+ * the next one instead of dropping the whole model. `to` is the entry as the
+ * person spelled it, which is what the chat line shows. */
+type ModelCandidate = {
+  readonly row: string;
+  readonly id: string;
+  readonly to: string;
+  readonly accounts: readonly string[];
+};
 
 /**
- * The models to go on with, in the person's order, from where the conversation
- * is: the SAME walk the CLI runs (policy.ts buildModelOrder/indexOfScoped — the
- * scope is walked from the current model's place, wrapping, and the current
- * model is skipped), minus every model whose row has no account awake right now.
+ * The models to go on with, in the person's order, minus every model whose row
+ * has no account awake right now.
  *
- * A model's row is its provider: every account of that row is resting (the row
- * is used up) or the person's list knows no account for it, and the model is not
- * a candidate — the walk moves on instead of configuring a provider nothing can
- * serve. The account chosen for a candidate is the person's own order's first
- * awake one, servable ones first (the same preference the account walk makes).
+ * THE WALK IS THE CLI'S OWN FUNCTION (policy.ts `buildModelOrder`) at the cursor a
+ * FRESH session has: the person's list from the top, wrapping, the current model
+ * skipped. That is the honest stateless reading of an ordered scope — the durable
+ * half has no cursor to carry between runs — and it means the person's first
+ * choice is always tried first, whatever model the chat happened to be on.
+ *
+ * A model's row is its provider: when every account of that row is resting (the
+ * row is used up) or the person's list carries no account for it at all, the
+ * model is not a candidate — the walk moves on instead of configuring a provider
+ * nothing can serve. The accounts offered for a candidate are that row's own
+ * order, servable ones first (the account walk's preference), with the account a
+ * `<row>-<n>`-spelled entry names first: a person who wrote the account meant it.
  */
 function modelCandidates(options: {
   scope: readonly ScopedModelLike[];
@@ -432,18 +467,33 @@ function modelCandidates(options: {
   resting: RestingUntil;
   now: number;
 }): ModelCandidate[] {
-  const cursor = indexOfScoped(options.scope, options.row, options.model);
-  const walk = buildModelOrder(options.scope, options.row, options.model, cursor < 0 ? 0 : cursor);
+  const walk = buildModelOrder(options.scope, options.row, options.model, 0);
+  const awake = (group: AccountGroup): string[] =>
+    orderOf(group).filter((id) => !isResting(options.resting, id, options.now));
   const out: ModelCandidate[] = [];
+  const seen = new Set<string>();
   for (const entry of walk) {
     const group = findGroup(options.groups, entry.provider);
     if (!group) continue;
-    const accounts = orderOf(group);
+    // Two entries that resolve to the same row and model are one model.
+    const key = `${group.base}/${entry.id}`;
+    if (seen.has(key)) continue;
+    // The model the conversation is already on is never a candidate (belt to
+    // buildModelOrder's braces: an entry may spell it with an account id).
+    if (group.base === options.row && entry.id === options.model) continue;
+    const available = awake(group);
+    if (available.length === 0) continue;
+    seen.add(key);
     const servable = servableOf(group);
-    const awake = accounts.filter((id) => !isResting(options.resting, id, options.now));
-    if (awake.length === 0) continue;
-    const preferred = awake.filter((id) => servable.includes(id));
-    out.push({ row: group.base, id: entry.id, account: (preferred.length > 0 ? preferred : awake)[0]! });
+    const preferred = available.filter((id) => servable.includes(id));
+    const ordered = preferred.length > 0 ? preferred : available;
+    const named = group.base !== entry.provider && ordered.includes(entry.provider) ? entry.provider : undefined;
+    out.push({
+      row: group.base,
+      id: entry.id,
+      to: `${entry.provider}/${entry.id}`,
+      accounts: named === undefined ? ordered : [named, ...ordered.filter((id) => id !== named)],
+    });
   }
   return out;
 }
@@ -459,7 +509,13 @@ function modelCandidates(options: {
  * turn (the journal is the record), and a model whose accounts all rest is
  * skipped rather than waited for. When nothing can be taken, the caller keeps
  * its own answer (the all-resting line).
+ *
+ * The outcome says which of the three it was: the run moved to another model,
+ * the list had nothing this turn could take, or there is no list at all — and
+ * only the last one is today's behaviour, with the caller's own words.
  */
+export type ModelWalkOutcome = "switched" | "none" | "absent";
+
 async function switchModel(options: {
   host: AccountsHost;
   state: CoreState;
@@ -473,21 +529,24 @@ async function switchModel(options: {
   detail: string;
   taskId: string;
   now: number;
-  logPrefix?: string;
-}): Promise<boolean> {
+  /** A delay to use instead of the episode's (an account pass that already
+   * waited this run end gives the model walk no second wait). */
+  delay?: FallbackDelayPolicy;
+}): Promise<ModelWalkOutcome> {
   const { host, state, conversation } = options;
-  if (typeof host.modelScope !== "function") return false;
+  if (typeof host.modelScope !== "function") return "absent";
   let models: ModelScopeLike | undefined;
   try {
     models = await host.modelScope();
   } catch (error) {
     log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
-    return false;
+    return "absent";
   }
-  if (!models || models.auto !== true || !Array.isArray(models.order)) return false;
+  if (!models || models.auto !== true || !Array.isArray(models.order)) return "absent";
   const scope = modelScopeOf(models.order);
-  if (scope.length === 0) return false;
-  const row = baseOf(options.from);
+  if (scope.length === 0) return "absent";
+  const row = rowOf(options.groups, options.from);
+  const fromModel = `${row}/${options.modelId}`;
   const candidates = modelCandidates({
     scope,
     row,
@@ -496,11 +555,10 @@ async function switchModel(options: {
     resting: options.resting,
     now: options.now,
   });
-  if (candidates.length === 0) return false;
+  if (candidates.length === 0) return "none";
 
-  const fromModel = `${row}/${options.modelId}`;
   const why = options.category ? accountErrorLabel(options.category) : "a provider error";
-  const tried = modelsTriedOf(options.attempts);
+  const tried = modelsTriedOf(options.attempts, options.groups);
   tried.add(fromModel);
   const result = await runSettleSwitch<ModelCandidate>({
     candidates,
@@ -508,18 +566,24 @@ async function switchModel(options: {
     idOf: (candidate) => `${candidate.row}/${candidate.id}`,
     tried,
     episode: state.episode,
-    delay: state.delay,
+    delay: options.delay ?? state.delay,
     cycleLength: Math.max(scope.length, 1),
     debug: (message) => log(host, `fallback-accounts: ${message}`),
     switchTo: async (candidate) => {
-      try {
-        await conversation.configure({ model: { provider: candidate.account, modelId: candidate.id } });
-      } catch (error) {
-        log(host, `fallback-accounts: configure ${candidate.row}/${candidate.id} failed: ${errorTextOf(error)}`);
-        return false;
+      // An account that refuses the configure does not drop the model: the
+      // next awake account of the same row is tried before the walk moves on.
+      let account: string | undefined;
+      for (const candidateAccount of candidate.accounts) {
+        try {
+          await conversation.configure({ model: { provider: candidateAccount, modelId: candidate.id } });
+          account = candidateAccount;
+          break;
+        } catch (error) {
+          log(host, `fallback-accounts: configure ${candidateAccount} for ${candidate.row}/${candidate.id} failed: ${errorTextOf(error)}`);
+        }
       }
-      const toModel = `${candidate.row}/${candidate.id}`;
-      const text = `Switched model from ${fromModel} to ${toModel} on account ${candidate.account} because ${why}${options.detail === "" ? "" : `: ${options.detail}`}`;
+      if (account === undefined) return false;
+      const text = `Switched model from ${fromModel} to ${candidate.to} on account ${account} because ${why}${options.detail === "" ? "" : `: ${options.detail}`}`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
         requestId: `fallback-model-line:${options.taskId}`,
@@ -527,8 +591,8 @@ async function switchModel(options: {
         data: {
           text,
           from: fromModel,
-          to: toModel,
-          toProvider: candidate.account,
+          to: candidate.to,
+          toProvider: account,
           why: options.category ?? "error",
           detail: options.detail,
           taskId: options.taskId,
@@ -542,7 +606,7 @@ async function switchModel(options: {
       try {
         const status = await conversation.continue(`fallback-continue:${options.taskId}`);
         if (status === "busy") {
-          log(host, `fallback-accounts: continue for the model switch was busy; the next run uses ${toModel}`);
+          log(host, `fallback-accounts: continue for the model switch was busy; the next run uses ${candidate.to}`);
         }
       } catch (error) {
         log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
@@ -550,7 +614,8 @@ async function switchModel(options: {
       return true;
     },
   });
-  return result.outcome === "switched";
+  if (result.outcome === "switched") return "switched";
+  return "none";
 }
 
 async function latestAssistantEntry(conversation: ConversationHost): Promise<EntryLike | undefined> {
@@ -716,6 +781,31 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   ];
   const detail = oneLine(errorText, 140);
 
+  // THE PERSON'S MODEL LIST IS THE NEXT STEP (never the first): it is walked
+  // only when this row's account walk has nowhere left to go — no account awake
+  // or left to try, or every account of the row tried and failed — with the
+  // same policy walk, the same pacing and the same one-continue discipline.
+  //
+  // IT IS WALKED FOR AN UNCLASSIFIED ERROR TOO (a 502, a provider that cannot
+  // be reached): the CLI moves on after any terminal error, and an error that no
+  // account of this row can fix is exactly the case where another provider can.
+  const walkModel = (skipDelay = false): Promise<ModelWalkOutcome> =>
+    switchModel({
+      host,
+      state,
+      conversation: conversation!,
+      groups,
+      resting,
+      attempts,
+      from,
+      modelId,
+      category,
+      detail,
+      taskId,
+      now,
+      ...(skipDelay ? { delay: { baseMs: 0, maxMs: 0 } } : {}),
+    });
+
   // Every account of the row has been tried this turn and each one failed: ONE
   // closing line names them and why, and nothing is continued. This is the
   // unclassified case (a bad request, a context overflow): the error is not a
@@ -725,6 +815,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // classifyAccountError answers null (never undefined) when nothing names the
   // error, so this is the null test: an unclassified repeat ends the turn.
   if (category === null && order.length > 0 && order.every((id) => tried.has(id))) {
+    if ((await walkModel()) === "switched") return;
     const reasons = [...attempts];
     if (!reasons.some((attempt) => attempt.account === from)) reasons.push({ account: from, model: modelId, reason: errorText });
     const named = order.map((id) => ({
@@ -748,27 +839,9 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return;
   }
 
-  // THE PERSON'S MODEL LIST IS THE NEXT STEP (never the first): it is walked
-  // only when this row's account walk has nowhere left to go, with the same
-  // policy walk, the same pacing and the same one-continue discipline.
-  const walkModel = (): Promise<boolean> =>
-    switchModel({
-      host,
-      state,
-      conversation: conversation!,
-      groups,
-      resting,
-      attempts,
-      from,
-      modelId,
-      category,
-      detail,
-      taskId,
-      now,
-    });
-
   if (candidates.length === 0) {
-    if (await walkModel()) return;
+    const modelWalk = await walkModel();
+    if (modelWalk === "switched") return;
     const nextAt = earliestRestEnd(order, resting, now) ?? earliestRestEnd(group.order, resting, now);
     const accounts: Array<{ account: string; until: number }> = [];
     for (const account of order) {
@@ -779,7 +852,10 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       accounts.push({ account: from, until: resting[from] });
     }
     const back = nextAt !== undefined && nextAt > now ? ` Next one is back in ${formatDuration(nextAt - now)}.` : "";
-    const text = `Every ${group.base} account is resting; stopped.${back}`;
+    // A person who wrote a model list is told when that list could not help
+    // either; a slice with no list keeps the sentence it always had.
+    const spent = modelWalk === "none" ? " Nothing in your model list could be taken either." : "";
+    const text = `Every ${group.base} account is resting; stopped.${back}${spent}`;
     const line: ChatLine = {
       kind: RESTING_LINE_KIND,
       requestId: `fallback-resting:${taskId}`,
@@ -849,8 +925,9 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (result.outcome === "switched") return;
   if (result.outcome === "none") {
     // Every account of the row that could be configured refused or was already
-    // tried: the person's model list is what is left.
-    if (await walkModel()) return;
+    // tried: the person's model list is what is left. The account pass already
+    // waited its turn, so the model walk does not wait again.
+    if ((await walkModel(true)) === "switched") return;
     // Nothing could be configured: forget the mark so a later event may retry,
     // and say nothing — the person still has the failed turn's own error.
     state.handled.delete(key);

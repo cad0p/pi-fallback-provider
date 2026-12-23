@@ -429,19 +429,26 @@ one clear `fallback.accounts-resting` line and continues nothing, so it never
 loops. A successful run clears its account's rest.
 
 **Going on with the next model.** When the account walk of the current model's
-provider has nowhere left to go — every account of that row is resting, tried,
-or there is only the one — the half walks the person's ordered model scope, if
-the host supplies one (`host.modelScope()`): the same walk the CLI runs
-(`policy.ts` `buildModelOrder`/`indexOfScoped`, from the current model's place,
-wrapping, the current model skipped, each model at most once per turn), with the
-same pacing, and it skips any model whose own row has no account awake. It then
-configures the conversation on that model, on the first awake account of that
-model's row in the person's order, writes one `fallback.model-switch` line
-naming both models and the reason, and submits the same one continue. The list
-is OFF unless it says `auto: true`: a cross-model move changes who receives the
-conversation, so it never happens on its own. The switch configures that one
-conversation and nothing else, so a new chat still starts on the default once
-the first model's accounts are back.
+provider has nowhere left to go — every account of that row is resting or tried,
+there is only the one, or every account of it failed this turn — the half walks
+the person's ordered model scope, if the host supplies one
+(`host.modelScope()`): `policy.ts` `buildModelOrder` at the cursor a fresh session
+has (the list from its first entry, wrapping, the current model skipped, each
+model at most once per turn), with the same pacing. It runs for an error
+`classify` names nothing for too — a provider that cannot be reached is exactly
+the case another provider may answer — and it skips any model whose own row has
+no account awake (every one of them resting, or no account of that row in the
+person's list at all). It then configures the conversation on that model, on the
+first awake account of that model's row in the person's order (falling through
+to the next one if a configure is refused), writes one `fallback.model-switch`
+line naming both models, the account and the reason, and submits the same one
+continue. The list is OFF unless it says `auto: true`: a cross-model move changes
+who receives the conversation, so it never happens on its own. The switch
+configures that one conversation and nothing else, so a new chat still starts on
+the default once the first model's accounts are back. Turning automatic
+switching off for a provider (`auto: false` on its account group) also stops the
+model walk for a conversation on that provider: "do not move my chat" is one
+answer, not two.
 
 The failed attempt is never replayed: pi-ai's `transformMessages` skips
 assistant messages whose `stopReason` is `error`/`aborted`, and the durable
@@ -452,7 +459,7 @@ prior thinking is simply not replayed.
 
 Restart safety: the continue and the chat line use deterministic request ids
 (`fallback-continue:<taskId>`, `fallback-line:<taskId>`,
-`fallback-resting:<taskId>`), and a host calls `recover(host, conversationIds)`
+`fallback-model-line:<taskId>`, `fallback-resting:<taskId>`), and a host calls `recover(host, conversationIds)`
 on start. A crash before the hook ran resumes the switch; a restart after it
 ran finds the conversation busy or the request id already present and neither
 doubles the continue nor the line.
