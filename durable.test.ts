@@ -261,9 +261,9 @@ describe("durable account switching", () => {
     expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
   });
 
-  it("switches on a terminal error classify does not name, and says it as a provider error", async () => {
-    // Main's ruling 2026-12-22/2026-12-22: WHETHER to switch is the shared rule
-    // (any error pi settled on, the CLI's behaviour); classify only says why.
+  it("switches on a terminal error classify does not name, and rests nothing", async () => {
+    // Main's ruling 2026-12-22: WHETHER to switch is the shared rule (any error
+    // pi settled on, the CLI's behaviour); classify only says why.
     const { host, conv, ext } = setup();
     const signal = conv.failRun("anthropic", "400 Bad Request: unsupported tool schema", "t1");
 
@@ -275,8 +275,10 @@ describe("durable account switching", () => {
     expect(line.data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
     expect(line.text).toContain("a provider error");
     expect(line.text).not.toContain("limit reached");
-    // Nothing named a reset time, so the failed account rests the plain default.
-    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
+    // A bad request repeats on every account, so the CLI switches away from it
+    // and rests NOTHING (boundary.ts has always said so). The half follows the
+    // CLI: no hour-long rest for a failure no account can fix.
+    expect(host.restingStore["anthropic"]).toBeUndefined();
   });
 
   it("tries each account once per turn: a repeated error ends with one line naming each reason", async () => {
@@ -300,6 +302,33 @@ describe("durable account switching", () => {
     await fire(host, ext, conv.failRun("anthropic-2", "400 Bad Request: bad tools", "t3"));
     expect(conv.configured).toHaveLength(1);
     expect(conv.lines.filter((line) => line.kind === EXHAUSTED_LINE_KIND)).toHaveLength(1);
+  });
+
+  it("closes the turn when every account was tried, even if the last failure is a limit", async () => {
+    // The dead end a reviewer found on 2026-12-23: the first account answers a
+    // bad request (which rests NOTHING, the CLI's rule), the second reaches its
+    // limit (which rests it), and the turn ended in silence — no line, no
+    // continue, and the walking stopped with nothing said. The one-round limit
+    // owns the closing line whatever the last failure was, unless every account
+    // of the row is resting: then the reset time is the thing a person needs.
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "400 Bad Request: bad tools", "t1"));
+    await fire(host, ext, conv.failRun("anthropic-2", "You've hit your limit · resets 5pm (UTC)", "t2"));
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toHaveLength(1);
+    // Exactly two lines: t1's switch and t2's closing one. A second resting line
+    // standing in for the closing line would still pass a last-line assertion.
+    expect(conv.lines).toHaveLength(2);
+    expect(conv.lines.filter((line) => line.kind === EXHAUSTED_LINE_KIND)).toHaveLength(1);
+    const closing = conv.lines.at(-1)!;
+    expect(closing.kind).toBe(EXHAUSTED_LINE_KIND);
+    expect(closing.text).toContain("Every anthropic account failed this turn");
+    expect(closing.text).toContain("400 Bad Request: bad tools");
+    expect(closing.text).toContain("resets 5pm (UTC)");
+    // The limit still rests its own account: the person's order is not guessed at.
+    expect(host.restingStore["anthropic-2"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(host.restingStore["anthropic"]).toBeUndefined();
   });
 
   it("waits for pi's own retries: a run that answers does not switch", async () => {
@@ -390,7 +419,40 @@ describe("durable account switching", () => {
     expect(conv.lines).toHaveLength(1);
     expect(conv.lines[0].data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
     expect(conv.lines[0].text).toContain("a provider error");
-    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
+    // No reset time, no reason another account can fix: rested NOWHERE. The CLI
+    // rests an account only for a reason another account can fix, so a bad
+    // request, a context overflow, a 5xx or an unreachable host leaves the
+    // person's order untouched and the next turn starts on the account the
+    // switch left the conversation on.
+    expect(host.restingStore["anthropic"]).toBeUndefined();
+  });
+
+  // THE PLACEMENT IS THE CLI'S TOO (owner rule 5, 2026-12-22): a bare 429 names
+  // no time, so it is no machine-wide fact. It rests nothing in the host's store
+  // and only this process remembers it — which is what stops two accounts that
+  // both answer "429 Too Many Requests" from switching back and forth.
+  it("a bare rate limit rests in this process only, and writes no shared rest", async () => {
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "429 Too Many Requests", "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(host.restingStore["anthropic"]).toBeUndefined();
+
+    // The second account answers the same bare rate limit: both were tried, and
+    // the first one's minute in this process is what stops the round trip.
+    await fire(host, ext, conv.failRun("anthropic-2", "429 Too Many Requests", "t2"));
+
+    expect(conv.configured).toHaveLength(1);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+    expect(host.restingStore).toEqual({});
+  });
+
+  it("a 429 that names a reset time is not bare, and rests until exactly then", async () => {
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "429 Too Many Requests, retry after 60", "t1"));
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(host.restingStore["anthropic"]).toBe(NOW + 60_000);
   });
 
   it("leaves automatic switching off when auto is false", async () => {
