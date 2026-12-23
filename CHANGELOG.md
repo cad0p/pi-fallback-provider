@@ -5,7 +5,27 @@ All notable changes to this project will be documented in this file.
 ## [calver-released]
 
 <!-- USER-EDITABLE SECTION START -->
-<!-- Add your curated release notes here. -->
+### The account switching is one piece of code, and how to undo an update
+
+The CLI extension and the durable half that pi-durable, Pi Roam and pc-agentd load
+now answer the same questions in the same place: *whether* to switch
+(`settle.ts`: any error pi settled on, never a person's stop), *what a failure
+means* for the account (`classify.ts`'s `decideFailure`: the reason, whether the
+network is to blame, the rest it earns, and whether moving could teach anything),
+and *how the switches are paced* (`policy.ts`). The CLI's behaviour is the
+reference, not one opinion among several.
+
+**Undoing an update.** His pi installs this package from `@next`, so a normal
+package update picks up a preview. To go back to the release before the shared
+failure decision, which is `0.2.0-20261222.8`:
+
+```sh
+cd ~/.pi/agent/npm && pnpm add @cad0p/pi-fallback-provider@0.2.0-20261222.8
+```
+
+then restart pi. For a slice, the pinned archive is `image/pins.env`'s
+`PC_SLICE_EXT_FALLBACKACCOUNTS_*`: set the four lines back to the release you want
+and rebuild.
 <!-- USER-EDITABLE SECTION END -->
 
 ### 🚀 Features
