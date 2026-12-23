@@ -53,7 +53,6 @@ import { parseAliasId } from "../accounts.ts";
 import {
   accountReason,
   classifyAccountError,
-  isSelfFixable,
   isTransportFailure,
   oneLine,
   restFor,
