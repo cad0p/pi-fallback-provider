@@ -41,6 +41,7 @@ All notable changes to this project will be documented in this file.
 
 - Typecheck index.ts against pi's types (closes #29)
 - Share account naming and fallback policy from framework-free modules (closes #47)
+- One decision for what a failure means, the CLI's, shared by both halves (closes #75)
 
 
 ## [0.2.0] - 2026-09-07
