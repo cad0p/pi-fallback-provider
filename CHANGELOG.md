@@ -2,35 +2,6 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-
-### 🐛 Bug Fixes
-
-- **The chat line says the reason, and the clock the provider named.** The switch sentence
-  ended in `because out of credit` for a quota that said "usage limit reached · resets 5pm (UTC)",
-  and appended the provider's raw error when it had one (`because out of credit: 402:
-  {"type":"insufficient_quota"…}`). The sentence is now composed once, by `classify.ts`'s
-  `accountReason`: "Switched from <account> to <account>: <account> reached its usage limit
-  (resets 17:00 UTC)." — the clock is the one `parseResetAt` reads and the rest uses, never the
-  default hour; a quota that names a reset is told as a usage limit rather than as "out of credit"
-  (which sends a person to a billing page for a window that frees itself); the raw error stays in
-  `data.detail`.
-- **A chat that ran out with automatic switching off said nothing.** `auto: false` returned
-  before any line was written, so the page showed only pi's "The run ended without an answer" —
-  the same words a network outage shows — and nothing said the account was at its limit or that a
-  switch exists at all. The half now writes one `fallback.accounts-auto-off` line
-  ("Stopped: <account> reached its usage limit (resets 17:00 UTC). Automatic switching is off.")
-  with the same `requestId` discipline (`fallback-auto-off:<taskId>`).
-- **Pi Roam: the account switch never ran.** A Roam's composed pi-ai models carry the
-  provider TYPE (`compatible`), never the model provider thing's id, so the durable half
-  read every failure as "the chat moved since this run failed" and switched nothing — and
-  even past that guard, the document's account names had no bridge to the provider ids
-  `configure()` needs. The host may now name the conversation's account
-  (`accounts.accountOf`) and resolve an account to a model (`accounts.modelFor`); the Roam
-  adapter answers from the Pi's kept model providers (name ↔ thing id, read-only), and a
-  move is measured by the MODEL id, which the failed message does carry. Measured in a
-  throwaway sandbox on build 202612210324.
-
 ## [0.2.0] - 2026-09-07
 
 <!-- USER-EDITABLE SECTION START -->
