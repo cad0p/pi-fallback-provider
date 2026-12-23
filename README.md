@@ -456,6 +456,31 @@ one clear `fallback.accounts-resting` line and continues nothing, so it never
 loops. A successful run clears its account's shared rest (a bare rate limit's
 minute in memory is left to expire, as the CLI leaves it).
 
+**The line is one plain sentence, and it names the clock the provider named.**
+The provider's own error text is kept in the entry's `data.detail` (and the
+failed answer above already carries it) and is never appended to the words a
+person reads:
+
+```text
+Switched from anthropic to anthropic-2: anthropic reached its usage limit (resets 17:00 UTC).
+Switched model from anthropic/claude-sonnet-4 to openai/gpt-5.1: anthropic reached its usage limit (resets 17:00 UTC).
+```
+
+The reason is `classify.ts`'s `accountReason`, in the same module as the rest it
+describes, and it follows two rules: the clock is the one the error actually
+named (never the default rest — a sentence must not promise a time the provider
+never said), and a quota that names a reset is told as a **usage limit**, not as
+"out of credit": a window that frees itself at 17:00 is not a bill to pay, so
+`is out of credit` is kept for the credit errors that name no time. A
+signed-out account says so; an error no reason names says `failed (a provider
+error)`.
+
+With automatic switching off for the row (`auto: false`) nothing moves and one
+`fallback.accounts-auto-off` line still says why the run stopped —
+`Stopped: anthropic reached its usage limit (resets 17:00 UTC). Automatic
+switching is off.` Without it a chat that ran out of credit looked exactly like
+one whose network was down.
+
 **Going on with the next model.** When the account walk of the current model's
 provider has nowhere left to go — every account of that row is resting or tried,
 there is only the one, or every account of it failed this turn — the half walks
@@ -516,12 +541,15 @@ type AccountsHost = {
 
 `AccountGroup` is `{ base, order: string[], auto?, accounts?: { id, servable? }[] }`.
 `ChatLine` carries `kind` (`fallback.account-switch`,
-`fallback.model-switch` or `fallback.accounts-resting`), a `requestId`,
+`fallback.model-switch`, `fallback.accounts-resting`,
+`fallback.accounts-exhausted`, `fallback.provider-unreachable` or
+`fallback.accounts-auto-off`), a `requestId`,
 `text`, and `data` (`text`, `from`, `to`, `why`, `detail`, `taskId` for a
 switch; `text`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
 model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
 the account it landed on; `text`, `base`, `accounts`, `taskId`, `detail` for
-the all-resting stop). The host writes the
+the all-resting stop; `text`, `from`, `base`, `why`, `detail`,
+`taskId` when automatic switching is off). The host writes the
 line as a passive entry (no model messages) and never calls a relay: the relay
 only stores and serves accounts; the harness switches.
 

@@ -56,7 +56,7 @@
 
 import { parseAliasId } from "../accounts.ts";
 import {
-  accountErrorLabel,
+  accountReason,
   decideFailure,
   oneLine,
   type AccountErrorCategory,
@@ -90,6 +90,14 @@ export const RESTING_LINE_KIND = "fallback.accounts-resting";
 export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
 /** Every account of the row was tried this turn and each one failed. */
 export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
+/**
+ * The account is at its limit and the person turned automatic switching OFF for
+ * its row: nothing is moved, and one line says why the run stopped. Without it
+ * the chat showed only pi's own "The run ended without an answer", which is the
+ * same page a network outage shows — a person reading it cannot tell that the
+ * account ran out or that a switch exists.
+ */
+export const AUTO_OFF_LINE_KIND = "fallback.accounts-auto-off";
 
 export type ConversationIdLike = string | number;
 
@@ -190,6 +198,15 @@ export type ChatLineData =
       readonly account: string;
       readonly taskId: string;
       readonly detail: string;
+    }
+  | {
+      /** Automatic switching is off: the account that ran out, why, and that nothing moved. */
+      readonly text: string;
+      readonly from: string;
+      readonly base: string;
+      readonly why: AccountErrorCategory | "error";
+      readonly detail: string;
+      readonly taskId: string;
     };
 
 export type ChatLine = {
@@ -198,7 +215,8 @@ export type ChatLine = {
     | typeof MODEL_SWITCH_LINE_KIND
     | typeof RESTING_LINE_KIND
     | typeof EXHAUSTED_LINE_KIND
-    | typeof UNREACHABLE_LINE_KIND;
+    | typeof UNREACHABLE_LINE_KIND
+    | typeof AUTO_OFF_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -613,7 +631,6 @@ async function switchModel(options: {
   });
   if (candidates.length === 0) return "none";
 
-  const why = options.category ? accountErrorLabel(options.category) : "a provider error";
   const tried = modelsTriedOf(options.attempts, options.groups);
   tried.add(fromModel);
   const result = await runSettleSwitch<ModelCandidate>({
@@ -646,7 +663,12 @@ async function switchModel(options: {
         }
       }
       if (account === undefined) return false;
-      const text = `Switched model from ${fromModel} to ${candidate.to} on account ${account} because ${why}${options.detail === "" ? "" : `: ${options.detail}`}`;
+      // The same rule as the account line: one plain sentence, the raw answer in `detail`.
+      const text = `Switched model from ${fromModel} to ${candidate.to}: ${options.from} ${accountReason(
+        options.category,
+        options.detail,
+        options.now,
+      )}.`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
         requestId: `fallback-model-line:${options.taskId}`,
@@ -893,7 +915,6 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (groups.length === 0) return;
   const group = findGroup(groups, from);
   if (!group) return;
-  if (group.auto === false) return;
 
   // WHETHER to switch is settle.ts's rule (isTerminalError), never this one's:
   // an error classify does not name still moves the run to the next account and
@@ -908,6 +929,34 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     endpoints: { failed: baseOf(from), candidates: orderOf(group).map(baseOf) },
   });
   const category = verdict.category;
+  // The provider's own words, one line and cut. Every line this half writes
+  // carries them in data.detail and never in text: the sentence a person reads
+  // is a sentence (the sandbox measured "because out of credit: 402: ...", the
+  // words that say what happened, buried in a JSON body).
+  const detail = oneLine(errorText, 140);
+
+  // AUTOMATIC SWITCHING IS OFF FOR THIS ROW (2026-12-23). Nothing moves, and
+  // the person is still TOLD: pi's own "The run ended without an answer" is what
+  // an outage shows too, so a chat that stays silent here cannot be told from a
+  // network failure, and nothing on the page says a second account exists. One
+  // passive line says the reason and that switching is off — the same sentence
+  // every host draws, and never a word in the model's context.
+  if (group.auto === false) {
+    state.handled.add(key);
+    const text = `Stopped: ${from} ${accountReason(category, errorText, now)}. Automatic switching is off.`;
+    const line: ChatLine = {
+      kind: AUTO_OFF_LINE_KIND,
+      requestId: `fallback-auto-off:${taskId}`,
+      text,
+      data: { text, from, base: group.base, why: category ?? "error", detail, taskId },
+    };
+    try {
+      await conversation.line(line);
+    } catch (error) {
+      log(host, `fallback-accounts: auto-off line failed: ${errorTextOf(error)}`);
+    }
+    return;
+  }
 
   // A TRANSPORT FAILURE A MOVE CANNOT HELP (owner ruling 2026-12-23): every
   // account of this row is behind the endpoint that did not answer — a slice's
@@ -938,7 +987,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       from,
       modelId,
       category,
-      detail: oneLine(errorText, 140),
+      detail,
       taskId,
       now,
       skipFailedRow: true,
@@ -949,7 +998,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       kind: UNREACHABLE_LINE_KIND,
       requestId: `fallback-unreachable:${taskId}`,
       text: unreachable,
-      data: { text: unreachable, base: group.base, account: from, taskId, detail: oneLine(errorText, 140) },
+      data: { text: unreachable, base: group.base, account: from, taskId, detail },
     };
     try {
       await conversation.line(line);
@@ -1010,7 +1059,6 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     ...eligible.filter((id) => servable.includes(id)),
     ...eligible.filter((id) => !servable.includes(id)),
   ];
-  const detail = oneLine(errorText, 140);
 
   // THE PERSON'S MODEL LIST IS THE NEXT STEP (never the first): it is walked
   // only when this row's account walk has nowhere left to go — no account awake
@@ -1113,7 +1161,6 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // the same "try each candidate, skip the ones that refuse" walk the CLI runs.
   // What stays here is what a switch IS for a slice: configure the account, say
   // so in one passive line, and submit one idempotent continue.
-  const why = category ? accountErrorLabel(category) : "a provider error";
   const result = await runSettleSwitch<string>({
     candidates,
     label: (id) => id,
@@ -1135,7 +1182,13 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
         log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
         return false;
       }
-      const text = `Switched account from ${from} to ${next} because ${why}${detail === "" ? "" : `: ${detail}`}`;
+      // ONE PLAIN SENTENCE, AND THE RAW ANSWER KEPT BESIDE IT (2026-12-23). The
+      // provider's own error text was appended here, so a person read
+      // "because out of credit: 402: {"type":"insufficient_quota",…}" — the
+      // words that say what happened, buried in a JSON body. It stays in
+      // `data.detail` (a host may show it, the failed answer above already
+      // carries it); the sentence a person reads is the sentence.
+      const text = `Switched from ${from} to ${next}: ${from} ${accountReason(category, errorText, now)}.`;
       const line: ChatLine = {
         kind: SWITCH_LINE_KIND,
         requestId: `fallback-line:${taskId}`,

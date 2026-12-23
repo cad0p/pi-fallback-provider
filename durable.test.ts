@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import createAccountsExtension, {
+  AUTO_OFF_LINE_KIND,
   EXHAUSTED_LINE_KIND,
   MODEL_SWITCH_LINE_KIND,
   NAME,
@@ -257,8 +258,11 @@ describe("durable account switching", () => {
     expect(line.requestId).toBe("fallback-line:t1");
     expect(line.text).toContain("anthropic");
     expect(line.text).toContain("anthropic-2");
-    expect(line.text).toContain("limit reached");
+    expect(line.text).toContain("reached its usage limit");
     expect(line.text).not.toContain("\n");
+    // One plain sentence: the provider's own error text is kept in `detail`, never
+    // appended to the words a person reads.
+    expect(line.text).not.toContain("resets 5pm");
     expect(line.data).toMatchObject({ from: "anthropic", to: "anthropic-2", why: "limit", taskId: "t1" });
     expect(host.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
     expect(host.relayCalls).toBe(0);
@@ -283,7 +287,7 @@ describe("durable account switching", () => {
     const line = conv.lines[0];
     expect(line.data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
     expect(line.text).toContain("a provider error");
-    expect(line.text).not.toContain("limit reached");
+    expect(line.text).not.toContain("usage limit");
     // A bad request repeats on every account, so the CLI switches away from it
     // and rests NOTHING (boundary.ts has always said so). The half follows the
     // CLI: no hour-long rest for a failure no account can fix.
@@ -387,7 +391,7 @@ describe("durable account switching", () => {
   });
 
   it.each([
-    ["limit", "Rate limit reached: 429 Too Many Requests", "limit reached"],
+    ["limit", "Rate limit reached: 429 Too Many Requests", "reached its usage limit"],
     ["credit", "Your credit balance is too low to access the Anthropic API", "out of credit"],
     ["signed-out", "401 Unauthorized: invalid x-api-key", "signed out"],
   ])("switches for %s errors with the right chat line", async (why, error, label) => {
@@ -472,7 +476,7 @@ describe("durable account switching", () => {
     expect(host.restingStore["anthropic"]).toBe(NOW + 60_000);
   });
 
-  it("leaves automatic switching off when auto is false", async () => {
+  it("leaves automatic switching off when auto is false, and says so in one line", async () => {
     const { host, conv, ext } = setup([
       { base: "anthropic", order: ["anthropic", "anthropic-2"], auto: false, accounts: [{ id: "anthropic" }, { id: "anthropic-2" }] },
     ]);
@@ -480,9 +484,30 @@ describe("durable account switching", () => {
 
     await fire(host, ext, signal);
 
+    // Nothing moves: no model is configured, nothing is continued, nothing rests.
     expect(conv.configured).toEqual([]);
     expect(conv.continues).toEqual([]);
-    expect(conv.lines).toEqual([]);
+    expect(host.restingStore["anthropic"]).toBeUndefined();
+    // The person is still told: pi's own "The run ended without an answer" is
+    // what an outage shows too, so one passive line names the reason and the
+    // switch that is off.
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].kind).toBe(AUTO_OFF_LINE_KIND);
+    expect(conv.lines[0].requestId).toBe("fallback-auto-off:t1");
+    expect(conv.lines[0].text).toBe("Stopped: anthropic reached its usage limit. Automatic switching is off.");
+    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", base: "anthropic", why: "limit", taskId: "t1" });
+  });
+
+  it("writes the auto-off line once for one failed run", async () => {
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic", "anthropic-2"], auto: false, accounts: [{ id: "anthropic" }, { id: "anthropic-2" }] },
+    ]);
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+
+    await fire(host, ext, signal);
+    await fire(host, ext, signal);
+
+    expect(conv.lines).toHaveLength(1);
   });
 
   it("does nothing when the failed provider has no account group", async () => {
@@ -764,7 +789,7 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(line.kind).toBe(MODEL_SWITCH_LINE_KIND);
     expect(line.requestId).toBe("fallback-model-line:t2");
     expect(line.text).toContain("from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex");
-    expect(line.text).toContain("limit reached");
+    expect(line.text).toContain("reached its usage limit");
     expect(line.text).not.toContain("\n");
     expect(line.data).toMatchObject({
       from: "anthropic/claude-sonnet-4",

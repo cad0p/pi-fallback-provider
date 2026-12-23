@@ -6,6 +6,7 @@ import {
   MAX_REST_MS,
   SIGNED_OUT_REST_MS,
   accountErrorLabel,
+  accountReason,
   classifyAccountError,
   decideFailure,
   isBareRateLimit,
@@ -197,6 +198,28 @@ describe("classifyAccountError: errors another account cannot fix", () => {
     expect(accountErrorLabel("limit")).toBe("limit reached");
     expect(accountErrorLabel("credit")).toBe("out of credit");
     expect(accountErrorLabel("signed-out")).toBe("signed out");
+  });
+
+  it("says why in a sentence, with the clock the provider named", () => {
+    const now = Date.UTC(2026, 11, 22, 12, 0, 0);
+    // The sandbox's own 402 (and the shape a real quota sends): a window that
+    // frees itself at 17:00 is a usage limit, not a bill to pay.
+    expect(accountReason("credit", "402: {\"type\":\"insufficient_quota\",\"message\":\"usage limit reached · resets 5pm (UTC)\"}", now)).toBe(
+      "reached its usage limit (resets 17:00 UTC)",
+    );
+    expect(accountReason("limit", "You've hit your limit · resets 5pm (UTC)", now)).toBe(
+      "reached its usage limit (resets 17:00 UTC)",
+    );
+    // A credit error that names NO time is the person's own top-up, and says so.
+    expect(accountReason("credit", "Your credit balance is too low", now)).toBe("is out of credit");
+    // A limit that names no time promises no clock: the default rest is ours, not the provider's.
+    expect(accountReason("limit", "Monthly usage limit reached", now)).toBe("reached its usage limit");
+    expect(accountReason("signed-out", "401 Unauthorized", now)).toBe("is signed out");
+    expect(accountReason(null, "400 Bad Request: bad tools", now)).toBe("failed (a provider error)");
+    // The clock is the rest's own instant, clamped the way a rest is.
+    expect(accountReason("limit", "resets 2027-06-01T00:00:00Z", now)).toBe(
+      "reached its usage limit (resets 2027-03-22 12:00 UTC)",
+    );
   });
 });
 

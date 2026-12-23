@@ -332,7 +332,7 @@ describe("durable account switching against real pi-durable and a fake provider"
         why: "limit",
       });
       expect(switchLines[0].data.text).toContain("from anthropic to anthropic-2");
-      expect(switchLines[0].data.text).toContain("limit reached");
+      expect(switchLines[0].data.text).toContain("reached its usage limit");
       expect(switchLines[0].model).toBeUndefined();
       expect((await world.agentModel())?.provider).toBe("anthropic-2");
       expect(world.calls.map((call) => call.provider)).toEqual(["anthropic", "anthropic-2"]);
