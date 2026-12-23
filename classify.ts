@@ -187,12 +187,16 @@ export function accountReason(
   text: string | null | undefined,
   now: number,
 ): string {
+  // THE PROVIDER'S OWN TIME, NEVER OUR CLAMP: the cap below bounds how long THIS
+  // half pauses, and printing the capped value as the provider's reset would put
+  // a clock on the account that its own provider never named (found by the
+  // maintainer's review, 2026-12-23: a monthly quota clamped to MAX_REST_MS read
+  // "resets 12:00 UTC", which was ours, not its).
   const parsed = parseResetAt(text, now);
-  const until = parsed === undefined ? undefined : Math.min(parsed, now + MAX_REST_MS);
-  const clock = until === undefined ? "" : ` (resets ${clockOf(until, now)})`;
+  const clock = parsed === undefined ? "" : ` (resets ${clockOf(parsed, now)})`;
   if (category === "signed-out") return "is signed out";
   if (category === "limit") return `reached its usage limit${clock}`;
-  if (category === "credit") return until === undefined ? "is out of credit" : `reached its usage limit${clock}`;
+  if (category === "credit") return parsed === undefined ? "is out of credit" : `reached its usage limit${clock}`;
   return "failed (a provider error)";
 }
 
@@ -362,8 +366,10 @@ export function restFor(text: string | null | undefined, category: AccountErrorC
   const why: RestWhy = category ?? "error";
   const parsed = parseResetAt(text, now);
   if (parsed !== undefined) {
-    const reset = Math.min(parsed, now + MAX_REST_MS);
-    return { until: reset, why, reset };
+    // `until` is OURS (capped, and ending early is always allowed); `reset` is the
+    // provider's, kept whole so the one sentence that may print a clock prints ITS
+    // time and not the cap (maintainer review, 2026-12-23).
+    return { until: Math.min(parsed, now + MAX_REST_MS), why, reset: parsed };
   }
   const pause = why === "signed-out" ? SIGNED_OUT_REST_MS : why === "credit" ? CREDIT_REST_MS : DEFAULT_REST_MS;
   return { until: Math.min(now + pause, now + MAX_REST_MS), why };

@@ -1092,7 +1092,12 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     // `recorded` is false for a rest an older store wrote as a bare time: that
     // is said as a reason nobody recorded, never guessed as a limit.
     const causes: Array<{ account: string; until: number; why: RestWhy; reset?: number; recorded: boolean }> = [];
-    for (const account of [...order, ...group.order]) {
+    // `from` LAST, ALWAYS: it is the account whose failure ended this run, and a
+    // row whose order was edited (or whose account is only in the file's list) must
+    // not lose the one account the person is looking at (maintainer review,
+    // 2026-12-23). Last, so the sentence keeps the person's own order and the
+    // failed account is APPENDED only when that order does not carry it.
+    for (const account of [...order, ...group.order, from]) {
       if (causes.some((entry) => entry.account === account)) continue;
       const entry = restEntry(resting, account);
       if (entry === undefined || entry.until <= now) continue;
@@ -1111,10 +1116,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
           : `${entry.account} is resting, and this piercloud did not record why`,
       )
       .join("; ");
-    const advice = causes.some((entry) => isSelfFixable(entry.why))
-      ? " Add credit with the provider, or add another account."
-      : "";
-    const nextAt = causes.reduce<number | undefined>((at, entry) => (at === undefined || entry.until < at ? entry.until : at), undefined);
+    // THE ADVICE IS THE ACT THAT ENDS THE CAUSE, and only for the causes a person
+    // can (a top-up, a sign-in): "add credit" over a signed-out account sends them
+    // to a page that will not help (maintainer review, 2026-12-23).
+    const needsCredit = causes.some((entry) => entry.why === "credit");
+    const needsSignIn = causes.some((entry) => entry.why === "signed-out");
+    const advice = [
+      needsCredit ? " Add credit with the provider, or add another account." : "",
+      needsSignIn ? " Sign in again, or add another account." : "",
+    ].join("");
     // A person who wrote a model list is told when that list could not help
     // either; a slice with no list keeps the sentence it always had.
     const spent = modelWalk === "none" ? " Nothing in your model list could be taken either." : "";
@@ -1132,7 +1142,10 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       data: {
         text,
         base: group.base,
-        ...(nextAt === undefined ? {} : { until: nextAt }),
+        // NO TOP-LEVEL `until`: it carried THIS half's pause, and a host that drew
+        // it said "the first one is back at 06:19" about an account nobody had
+        // topped up. The provider's own clock travels per account, as `reset`, and
+        // only when it named one (maintainer review, 2026-12-23).
         accounts,
         taskId,
         detail,

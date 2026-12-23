@@ -218,10 +218,17 @@ describe("classifyAccountError: errors another account cannot fix", () => {
     expect(accountReason("limit", "Monthly usage limit reached", now)).toBe("reached its usage limit");
     expect(accountReason("signed-out", "401 Unauthorized", now)).toBe("is signed out");
     expect(accountReason(null, "400 Bad Request: bad tools", now)).toBe("failed (a provider error)");
-    // The clock is the rest's own instant, clamped the way a rest is.
+    // THE CLOCK IS THE PROVIDER'S, UNCAPPED (maintainer review, 2026-12-23): the
+    // MAX_REST_MS clamp bounds how long THIS half pauses, and printing the capped
+    // instant as the account's own reset put a time on it that its provider never
+    // named. A monthly quota therefore reads the day it really says.
     expect(accountReason("limit", "resets 2027-06-01T00:00:00Z", now)).toBe(
-      "reached its usage limit (resets 2027-03-22 12:00 UTC)",
+      "reached its usage limit (resets 2027-06-01 00:00 UTC)",
     );
+    // The PAUSE is still capped: our own rest never outlasts MAX_REST_MS, and the
+    // provider's instant is carried whole beside it.
+    expect(restUntilFor("resets 2027-06-01T00:00:00Z", "limit", now)).toBe(now + MAX_REST_MS);
+    expect(restFor("resets 2027-06-01T00:00:00Z", "limit", now).reset).toBe(Date.UTC(2027, 5, 1, 0, 0, 0));
   });
 });
 
