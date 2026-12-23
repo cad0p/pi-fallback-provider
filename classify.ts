@@ -23,6 +23,19 @@ export type AccountErrorCategory = "limit" | "credit" | "signed-out";
 /** Rest when the error text names no reset time (limit / out of credit). */
 export const DEFAULT_REST_MS = 60 * 60 * 1000;
 
+/**
+ * Rest for an account that is OUT OF CREDIT, which is the one reason no clock
+ * can end: somebody has to add credit.
+ *
+ * FIVE MINUTES, NOT AN HOUR (owner, 2026-12-23; measured on pier: two Claude
+ * API keys answered 400 "Your credit balance is too low", and Settings showed
+ * "At its limit until 06:25" — our own hour-long pause, shown as a fact about
+ * the account). An hour of not trying is an hour during which the person's own
+ * top-up cannot be used; five minutes costs at most one refused request per
+ * five minutes, and "Use it anyway" still clears it at once.
+ */
+export const CREDIT_REST_MS = 5 * 60 * 1000;
+
 /** Rest for a signed-out account: only the person can fix it. */
 export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
 
@@ -129,12 +142,23 @@ export function accountErrorLabel(category: AccountErrorCategory): string {
   return "limit reached";
 }
 
-/** An epoch as the clock a person reads beside a reset: "17:00 UTC". */
-function clockOf(at: number): string {
+/** An epoch as the clock a person reads beside a reset: "17:00 UTC" for today,
+ * "2027-03-22 12:00 UTC" for any other day. A bare clock for a rest that ends
+ * tomorrow is the same half-truth as an invented time: it reads as "in an hour"
+ * whatever the day (a monthly quota clamped to MAX_REST_MS printed "resets
+ * 12:00 UTC" and nothing said which 12:00). */
+function clockOf(at: number, now: number = Date.now()): string {
   const date = new Date(at);
   const hours = String(date.getUTCHours()).padStart(2, "0");
   const minutes = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${hours}:${minutes} UTC`;
+  const today = new Date(now);
+  const sameDay =
+    date.getUTCFullYear() === today.getUTCFullYear() &&
+    date.getUTCMonth() === today.getUTCMonth() &&
+    date.getUTCDate() === today.getUTCDate();
+  if (sameDay) return `${hours}:${minutes} UTC`;
+  const day = date.toISOString().slice(0, 10);
+  return `${day} ${hours}:${minutes} UTC`;
 }
 
 /**
@@ -165,7 +189,7 @@ export function accountReason(
 ): string {
   const parsed = parseResetAt(text, now);
   const until = parsed === undefined ? undefined : Math.min(parsed, now + MAX_REST_MS);
-  const clock = until === undefined ? "" : ` (resets ${clockOf(until)})`;
+  const clock = until === undefined ? "" : ` (resets ${clockOf(until, now)})`;
   if (category === "signed-out") return "is signed out";
   if (category === "limit") return `reached its usage limit${clock}`;
   if (category === "credit") return until === undefined ? "is out of credit" : `reached its usage limit${clock}`;
@@ -309,12 +333,79 @@ export function parseResetAt(text: string | null | undefined, now: number): numb
  * every session on the machine — beyond a quarter. */
 export const MAX_REST_MS = 90 * 24 * 60 * 60 * 1000;
 
+/** Why an account rests: the categories, plus the plain "error" of a failure
+ * nothing names (which still rests, so a repeated error cannot pull the run
+ * back to the same account on the next turn). */
+export type RestWhy = AccountErrorCategory | "error";
+
+/**
+ * One account's rest, as it is STORED and as a panel or a chat line reads it:
+ *
+ *   until   epoch ms this machine will not try the account again (our pause);
+ *   why     the reason, which decides the words;
+ *   reset   epoch ms the PROVIDER named, and ABSENT when it named none — the
+ *           only clock a sentence may print as a fact about the account.
+ *
+ * The two times are different facts and must never be merged (measured on pier
+ * 2026-12-23: an hour of our own pause was shown as "At its limit until 06:25",
+ * a promise nobody made). `until` is ours; `reset` is the provider's.
+ */
+export type Rest = { readonly until: number; readonly why: RestWhy; readonly reset?: number };
+
+/**
+ * The rest one failed attempt earns. `reset` is set only when the provider
+ * named a usable time; otherwise the pause is by reason, and out of credit
+ * earns the short one because a top-up is the person's own act
+ * ({@link CREDIT_REST_MS}).
+ */
+export function restFor(text: string | null | undefined, category: AccountErrorCategory | null, now: number): Rest {
+  const why: RestWhy = category ?? "error";
+  const parsed = parseResetAt(text, now);
+  if (parsed !== undefined) {
+    const reset = Math.min(parsed, now + MAX_REST_MS);
+    return { until: reset, why, reset };
+  }
+  const pause = why === "signed-out" ? SIGNED_OUT_REST_MS : why === "credit" ? CREDIT_REST_MS : DEFAULT_REST_MS;
+  return { until: Math.min(now + pause, now + MAX_REST_MS), why };
+}
+
 /** Epoch ms an account that failed with `category` rests until, never more than
  * MAX_REST_MS from `now` (clamped here, and again when the rest is stored). */
 export function restUntilFor(text: string | null | undefined, category: AccountErrorCategory, now: number): number {
-  const parsed = parseResetAt(text, now);
-  const until = parsed !== undefined ? parsed : now + (category === "signed-out" ? SIGNED_OUT_REST_MS : DEFAULT_REST_MS);
-  return Math.min(until, now + MAX_REST_MS);
+  return restFor(text, category, now).until;
+}
+
+/**
+ * What a RESTING account says, and a clock ONLY when the provider named one:
+ *
+ *   "is out of credit"
+ *   "is at its limit until 17:00 UTC"
+ *   "is at its limit, and the provider named no reset time"
+ *   "is signed out"
+ *   "failed (a provider error)"
+ *
+ * This is the same table {@link accountReason} reads (a quota that NAMES a
+ * reset is a usage limit, not a bill; a credit error that names none is a bill,
+ * not a window), applied to a STORED rest: after a restart there is no error
+ * text left to re-read, so the reason and the provider's clock have to travel
+ * with the rest. ONE vocabulary, two renderers: {@link accountReason} composes
+ * a switch line ("reached its usage limit (resets 17:00 UTC)"), this composes
+ * the words a resting account is described by, which is what a panel and a
+ * resting line show.
+ */
+export function restingWords(rest: Rest, now: number): string {
+  if (rest.why === "signed-out") return "is signed out";
+  if (rest.why === "error") return "failed (a provider error)";
+  const clock = rest.reset === undefined ? "" : ` until ${clockOf(rest.reset, now)}`;
+  if (rest.why === "credit" && rest.reset === undefined) return "is out of credit";
+  if (clock === "") return "is at its limit, and the provider named no reset time";
+  return `is at its limit${clock}`;
+}
+
+/** Whether a reason is one only the person can end (a top-up, a new sign-in),
+ * which is what makes the sentence carry advice instead of a time. */
+export function isSelfFixable(why: RestWhy): why is "credit" | "signed-out" {
+  return why === "credit" || why === "signed-out";
 }
 
 /**

@@ -170,8 +170,11 @@ describe("a host whose providers are things (Pi Roam)", () => {
     expect(line.data).toMatchObject({ from: "fake", to: "fake-2", why: "credit" });
     expect(line.text).toContain("fake-2");
     expect(line.text).not.toContain(IDS["fake-2"]!);
-    // The failed account rests, so the next failure of this turn is not asked of it.
-    expect(host.restingStore.fake).toBeGreaterThan(NOW);
+    // The failed account rests, so the next failure of this turn is not asked of
+    // it — and the rest carries its reason, because a chat line and a panel have
+    // to say WHY without the error text (2026-12-23).
+    expect(host.restingStore.fake).toMatchObject({ why: "credit" });
+    expect((host.restingStore.fake as unknown as { until: number }).until).toBeGreaterThan(NOW);
   });
 
   it("leaves the chat alone when the person picked another model after the failure", async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CREDIT_REST_MS,
   DEFAULT_REST_MS,
   MAX_REST_MS,
   SIGNED_OUT_REST_MS,
@@ -8,10 +9,13 @@ import {
   accountReason,
   classifyAccountError,
   isBareRateLimit,
+  isSelfFixable,
   isTransportFailure,
   oneLine,
   parseResetAt,
+  restFor,
   restUntilFor,
+  restingWords,
 } from "./classify";
 
 describe("a rest is bounded, and a bare rate limit rests nothing", () => {
@@ -221,6 +225,52 @@ describe("classifyAccountError: errors another account cannot fix", () => {
   });
 });
 
+describe("a rest remembers why, and the provider's clock only when it named one", () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0, 0);
+
+  it("an account out of credit says so, with no time, and rests five minutes", () => {
+    // The measured sentence (pier, 2026-12-23): Pier's two Claude API keys
+    // answered 400 "Your credit balance is too low to access the Anthropic API",
+    // and every surface showed "At its limit until 06:25" instead.
+    const rest = restFor("400 invalid_request_error: Your credit balance is too low to access the Anthropic API", "credit", now);
+    expect(rest).toEqual({ until: now + CREDIT_REST_MS, why: "credit" });
+    expect(rest.reset).toBeUndefined();
+    expect(restingWords(rest, now)).toBe("is out of credit");
+    expect(isSelfFixable("credit")).toBe(true);
+  });
+
+  it("a rate limit keeps the clock the provider named", () => {
+    const rest = restFor("You've hit your limit · resets 5pm (UTC)", "limit", now);
+    expect(rest).toEqual({ until: Date.UTC(2026, 11, 22, 17, 0, 0), why: "limit", reset: Date.UTC(2026, 11, 22, 17, 0, 0) });
+    expect(restingWords(rest, now)).toBe("is at its limit until 17:00 UTC");
+  });
+
+  it("a limit that names no time invents none", () => {
+    const rest = restFor("Monthly usage limit reached", "limit", now);
+    expect(rest.reset).toBeUndefined();
+    expect(rest.until).toBe(now + DEFAULT_REST_MS);
+    expect(restingWords(rest, now)).toBe("is at its limit, and the provider named no reset time");
+  });
+
+  it("a credit answer that DOES name a reset is a window, not a bill", () => {
+    const rest = restFor("402 usage limit reached · resets 5pm (UTC)", "credit", now);
+    expect(restingWords(rest, now)).toBe("is at its limit until 17:00 UTC");
+  });
+
+  it("a clock on another day says which day", () => {
+    const rest = restFor("resets 2026-12-25T09:00:00Z", "limit", now);
+    expect(restingWords(rest, now)).toBe("is at its limit until 2026-12-25 09:00 UTC");
+  });
+
+  it("signed out and an unnamed failure say their own words", () => {
+    expect(restingWords(restFor("401 Unauthorized", "signed-out", now), now)).toBe("is signed out");
+    expect(isSelfFixable("signed-out")).toBe(true);
+    expect(restingWords(restFor("400 Bad Request: bad tools", null, now), now)).toBe("failed (a provider error)");
+    expect(isSelfFixable("error")).toBe(false);
+    expect(isSelfFixable("limit")).toBe(false);
+  });
+});
+
 describe("reset time parsing", () => {
   const now = Date.UTC(2026, 11, 22, 12, 0, 0); // 2026-12-22T12:00:00Z
 
@@ -276,7 +326,9 @@ describe("reset time parsing", () => {
   it("rests until the parsed reset, else a default by reason", () => {
     expect(restUntilFor("You've hit your limit · resets 5pm (UTC)", "limit", now)).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
     expect(restUntilFor("quota exceeded", "limit", now)).toBe(now + DEFAULT_REST_MS);
-    expect(restUntilFor("credit balance is too low", "credit", now)).toBe(now + DEFAULT_REST_MS);
+    // Out of credit is not waited out for an hour: a top-up is the person's own
+    // act, and an hour of not trying cannot be used by it (pier, 2026-12-23).
+    expect(restUntilFor("credit balance is too low", "credit", now)).toBe(now + CREDIT_REST_MS);
     expect(restUntilFor("sign-in expired", "signed-out", now)).toBe(now + SIGNED_OUT_REST_MS);
     expect(restUntilFor("resets in 0s", "limit", now)).toBe(now + DEFAULT_REST_MS);
   });

@@ -6,6 +6,25 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- **A rest says WHY it happened, and a clock only when the provider named one.** Measured on a
+  slice on 2026-12-23: two Claude API keys answered `400 invalid_request_error: Your credit balance
+  is too low to access the Anthropic API`, and the chat said "Every anthropic account is resting;
+  stopped. Next one is back in 5h0m0s" while the panel said "At its limit until 06:25" — our own
+  hour of pause, printed as a promise about the account, plus advice ("add an account") for a
+  failure only a top-up can fix. The rest a failed attempt earns is now a `Rest`
+  ({until, why, reset}) instead of a bare epoch: `why` is the reason, `reset` exists ONLY when
+  `parseResetAt` read a time out of the provider's own words, and `until` is our pause. An
+  out-of-credit account rests {@link CREDIT_REST_MS} five minutes instead of an hour — an hour of
+  not trying is an hour a top-up cannot be used in — and the rest store accepts both shapes, so a
+  store written before this change still rests (its entries are said as "resting, and this
+  piercloud did not record why", never guessed as a limit). `restingWords` composes what a
+  resting account says — "is out of credit", "is at its limit until 17:00 UTC", "is at its limit,
+  and the provider named no reset time", "is signed out" — and the all-resting line names each
+  account's own cause, adds "Add credit with the provider, or add another account" when one is out
+  of credit or signed out, and prints no clock unless a provider did.
+- **A clock on another day says which day.** `clockOf` printed "12:00 UTC" for a rest clamped to
+  90 days out, which reads as "in an hour" whatever the day; it now prints the date too when the
+  instant is not on today's UTC day.
 - **The chat line says the reason, and the clock the provider named.** The switch sentence
   ended in `because out of credit` for a quota that said "usage limit reached · resets 5pm (UTC)",
   and appended the provider's raw error when it had one (`because out of credit: 402:

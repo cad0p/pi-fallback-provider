@@ -51,20 +51,21 @@
 
 import { parseAliasId } from "../accounts.ts";
 import {
-  DEFAULT_REST_MS,
   accountReason,
   classifyAccountError,
+  isSelfFixable,
   isTransportFailure,
   oneLine,
-  restUntilFor,
+  restFor,
+  restingWords,
   type AccountErrorCategory,
+  type RestWhy,
 } from "../classify.ts";
 import {
   buildDelayPolicy,
   buildModelOrder,
   createEpisodeState,
-  earliestRestEnd,
-  formatDuration,
+  restEntry,
   isResting,
   markResting,
   noteError,
@@ -73,6 +74,7 @@ import {
   resetEpisode,
   type EpisodeState,
   type FallbackDelayPolicy,
+  type RestingStored,
   type RestingUntil,
   type ScopedModelLike,
 } from "../policy.ts";
@@ -314,7 +316,7 @@ export type ExtensionLike = {
 
 type CoreState = {
   handled: Set<string>;
-  resting: Record<string, number>;
+  resting: Record<string, RestingStored>;
   /** The consecutive-error episode — the SAME shape the CLI runs: it counts the
    * errors that fed the fallback and the switches this episode made, which is
    * what the inter-attempt delay reads. */
@@ -340,8 +342,8 @@ function errorTextOf(error: unknown): string {
   return String((error as Error)?.message ?? error);
 }
 
-async function loadResting(host: AccountsHost, state: CoreState, now: number): Promise<Record<string, number>> {
-  let map: Record<string, number> = { ...state.resting };
+async function loadResting(host: AccountsHost, state: CoreState, now: number): Promise<Record<string, RestingStored>> {
+  let map: Record<string, RestingStored> = { ...state.resting };
   if (host.resting) {
     try {
       const loaded = await host.resting.load();
@@ -354,7 +356,7 @@ async function loadResting(host: AccountsHost, state: CoreState, now: number): P
   return map;
 }
 
-async function saveResting(host: AccountsHost, state: CoreState, resting: Record<string, number>): Promise<void> {
+async function saveResting(host: AccountsHost, state: CoreState, resting: Record<string, RestingStored>): Promise<void> {
   state.resting = { ...resting };
   if (!host.resting) return;
   try {
@@ -983,8 +985,13 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // reason's own default); one nothing names rests the plain default, so a
   // repeated error cannot pull the run back to the same account on the next
   // turn.
-  const until = category ? restUntilFor(errorText, category, now) : now + DEFAULT_REST_MS;
-  markResting(resting, from, until, now);
+  //
+  // THE REASON AND THE PROVIDER'S OWN CLOCK ARE STORED WITH THE REST
+  // (2026-12-23): a panel, a chat line and this half after a restart all have to
+  // say WHICH reason and WHEN without the error text in hand. `until` is our
+  // pause; `reset` exists only when the provider named a time.
+  const rest = restFor(errorText, category, now);
+  markResting(resting, from, rest.until, now, rest.why, rest.reset);
   await saveResting(host, state, resting);
 
   const order = orderOf(group);
@@ -1076,20 +1083,48 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (candidates.length === 0) {
     const modelWalk = await walkModel();
     if (modelWalk === "switched") return;
-    const nextAt = earliestRestEnd(order, resting, now) ?? earliestRestEnd(group.order, resting, now);
-    const accounts: Array<{ account: string; until: number }> = [];
-    for (const account of order) {
-      const at = resting[account];
-      if (at !== undefined && at > now) accounts.push({ account, until: at });
+    // EVERY ACCOUNT'S OWN REASON, AND A CLOCK ONLY WHERE THE PROVIDER NAMED ONE
+    // (owner, 2026-12-23; pier's two Claude keys answered "Your credit balance is
+    // too low" and the chat said "Next one is back in 46m" — our own pause,
+    // printed as a promise about the account). One sentence names each account
+    // that rests and why; a time appears only beside an account whose provider
+    // said when; and a reason only the person can end carries the advice instead.
+    // `recorded` is false for a rest an older store wrote as a bare time: that
+    // is said as a reason nobody recorded, never guessed as a limit.
+    const causes: Array<{ account: string; until: number; why: RestWhy; reset?: number; recorded: boolean }> = [];
+    for (const account of [...order, ...group.order]) {
+      if (causes.some((entry) => entry.account === account)) continue;
+      const entry = restEntry(resting, account);
+      if (entry === undefined || entry.until <= now) continue;
+      causes.push({
+        account,
+        until: entry.until,
+        why: entry.why ?? "error",
+        recorded: entry.why !== undefined,
+        ...(entry.reset === undefined ? {} : { reset: entry.reset }),
+      });
     }
-    if (resting[from] !== undefined && resting[from] > now && !accounts.some((entry) => entry.account === from)) {
-      accounts.push({ account: from, until: resting[from] });
-    }
-    const back = nextAt !== undefined && nextAt > now ? ` Next one is back in ${formatDuration(nextAt - now)}.` : "";
+    const said = causes
+      .map((entry) =>
+        entry.recorded
+          ? `${entry.account} ${restingWords(entry, now)}`
+          : `${entry.account} is resting, and this piercloud did not record why`,
+      )
+      .join("; ");
+    const advice = causes.some((entry) => isSelfFixable(entry.why))
+      ? " Add credit with the provider, or add another account."
+      : "";
+    const nextAt = causes.reduce<number | undefined>((at, entry) => (at === undefined || entry.until < at ? entry.until : at), undefined);
     // A person who wrote a model list is told when that list could not help
     // either; a slice with no list keeps the sentence it always had.
     const spent = modelWalk === "none" ? " Nothing in your model list could be taken either." : "";
-    const text = `Every ${group.base} account is resting; stopped.${back}${spent}`;
+    const text = `Every ${group.base} account is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
+    const accounts = causes.map((entry) => ({
+      account: entry.account,
+      until: entry.until,
+      ...(entry.recorded ? { why: entry.why } : {}),
+      ...(entry.reset === undefined ? {} : { reset: entry.reset }),
+    }));
     const line: ChatLine = {
       kind: RESTING_LINE_KIND,
       requestId: `fallback-resting:${taskId}`,

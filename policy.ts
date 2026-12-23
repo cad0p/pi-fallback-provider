@@ -19,6 +19,8 @@
  * for sleepAbortable), so a durable host can import this module.
  */
 
+import type { RestWhy } from "./classify.ts";
+
 /** Default inter-attempt backoff base (ms); `0` disables the delay. */
 export const DEFAULT_DELAY_MS = 2_000;
 
@@ -239,16 +241,35 @@ export function indexOfScoped(
 // ---------------------------------------------------------------------------
 
 /**
- * Resting accounts: account id → epoch ms when it comes back. An account is
- * resting while its time is still in the future. Kept as a plain record so a
- * host can store or copy it as JSON.
+ * One account's rest as it is STORED (classify.ts's `Rest`, every field
+ * optional but the time) or as an older store wrote it: a bare epoch ms.
  */
-export type RestingUntil = Readonly<Record<string, number>>;
+export type RestingEntry = { readonly until: number; readonly why?: RestWhy; readonly reset?: number };
+export type RestingStored = number | RestingEntry;
+
+/**
+ * Resting accounts: account id → when it comes back, and why. An account is
+ * resting while its time is still in the future. Kept as a plain record so a
+ * host can store or copy it as JSON, and a bare number is still accepted
+ * because every store written before 2026-12-23 holds one.
+ */
+export type RestingUntil = Readonly<Record<string, RestingStored>>;
+
+/** One account's rest in one shape, or undefined when it does not rest. A bare
+ * number is a rest whose reason nobody recorded (a store written before the
+ * reason traveled with it). */
+export function restEntry(resting: RestingUntil | Record<string, RestingStored> | undefined, account: string): RestingEntry | undefined {
+  const stored = resting?.[account];
+  if (stored === undefined) return undefined;
+  if (typeof stored === "number") return Number.isFinite(stored) ? { until: stored } : undefined;
+  if (stored === null || typeof stored !== "object") return undefined;
+  return Number.isFinite(stored.until) ? stored : undefined;
+}
 
 /** Whether `account` is resting at `now`. */
 export function isResting(resting: RestingUntil | undefined, account: string, now: number): boolean {
-  const until = resting?.[account];
-  return until !== undefined && Number.isFinite(until) && until > now;
+  const entry = restEntry(resting, account);
+  return entry !== undefined && entry.until > now;
 }
 
 /**
@@ -259,26 +280,33 @@ export function isResting(resting: RestingUntil | undefined, account: string, no
  * clearing is `clearResting`'s own job. Returns whether it now rests.
  */
 export function markResting(
-  resting: Record<string, number>,
+  resting: Record<string, RestingStored>,
   account: string,
   until: number,
   now: number,
+  why?: RestWhy,
+  reset?: number,
 ): boolean {
   if (!Number.isFinite(until) || until <= now) return isResting(resting, account, now);
-  const existing = resting[account];
-  resting[account] = existing !== undefined && Number.isFinite(existing) && existing > until ? existing : until;
+  const existing = restEntry(resting, account);
+  // The LATER time survives, and with it ITS OWN reason: the words must describe
+  // the rest that is really in force, never the one that lost.
+  if (existing !== undefined && existing.until > until) return true;
+  const entry: RestingEntry = { until, ...(why === undefined ? {} : { why }), ...(reset === undefined ? {} : { reset }) };
+  resting[account] = why === undefined && reset === undefined ? until : entry;
   return true;
 }
 
 /** Clear one account's rest (a person's pick, a replaced credential, a reset). */
-export function clearResting(resting: Record<string, number>, account: string): void {
+export function clearResting(resting: Record<string, RestingStored>, account: string): void {
   delete resting[account];
 }
 
 /** Drop every rest that has already expired at `now`. */
-export function pruneResting(resting: Record<string, number>, now: number): void {
-  for (const [account, until] of Object.entries(resting)) {
-    if (!Number.isFinite(until) || until <= now) delete resting[account];
+export function pruneResting(resting: Record<string, RestingStored>, now: number): void {
+  for (const account of Object.keys(resting)) {
+    const entry = restEntry(resting, account);
+    if (entry === undefined || entry.until <= now) delete resting[account];
   }
 }
 
@@ -321,9 +349,9 @@ export function earliestRestEnd(
 ): number | undefined {
   let earliest: number | undefined;
   for (const account of order) {
-    const until = resting?.[account];
-    if (until === undefined || !Number.isFinite(until) || until <= now) continue;
-    if (earliest === undefined || until < earliest) earliest = until;
+    const entry = restEntry(resting, account);
+    if (entry === undefined || entry.until <= now) continue;
+    if (earliest === undefined || entry.until < earliest) earliest = entry.until;
   }
   return earliest;
 }

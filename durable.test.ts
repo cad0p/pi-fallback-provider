@@ -22,6 +22,16 @@ import createAccountsExtension, {
 const NOW = Date.UTC(2026, 11, 22, 12, 0, 0);
 const MODEL_ID = "claude-sonnet-4";
 
+/** The time one account rests until, whichever shape the store keeps: a bare
+ * epoch (a store written before the reason traveled with the rest) or the entry
+ * that carries it. */
+function restAt(host: { restingStore: Record<string, unknown> }, account: string): number | undefined {
+  const stored = host.restingStore?.[account];
+  if (typeof stored === "number") return stored;
+  const until = (stored as { until?: unknown } | undefined)?.until;
+  return typeof until === "number" ? until : undefined;
+}
+
 type AssistantLike = {
   role: "assistant";
   provider: string;
@@ -264,7 +274,7 @@ describe("durable account switching", () => {
     // appended to the words a person reads.
     expect(line.text).not.toContain("resets 5pm");
     expect(line.data).toMatchObject({ from: "anthropic", to: "anthropic-2", why: "limit", taskId: "t1" });
-    expect(host.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(restAt(host, "anthropic")).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
     expect(host.relayCalls).toBe(0);
     // The switch line is a passive entry: no model messages, and no user message was injected.
     const lineEntries = conv.entriesList.filter((entry) => entry.kind === SWITCH_LINE_KIND);
@@ -289,7 +299,7 @@ describe("durable account switching", () => {
     expect(line.text).toContain("a provider error");
     expect(line.text).not.toContain("usage limit");
     // Nothing named a reset time, so the failed account rests the plain default.
-    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
+    expect(restAt(host, "anthropic")).toBe(NOW + 60 * 60 * 1000);
   });
 
   it("tries each account once per turn: a repeated error ends with one line naming each reason", async () => {
@@ -362,9 +372,9 @@ describe("durable account switching", () => {
   });
 
   it.each([
-    ["limit", "Rate limit reached: 429 Too Many Requests", "limit reached"],
-    ["credit", "Your credit balance is too low to access the Anthropic API", "out of credit"],
-    ["signed-out", "401 Unauthorized: invalid x-api-key", "signed out"],
+    ["limit", "Rate limit reached: 429 Too Many Requests", "reached its usage limit"],
+    ["credit", "Your credit balance is too low to access the Anthropic API", "is out of credit"],
+    ["signed-out", "401 Unauthorized: invalid x-api-key", "is signed out"],
   ])("switches for %s errors with the right chat line", async (why, error, label) => {
     const { host, conv, ext } = setup();
     const signal = conv.failRun("anthropic", error, "t1");
@@ -406,7 +416,7 @@ describe("durable account switching", () => {
     expect(conv.lines).toHaveLength(1);
     expect(conv.lines[0].data).toMatchObject({ why: "error", from: "anthropic", to: "anthropic-2" });
     expect(conv.lines[0].text).toContain("a provider error");
-    expect(host.restingStore["anthropic"]).toBe(NOW + 60 * 60 * 1000);
+    expect(restAt(host, "anthropic")).toBe(NOW + 60 * 60 * 1000);
   });
 
   it("leaves automatic switching off when auto is false, and says so in one line", async () => {
@@ -488,7 +498,10 @@ describe("durable account switching", () => {
     expect(restingLine.kind).toBe(RESTING_LINE_KIND);
     expect(restingLine.requestId).toBe("fallback-resting:t2");
     expect(restingLine.text).toContain("Every anthropic account is resting");
-    expect(restingLine.text).toContain("5h");
+    // The clock is the provider's own (5pm UTC), said per account, never our
+    // own hour of pause dressed as a reset (2026-12-23).
+    expect(restingLine.text).toContain("anthropic is at its limit until 17:00 UTC");
+    expect(restingLine.text).toContain("anthropic-2 is at its limit until 17:00 UTC");
     expect(restingLine.data).toMatchObject({ base: "anthropic", taskId: "t2" });
     expect(conv.configured).toHaveLength(1);
 
@@ -497,6 +510,67 @@ describe("durable account switching", () => {
     await recover(host, ["c1"]);
     expect(conv.continues).toHaveLength(1);
     expect(conv.lines).toHaveLength(2);
+  });
+
+  it("says out of credit with what to do, and no time at all", async () => {
+    // MEASURED ON PIER, 2026-12-23: both Claude API keys answered 400 "Your
+    // credit balance is too low to access the Anthropic API", and every surface
+    // said "At its limit until 06:25" — our own hour of pause, shown as a fact
+    // about the account, with advice that sent the person to a settings page
+    // instead of to a top-up.
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+    ]);
+
+    await fire(host, ext, conv.failRun("anthropic", "400 invalid_request_error: Your credit balance is too low to access the Anthropic API", "t1"));
+
+    const line = conv.lines[0];
+    expect(line.kind).toBe(RESTING_LINE_KIND);
+    expect(line.text).toBe(
+      "Every anthropic account is resting; stopped. anthropic is out of credit. Add credit with the provider, or add another account.",
+    );
+    // No clock anywhere: nobody named one, and our five minutes is not one.
+    expect(line.text).not.toMatch(/\d{1,2}:\d{2}/);
+    expect(restAt(host, "anthropic")).toBe(NOW + 5 * 60 * 1000);
+    expect(line.data).toMatchObject({ base: "anthropic", accounts: [{ account: "anthropic", why: "credit", until: NOW + 5 * 60 * 1000 }] });
+  });
+
+  it("names each cause when they differ: one out of credit, one at its limit until a time", async () => {
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic", "anthropic-2"], auto: true, accounts: [{ id: "anthropic" }, { id: "anthropic-2" }] },
+    ]);
+    // The first account is out of credit (no time), the second is at a real
+    // limit with the provider's own clock: one sentence, each cause its own.
+    await fire(host, ext, conv.failRun("anthropic", "Your credit balance is too low to access the Anthropic API", "t1"));
+    const second = conv.failRun("anthropic-2", "You've hit your limit · resets 5pm (UTC)", "t2");
+    conv.liveState = { runFailure: { taskId: "t2", reason: "model_error", detail: second.detail } };
+    await fire(host, ext, second);
+
+    const line = conv.lines.at(-1)!;
+    expect(line.kind).toBe(RESTING_LINE_KIND);
+    expect(line.text).toBe(
+      "Every anthropic account is resting; stopped. anthropic is out of credit; anthropic-2 is at its limit until 17:00 UTC. Add credit with the provider, or add another account.",
+    );
+    expect(line.data).toMatchObject({
+      accounts: [
+        { account: "anthropic", why: "credit" },
+        { account: "anthropic-2", why: "limit", reset: Date.UTC(2026, 11, 22, 17, 0, 0) },
+      ],
+    });
+  });
+
+  it("says a limit that named no time as one, with no invented clock", async () => {
+    const { host, conv, ext } = setup([
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+    ]);
+
+    await fire(host, ext, conv.failRun("anthropic", "Monthly usage limit reached", "t1"));
+
+    const line = conv.lines[0];
+    expect(line.text).toBe(
+      "Every anthropic account is resting; stopped. anthropic is at its limit, and the provider named no reset time.",
+    );
+    expect(line.text).not.toMatch(/\d{1,2}:\d{2}/);
   });
 
   it("stops when the only account is resting", async () => {
@@ -610,7 +684,7 @@ describe("durable account switching", () => {
     host.restingStore = { anthropic: NOW + 3600_000, "anthropic-2": NOW + 7200_000 };
     await fire(host, ext, conv.answerRun("anthropic-2", "t9"));
     expect(host.restingStore["anthropic-2"]).toBeUndefined();
-    expect(host.restingStore["anthropic"]).toBe(NOW + 3600_000);
+    expect(restAt(host, "anthropic")).toBe(NOW + 3600_000);
   });
 
   it("keeps the failed attempt out of the model's context and injects no user message", async () => {
@@ -929,7 +1003,9 @@ describe("durable model fallback (the person's ordered model scope)", () => {
 
     expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
     expect(conv.lines.map((line) => line.kind)).toEqual([SWITCH_LINE_KIND, RESTING_LINE_KIND]);
-    expect(conv.lines.at(-1)!.text).toBe("Every anthropic account is resting; stopped. Next one is back in 5h0m0s.");
+    expect(conv.lines.at(-1)!.text).toBe(
+      "Every anthropic account is resting; stopped. anthropic is at its limit until 17:00 UTC; anthropic-2 is at its limit until 17:00 UTC.",
+    );
   });
 });
 
