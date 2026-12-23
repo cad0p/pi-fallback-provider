@@ -1846,6 +1846,43 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(deps.setModel).not.toHaveBeenCalledWith({ provider: "a", id: "m1" });
   });
 
+  it("waits instead of moving when every candidate is the endpoint that did not answer", async () => {
+    // OWNER RULING 2026-12-23: ONE rule, the CLI's — a transport failure earns
+    // ONE move, to learn whether another endpoint answers. Sibling accounts are
+    // the SAME endpoint (one host, two credentials), so the move teaches nothing
+    // and the rule says wait: the run re-issues on this account when the network
+    // is back, instead of burning a hop to the dead host.
+    const sleep = vi.fn(async () => {});
+    const deps = makeDeps({ now: () => NOW, sleep });
+    const ctx = makeContext({
+      branch: [errored("fetch failed", "mistral-2")],
+      model: { provider: "mistral-2", id: "m1" },
+      scopedModels: scoped(["mistral/m1", "mistral-2/m1"]),
+      available: ["mistral/m1", "mistral-2/m1"],
+    });
+
+    const result = await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(deps.setModel).not.toHaveBeenCalled();
+    expect(sleep).toHaveBeenCalled();
+    expect(result?.continue).toBe(true);
+    expect(said(ctx)).toMatch(/offline/i);
+  });
+
+  it("moves once when another candidate reaches a different endpoint", async () => {
+    const deps = makeDeps({ now: () => NOW, sleep: vi.fn(async () => {}) });
+    const ctx = makeContext({
+      branch: [errored("fetch failed", "mistral-2")],
+      model: { provider: "mistral-2", id: "m1" },
+      scopedModels: scoped(["mistral/m1", "openrouter/m1"]),
+      available: ["mistral/m1", "openrouter/m1"],
+    });
+
+    await createBoundaryHandler(deps)(event(), ctx);
+
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "openrouter", id: "m1" });
+  });
+
   it("two accounts that both answer a bare 429 stop after each was tried once", async () => {
     // Owner rule 5 keeps a bare rate limit out of the shared file; without any
     // memory two such accounts switch back and forth forever (owner re-check,

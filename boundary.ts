@@ -601,7 +601,19 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // the same one the durable half makes, so a failure cannot mean one thing
       // here and another on a slice. What stays in this host is WHERE a rest is
       // written: the machine-wide rest files (rests.ts) or this process's memory.
-      const verdict = decideFailure({ text, account, now });
+      // THE ROUTES, so the shared rule can tell a move that teaches something
+      // from one that does not: every account id collapses to the provider host
+      // it reaches (a sibling account is the SAME endpoint), which is the fact
+      // `decideFailure` needs and only this host can supply.
+      const verdict = decideFailure({
+        text,
+        account,
+        now,
+        endpoints: {
+          failed: transportHost(account ?? previous.split("/")[0] ?? "unknown"),
+          candidates: scoped.map((entry) => transportHost(entry.model.provider)),
+        },
+      });
       // A reason another account can fix: a monthly quota, a 402, a sign-in.
       const category = verdict.category;
       // A failure to reach the network at all says nothing about the account.
@@ -617,14 +629,18 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         // (see TransportMemory). The first transport failure of a stretch moves
         // to the next candidate once; the second, with no provider answer in
         // between, is the network and the run waits on its own account.
+        // AND A MOVE IS ONLY WORTH MAKING IF IT TEACHES SOMETHING (owner ruling
+        // 2026-12-23): when every candidate reaches the endpoint that did not
+        // answer — sibling accounts behind one host — there is nothing to learn,
+        // so this is the wait from the start, not after a wasted hop.
         const host = account === undefined ? (previous.split("/")[0] ?? "unknown") : transportHost(account);
         const evidence = transportMemory.noteTransportFailure(host);
-        offline = evidence.offline;
+        offline = evidence.offline || !verdict.anotherEndpoint;
         deps.debug(
           `no answer from ${host} (${evidence.hosts.join(", ")}): ${
             offline
               ? `the network is out — waiting ${String(OFFLINE_WAIT_MS)}ms on ${previous}`
-              : "moving to the next candidate once to find out"
+              : "every candidate reaches the same endpoint — waiting instead of moving"
           }`,
         );
       } else if (text.trim() !== "") {

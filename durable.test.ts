@@ -5,6 +5,7 @@ import createAccountsExtension, {
   NAME,
   RESTING_LINE_KIND,
   SWITCH_LINE_KIND,
+  UNREACHABLE_LINE_KIND,
   handleRunEnd,
   recover,
   type AccountGroup,
@@ -645,6 +646,28 @@ describe("durable account switching", () => {
 
     expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
     expect(conv.entriesList.map((entry) => entry.kind)).toEqual(["pi.user", "pi.assistant", SWITCH_LINE_KIND]);
+  });
+
+  it("holds when the endpoint that did not answer is the one every account is behind", async () => {
+    // OWNER RULING 2026-12-23: a transport failure earns ONE move, to learn
+    // whether another endpoint answers — and a move to the SAME endpoint teaches
+    // nothing. On a slice every account of the row goes through the one relay, so
+    // the rule holds: no rest, no configure, no continue, and one line saying so.
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "502 Couldn't reach anthropic: no answer after 5 seconds.", "t1");
+
+    await fire(host, ext, signal);
+
+    expect(conv.configured).toEqual([]);
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].kind).toBe(UNREACHABLE_LINE_KIND);
+    expect(conv.lines[0].text).toContain("Couldn't reach anthropic");
+    expect(conv.lines[0].text).toContain("nothing was switched");
+    expect(host.restingStore).toEqual({});
+    // A second delivery of the same run end says nothing more.
+    await fire(host, ext, signal);
+    expect(conv.lines).toHaveLength(1);
   });
 
   it("does not continue when configure fails", async () => {

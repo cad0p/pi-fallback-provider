@@ -75,6 +75,8 @@ export const NAME = "fallback-accounts";
 export const GENERATION_TASK = "pi.generation";
 export const SWITCH_LINE_KIND = "fallback.account-switch";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
+/** The endpoint that did not answer, and every candidate of it is behind it. */
+export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
 /** Every account of the row was tried this turn and each one failed. */
 export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
 
@@ -139,10 +141,21 @@ export type ChatLineData =
       readonly accounts: readonly { readonly account: string; readonly until: number }[];
       readonly taskId: string;
       readonly detail: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
+      readonly account: string;
+      readonly taskId: string;
+      readonly detail: string;
     };
 
 export type ChatLine = {
-  readonly kind: typeof SWITCH_LINE_KIND | typeof RESTING_LINE_KIND | typeof EXHAUSTED_LINE_KIND;
+  readonly kind:
+    | typeof SWITCH_LINE_KIND
+    | typeof RESTING_LINE_KIND
+    | typeof EXHAUSTED_LINE_KIND
+    | typeof UNREACHABLE_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -444,13 +457,6 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     signal.detail ||
     live.runFailure.detail ||
     "";
-  // WHETHER to switch is settle.ts's rule (isTerminalError), never this one's:
-  // an error classify does not name still moves the run to the next account and
-  // is told as "a provider error". WHAT it means for the account — the reason,
-  // whether the network is to blame, and the rest it earns — is the CLI's
-  // decision (classify.ts's decideFailure), so the two halves cannot drift.
-  const verdict = decideFailure({ text: errorText, account: from, now });
-  const category = verdict.category;
 
   let groups: readonly AccountGroup[] = [];
   try {
@@ -464,6 +470,42 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   const group = findGroup(groups, from);
   if (!group) return;
   if (group.auto === false) return;
+
+  // WHETHER to switch is settle.ts's rule (isTerminalError), never this one's:
+  // an error classify does not name still moves the run to the next account and
+  // is told as "a provider error". WHAT it means — the reason, whether the
+  // network is to blame, the rest it earns, and whether moving could teach
+  // anything — is the CLI's decision (classify.ts's decideFailure), given this
+  // host's routes, so no surface can drift.
+  const verdict = decideFailure({
+    text: errorText,
+    account: from,
+    now,
+    endpoints: { failed: baseOf(from), candidates: orderOf(group).map(baseOf) },
+  });
+  const category = verdict.category;
+
+  // A TRANSPORT FAILURE A MOVE CANNOT HELP (owner ruling 2026-12-23): every
+  // account of this row is behind the endpoint that did not answer — a slice's
+  // siblings all go through the one relay — so switching would land on the same
+  // dead host. Nothing rests, nothing is configured, nothing is continued, and
+  // the person is told once; the failed attempt is the whole story of the turn.
+  if (verdict.transport && !verdict.anotherEndpoint) {
+    state.handled.add(key);
+    const unreachable = `Couldn't reach ${group.base}: every account of it goes through the endpoint that did not answer, so nothing was switched. The next turn tries again.`;
+    const line: ChatLine = {
+      kind: UNREACHABLE_LINE_KIND,
+      requestId: `fallback-unreachable:${taskId}`,
+      text: unreachable,
+      data: { text: unreachable, base: group.base, account: from, taskId, detail: oneLine(errorText, 140) },
+    };
+    try {
+      await conversation.line(line);
+    } catch (error) {
+      log(host, `fallback-accounts: unreachable line failed: ${errorTextOf(error)}`);
+    }
+    return;
+  }
 
   state.handled.add(key);
 
