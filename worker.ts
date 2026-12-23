@@ -19,11 +19,11 @@ import createAccountsExtension, {
   type ConversationIdLike,
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
-import { ACCOUNTS_FILE, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
+import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
-    return parseAccountsJson(readFileSync(ACCOUNTS_FILE, "utf8"));
+    return parseAccountsJson(readFileSync(accountsFilePath(), "utf8"));
   } catch {
     return [];
   }
@@ -34,7 +34,7 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
  * no model fallback at all, which is every slice until a person asks. */
 function readModels(): ReturnType<typeof parseModelScope> {
   try {
-    return parseModelScope(readFileSync(ACCOUNTS_FILE, "utf8"));
+    return parseModelScope(readFileSync(accountsFilePath(), "utf8"));
   } catch {
     return undefined;
   }

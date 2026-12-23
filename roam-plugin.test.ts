@@ -139,7 +139,7 @@ describe("Pi Roam plugin wrapper", () => {
     expect(worker).toContain("createAccountsExtension");
     expect(worker).toContain("./durable/index.ts");
     expect(worker).toContain("recover(");
-    expect(worker).toContain("ACCOUNTS_FILE");
+    expect(worker).toContain("accountsFilePath");
   });
 
   it("pc.json names the durable half and the archive carries its imports", () => {

@@ -14,6 +14,18 @@ import { readFileSync } from "node:fs";
 
 export const ACCOUNTS_FILE = "/etc/pi/accounts.json";
 
+/**
+ * Where the document is READ from: the slice's own path, unless PC_ACCOUNTS_FILE
+ * names another. The seam exists for the one host that has no root — a throwing
+ * sandbox (`tools/roam-sandbox --accounts`) — so a switch can be exercised
+ * without becoming root on pier. A slice never sets it, and an empty value is no
+ * seam at all.
+ */
+export function accountsFilePath(env: { readonly [name: string]: string | undefined } = process.env): string {
+  const override = typeof env.PC_ACCOUNTS_FILE === "string" ? env.PC_ACCOUNTS_FILE.trim() : "";
+  return override === "" ? ACCOUNTS_FILE : override;
+}
+
 export type PiAccountInfo = { readonly id: string; readonly servable?: boolean };
 export type PiAccountGroup = {
   readonly base: string;
@@ -126,7 +138,7 @@ export function parseModelScope(text: string): PiModelScope | undefined {
 
 /** The model list at path; a file that is absent, unreadable or says nothing
  * about models is no list. Read at each run end, so a change needs no restart. */
-export function readModelScope(path: string = ACCOUNTS_FILE): PiModelScope | undefined {
+export function readModelScope(path: string = accountsFilePath()): PiModelScope | undefined {
   try {
     return parseModelScope(readFileSync(path, "utf8"));
   } catch {
