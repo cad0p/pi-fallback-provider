@@ -19,7 +19,7 @@ import createAccountsExtension, {
   type ConversationIdLike,
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
-import { ACCOUNTS_FILE, parseAccountsJson } from "./shared/pi.ts";
+import { ACCOUNTS_FILE, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
@@ -29,11 +29,23 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
   }
 }
 
+/** The person's ordered model list, from the same document. Read at each call,
+ * so a list written while Roam runs needs no restart; a document with no list is
+ * no model fallback at all, which is every slice until a person asks. */
+function readModels(): ReturnType<typeof parseModelScope> {
+  try {
+    return parseModelScope(readFileSync(ACCOUNTS_FILE, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
 /** The host contract over Durable's harness; reads the current harness at each call. */
 function roamHost(harness: { value: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
   return {
     accounts: { groups: () => readGroups() },
+    modelScope: () => readModels(),
     conversation: async (id: ConversationIdLike): Promise<ConversationHost | undefined> => {
       const open = harness.value;
       if (open === undefined || open === null || open.closing) return undefined;

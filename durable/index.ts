@@ -54,6 +54,7 @@ import {
   DEFAULT_REST_MS,
   accountErrorLabel,
   classifyAccountError,
+  isTransportFailure,
   oneLine,
   restUntilFor,
   type AccountErrorCategory,
@@ -83,6 +84,8 @@ export const SWITCH_LINE_KIND = "fallback.account-switch";
 /** The run moved to another MODEL of the person's ordered list. */
 export const MODEL_SWITCH_LINE_KIND = "fallback.model-switch";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
+/** The provider could not be reached: no account is blamed, none is rested. */
+export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
 /** Every account of the row was tried this turn and each one failed. */
 export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
 
@@ -174,6 +177,12 @@ export type ChatLineData =
   | {
       readonly text: string;
       readonly base: string;
+      readonly detail: string;
+      readonly taskId: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
       readonly until?: number;
       readonly accounts: readonly { readonly account: string; readonly until: number }[];
       readonly taskId: string;
@@ -185,7 +194,8 @@ export type ChatLine = {
     | typeof SWITCH_LINE_KIND
     | typeof MODEL_SWITCH_LINE_KIND
     | typeof RESTING_LINE_KIND
-    | typeof EXHAUSTED_LINE_KIND;
+    | typeof EXHAUSTED_LINE_KIND
+    | typeof UNREACHABLE_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -627,6 +637,28 @@ async function latestAssistantEntry(conversation: ConversationHost): Promise<Ent
   return undefined;
 }
 
+/**
+ * Whether the conversation has MOVED since the run that failed: it runs on a
+ * model that is not the one which failed, so this failure is history and nothing
+ * here may change where the chat is.
+ *
+ * WHY (measured on pier, 2026-12-23): the run end is observed after the run, and
+ * a person can pick another model in the seconds before the hook acts; the half
+ * then configured the failed row's next account with the failed model OVER the
+ * person's pick (the composer said Mistral, the chat ran DeepSeek again). A
+ * read that fails is "cannot say", never a reason to skip a switch it could make.
+ */
+async function movedSince(conversation: ConversationHost, provider: string, modelId: string): Promise<boolean> {
+  let current: ModelRefLike | undefined;
+  try {
+    current = await conversation.model();
+  } catch {
+    return false;
+  }
+  if (!current || typeof current.provider !== "string" || typeof current.modelId !== "string") return false;
+  return current.provider !== provider || current.modelId !== modelId;
+}
+
 async function clearRestFor(host: AccountsHost, state: CoreState, conversation: ConversationHost, now: number): Promise<void> {
   let model: ModelRefLike | undefined;
   try {
@@ -723,6 +755,16 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // text, so an error it does not name still moves the run to the next account
   // and is told as "a provider error".
   const category = classifyAccountError(errorText);
+  // The failure is the network's when nothing the provider SAID explains it and
+  // the words are one of transport's: an endpoint that could not be opened did
+  // nothing wrong, so no account is blamed for it, none is rested, and moving to
+  // another account of the SAME row would ask the same host again.
+  const transport = category === null && isTransportFailure(errorText);
+  // A person's own pick wins over a stale failure (see movedSince).
+  if (await movedSince(conversation, from, modelId)) {
+    log(host, "fallback-accounts: the chat moved since this run failed — leaving it where it is");
+    return;
+  }
 
   let groups: readonly AccountGroup[] = [];
   try {
@@ -738,6 +780,49 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (group.auto === false) return;
 
   state.handled.add(key);
+
+  if (transport) {
+    // NO REST AND NO ACCOUNT SWITCH: the row could not be reached, and asking
+    // another account of it would ask the same host again. The person's model
+    // list is the one thing that can still answer, so it is walked here — and
+    // when it cannot, one line says the row was not reached and nobody is
+    // blamed (a provider that never answered cannot have run out of credit).
+    const restingAt = await loadResting(host, state, now);
+    let attempts: Array<{ account: string; model: string; reason: string }> = [];
+    try {
+      attempts = (await turnAttempts(conversation)).attempts;
+    } catch (error) {
+      log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
+    }
+    const walked = await switchModel({
+      host,
+      state,
+      conversation,
+      groups,
+      resting: restingAt,
+      attempts,
+      from,
+      modelId,
+      category,
+      detail: oneLine(errorText, 140),
+      taskId,
+      now,
+    });
+    if (walked === "switched") return;
+    const text = modelUnreachableText(group.base, walked);
+    const line: ChatLine = {
+      kind: UNREACHABLE_LINE_KIND,
+      requestId: `fallback-unreachable:${taskId}`,
+      text,
+      data: { text, base: group.base, detail: oneLine(errorText, 140), taskId },
+    };
+    try {
+      await conversation.line(line);
+    } catch (error) {
+      log(host, `fallback-accounts: unreachable line failed: ${errorTextOf(error)}`);
+    }
+    return;
+  }
 
   // The episode this failure belongs to: the CLI counts an errored turn here,
   // which is what paces the switches (settle.ts) and gives a person the count.
@@ -933,6 +1018,16 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     state.handled.delete(key);
     log(host, "fallback-accounts: no candidate account could be configured");
   }
+}
+
+/** The words for a provider that could not be reached, with or without a model
+ * list to go on with. */
+function modelUnreachableText(base: string, walked: ModelWalkOutcome): string {
+  const tail =
+    walked === "none"
+      ? " Nothing in your model list could be taken either."
+      : "";
+  return `Couldn't reach ${base}; stopped. No account was switched or rested.${tail}`;
 }
 
 /**

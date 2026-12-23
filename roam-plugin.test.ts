@@ -3,7 +3,51 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { parseAccountsJson } from "./shared/pi";
+import { parseAccountsJson, parseModelScope } from "./shared/pi";
+
+describe("parseModelScope (the person's ordered model list)", () => {
+  it("reads <row>/<model-id> entries and is off unless auto is exactly true", () => {
+    // The document carries the list beside the rows; OFF is the default, because
+    // a cross-model move hands the conversation to another provider.
+    const doc = {
+      rows: { anthropic: { order: ["anthropic"], auto: true, accounts: ["anthropic"] } },
+      models: { order: ["anthropic/claude-opus-5-6", "openai-codex/gpt-5.1-codex"], auto: true },
+    };
+    expect(parseModelScope(JSON.stringify(doc))).toEqual({
+      order: ["anthropic/claude-opus-5-6", "openai-codex/gpt-5.1-codex"],
+      auto: true,
+    });
+    expect(parseModelScope(JSON.stringify({ ...doc, models: { order: doc.models.order } }))).toEqual({
+      order: doc.models.order,
+      auto: false,
+    });
+  });
+
+  it("treats the models key as the document's own setting, never as a row of accounts", () => {
+    // The root-object-as-row-map shape is accepted too, and there "models" sits
+    // next to the rows: read as a row it would invent one provider whose
+    // accounts are called by model ids.
+    const rootShape = {
+      anthropic: { order: ["anthropic"], auto: true, accounts: ["anthropic", "anthropic-2"] },
+      models: { order: ["anthropic/claude-opus-5-6"], auto: true },
+    };
+    const groups = parseAccountsJson(JSON.stringify(rootShape));
+    expect(groups.map((group) => group.base)).toEqual(["anthropic"]);
+    expect(parseModelScope(JSON.stringify(rootShape))).toEqual({ order: ["anthropic/claude-opus-5-6"], auto: true });
+  });
+
+  it("is no list when the document says nothing, and a malformed entry costs that entry", () => {
+    expect(parseModelScope("not json")).toBeUndefined();
+    expect(parseModelScope(JSON.stringify({ rows: {} }))).toBeUndefined();
+    expect(parseModelScope(JSON.stringify({ models: { order: [] } }))).toBeUndefined();
+    expect(parseModelScope(JSON.stringify({ models: { order: ["no-slash", "/no-row", "row/", 7, null] } }))).toBeUndefined();
+    expect(
+      parseModelScope(
+        JSON.stringify({ models: { order: ["anthropic/claude-opus-5-6", "bad", "anthropic/claude-opus-5-6", "openrouter/openrouter/fusion"] } }),
+      ),
+    ).toEqual({ order: ["anthropic/claude-opus-5-6", "openrouter/openrouter/fusion"], auto: false });
+  });
+});
 
 describe("parseAccountsJson", () => {
   it("reads the providers shape with order, auto and servable", () => {
