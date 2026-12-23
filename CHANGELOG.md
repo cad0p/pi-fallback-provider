@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- **The clock a sentence prints is the provider's own, never our cap, and the advice is the act
+  that ends the cause.** The maintainer's review of the rest change found the words still outrunning
+  the facts in four places: a parsed reset was clamped to `MAX_REST_MS` and the CLAMPED instant was
+  printed as the provider's (a monthly quota said "resets 12:00 UTC", which was ours); the all-resting
+  line carried this half's pause as `data.until`, and a host that drew it said "the first one is back
+  at 06:19" about an account nobody had topped up; a signed-out account was told to "add credit"; and
+  an account could vanish from the list when the person's order did not name it. `reset` is now the
+  provider's whole instant beside `until` (the capped pause), the top-level pause is gone from the
+  line, the advice follows each cause, and the failed account is always appended.
+
 - **A rest says WHY it happened, and a clock only when the provider named one.** Measured on a
   slice on 2026-12-23: two Claude API keys answered `400 invalid_request_error: Your credit balance
   is too low to access the Anthropic API`, and the chat said "Every anthropic account is resting;
