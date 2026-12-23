@@ -431,7 +431,7 @@ loops. A successful run clears its account's rest.
 **Going on with the next model.** When the account walk of the current model's
 provider has nowhere left to go — every account of that row is resting, tried,
 or there is only the one — the half walks the person's ordered model scope, if
-the host supplies one (`host.models()`): the same walk the CLI runs
+the host supplies one (`host.modelScope()`): the same walk the CLI runs
 (`policy.ts` `buildModelOrder`/`indexOfScoped`, from the current model's place,
 wrapping, the current model skipped, each model at most once per turn), with the
 same pacing, and it skips any model whose own row has no account awake. It then
@@ -472,7 +472,7 @@ type AccountsHost = {
   };
   resting?: { load(): RestingUntil; save(resting: RestingUntil): void };
   // The person's ordered model scope, read at each run end: ["<row>/<model-id>", ...]
-  models?(): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
+  modelScope?(): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
   on?(event: "run_end", handler: (event: RunEndSignal) => unknown): unknown;
   now?(): number;
   log?(message: string): void;

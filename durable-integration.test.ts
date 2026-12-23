@@ -201,7 +201,7 @@ async function openWorld(options: WorldOptions): Promise<World> {
   let harness: any;
   const host: any = {
     accounts: { groups: () => groups },
-    models: () => options.modelsOrder,
+    modelScope: () => options.modelsOrder,
     conversation: async (id: any) => {
       const conversation = await harness.conversation(Number(id), chord.BACKGROUND_CONTEXT);
       if (!conversation) return undefined;

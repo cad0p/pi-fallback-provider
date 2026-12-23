@@ -109,7 +109,7 @@ export type AccountGroup = {
  * absent, empty or auto:false is the behaviour this half had before models were
  * ever a thing here.
  */
-export type ModelOrderLike = {
+export type ModelScopeLike = {
   readonly order: readonly string[];
   /** Model switching on? Absent or false means off (a cross-model move changes
    * who receives the conversation, so it is never on by itself). */
@@ -215,9 +215,12 @@ export type AccountsHost = {
     load(): RestingUntil | Promise<RestingUntil>;
     save(resting: RestingUntil): Promise<void> | void;
   };
-  /** The person's ordered model scope (see {@link ModelOrderLike}); read at
-   * each call, so a change needs no restart. Absent is no model fallback. */
-  readonly models?: () => ModelOrderLike | undefined | Promise<ModelOrderLike | undefined>;
+  /** The person's ordered model scope (see {@link ModelScopeLike}); read at
+   * each call, so a change needs no restart. Absent is no model fallback.
+   *
+   * Named modelScope, not models: a durable host already has a `models` of its
+   * own (pc-agentd's classifier catalog), and one object cannot be two things. */
+  readonly modelScope?: () => ModelScopeLike | undefined | Promise<ModelScopeLike | undefined>;
   readonly on?: (event: string, handler: (event: RunEndSignal) => unknown) => unknown;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
@@ -473,12 +476,12 @@ async function switchModel(options: {
   logPrefix?: string;
 }): Promise<boolean> {
   const { host, state, conversation } = options;
-  if (typeof host.models !== "function") return false;
-  let models: ModelOrderLike | undefined;
+  if (typeof host.modelScope !== "function") return false;
+  let models: ModelScopeLike | undefined;
   try {
-    models = await host.models();
+    models = await host.modelScope();
   } catch (error) {
-    log(host, `fallback-accounts: the model order is unreadable: ${errorTextOf(error)}`);
+    log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
     return false;
   }
   if (!models || models.auto !== true || !Array.isArray(models.order)) return false;

@@ -159,14 +159,14 @@ class FakeHost implements AccountsHost {
   conversations = new Map<string, FakeConversation>([["c1", new FakeConversation()]]);
   restingStore: Record<string, number> = {};
   /** The person's ordered model scope, as the host reads it (absent = none). */
-  modelsOrder: { order: readonly string[]; auto?: boolean } | undefined = undefined;
+  modelScopeState: { order: readonly string[]; auto?: boolean } | undefined = undefined;
   logs: string[] = [];
   relayCalls = 0;
   runEndHandlers: Array<(event: RunEndSignal) => unknown> = [];
   refuseUnknownEvents = false;
 
   readonly accounts = { groups: () => this.groups };
-  readonly models = () => this.modelsOrder;
+  readonly modelScope = () => this.modelScopeState;
   readonly resting = {
     load: () => ({ ...this.restingStore }),
     save: (resting: Record<string, number>) => {
@@ -231,11 +231,11 @@ async function fire(host: FakeHost, extension: ReturnType<typeof createAccountsE
 
 function setup(
   groups?: AccountGroup[],
-  modelsOrder?: { order: readonly string[]; auto?: boolean },
+  modelScope?: { order: readonly string[]; auto?: boolean },
 ): { host: FakeHost; conv: FakeConversation; ext: ReturnType<typeof createAccountsExtension> } {
   const host = new FakeHost();
   if (groups) host.groups = groups;
-  if (modelsOrder) host.modelsOrder = modelsOrder;
+  if (modelScope) host.modelScopeState = modelScope;
   const conv = host.conversation("c1");
   const ext = createAccountsExtension(host);
   return { host, conv, ext };
@@ -753,7 +753,7 @@ describe("durable model fallback (the person's ordered model scope)", () => {
 
     // The person turns it on and tries again in a new turn: the very next
     // failure walks the list, with no restart anywhere.
-    host.modelsOrder = { order: SCOPE.order, auto: true };
+    host.modelScopeState = { order: SCOPE.order, auto: true };
     conv.entriesList.push({ id: "user-2", kind: "pi.user", model: [{ role: "user", content: "try again" }] });
     const third = conv.failRun("anthropic-2", LIMIT, "t3");
     conv.liveState = { runFailure: { taskId: "t3", reason: "model_error", detail: third.detail } };
