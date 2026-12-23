@@ -59,14 +59,16 @@ import {
   accountReason,
   decideFailure,
   oneLine,
+  restFor,
+  restingWords,
   type AccountErrorCategory,
+  type RestWhy,
 } from "../classify.ts";
 import {
   buildDelayPolicy,
   buildModelOrder,
   createEpisodeState,
-  earliestRestEnd,
-  formatDuration,
+  restEntry,
   isResting,
   markResting,
   noteError,
@@ -75,6 +77,7 @@ import {
   resetEpisode,
   type EpisodeState,
   type FallbackDelayPolicy,
+  type RestingStored,
   type RestingUntil,
   type ScopedModelLike,
 } from "../policy.ts";
@@ -182,6 +185,12 @@ export type ChatLineData =
       readonly text: string;
       readonly base: string;
       readonly accounts: readonly { readonly account: string; readonly reason: string }[];
+      readonly taskId: string;
+    }
+  | {
+      readonly text: string;
+      readonly base: string;
+      readonly detail: string;
       readonly taskId: string;
     }
   | {
@@ -317,11 +326,13 @@ export type ExtensionLike = {
 
 type CoreState = {
   handled: Set<string>;
-  resting: Record<string, number>;
-  /** Rests that live in THIS PROCESS only — a bare rate limit (decideFailure's
-   * `placement: "process"`). Never written to the host's store, and gone when
-   * the process is: the CLI keeps the same memory for the same reason. */
-  bare: Record<string, number>;
+  resting: Record<string, RestingStored>;
+  /** Rests that live in THIS PROCESS only - a bare rate limit (decideFailure's
+   * placement: "process"). Never written to the host's store, and gone when the
+   * process is: the CLI keeps the same memory for the same reason. Carries its
+   * reason like any other rest - a bare 429's cause is known, a limit - so a
+   * line never says "did not record why" about a cause we have. */
+  bare: Record<string, RestingStored>;
   /** The consecutive-error episode — the SAME shape the CLI runs: it counts the
    * errors that fed the fallback and the switches this episode made, which is
    * what the inter-attempt delay reads. */
@@ -353,8 +364,8 @@ function errorTextOf(error: unknown): string {
   return String((error as Error)?.message ?? error);
 }
 
-async function loadResting(host: AccountsHost, state: CoreState, now: number): Promise<Record<string, number>> {
-  let map: Record<string, number> = { ...state.resting };
+async function loadResting(host: AccountsHost, state: CoreState, now: number): Promise<Record<string, RestingStored>> {
+  let map: Record<string, RestingStored> = { ...state.resting };
   if (host.resting) {
     try {
       const loaded = await host.resting.load();
@@ -367,7 +378,7 @@ async function loadResting(host: AccountsHost, state: CoreState, now: number): P
   return map;
 }
 
-async function saveResting(host: AccountsHost, state: CoreState, resting: Record<string, number>): Promise<void> {
+async function saveResting(host: AccountsHost, state: CoreState, resting: Record<string, RestingStored>): Promise<void> {
   state.resting = { ...resting };
   if (!host.resting) return;
   try {
@@ -1010,22 +1021,30 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
 
   state.handled.add(key);
 
+
   // The episode this failure belongs to: the CLI counts an errored turn here,
   // which is what paces the switches (settle.ts) and gives a person the count.
   noteError(state.episode, now);
 
+
   // The rests, written where the decision says they belong: a reason another
   // account can fix until the reset the provider named (or the reason's own
   // default), a bare rate limit in this process only, and NOTHING for an error
-  // every account would repeat — a bad request is switched away from, not
+  // every account would repeat - a bad request is switched away from, not
   // rested, exactly as the CLI has always done it.
+  //
+  // THE REASON AND THE PROVIDER'S OWN CLOCK ARE STORED WITH THE REST
+  // (2026-12-23): a panel, a chat line and this half after a restart all have to
+  // say WHICH reason and WHEN without the error text in hand. until is our
+  // pause; reset exists only when the provider named a time.
   const shared = await loadResting(host, state, now);
   if (verdict.rest !== null) {
+    const earned = restFor(errorText, category, now);
     if (verdict.rest.placement === "process") {
       pruneResting(state.bare, now);
-      markResting(state.bare, verdict.rest.account, verdict.rest.until, now);
+      markResting(state.bare, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
     } else {
-      markResting(shared, verdict.rest.account, verdict.rest.until, now);
+      markResting(shared, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
       await saveResting(host, state, shared);
     }
   }
@@ -1122,20 +1141,58 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   if (candidates.length === 0) {
     const modelWalk = await walkModel();
     if (modelWalk === "switched") return;
-    const nextAt = earliestRestEnd(order, resting, now) ?? earliestRestEnd(group.order, resting, now);
-    const accounts: Array<{ account: string; until: number }> = [];
-    for (const account of order) {
-      const at = resting[account];
-      if (at !== undefined && at > now) accounts.push({ account, until: at });
+    // EVERY ACCOUNT'S OWN REASON, AND A CLOCK ONLY WHERE THE PROVIDER NAMED ONE
+    // (owner, 2026-12-23; pier's two Claude keys answered "Your credit balance is
+    // too low" and the chat said "Next one is back in 46m" — our own pause,
+    // printed as a promise about the account). One sentence names each account
+    // that rests and why; a time appears only beside an account whose provider
+    // said when; and a reason only the person can end carries the advice instead.
+    // `recorded` is false for a rest an older store wrote as a bare time: that
+    // is said as a reason nobody recorded, never guessed as a limit.
+    const causes: Array<{ account: string; until: number; why: RestWhy; reset?: number; recorded: boolean }> = [];
+    // `from` LAST, ALWAYS: it is the account whose failure ended this run, and a
+    // row whose order was edited (or whose account is only in the file's list) must
+    // not lose the one account the person is looking at (maintainer review,
+    // 2026-12-23). Last, so the sentence keeps the person's own order and the
+    // failed account is APPENDED only when that order does not carry it.
+    for (const account of [...order, ...group.order, from]) {
+      if (causes.some((entry) => entry.account === account)) continue;
+      const entry = restEntry(resting, account);
+      if (entry === undefined || entry.until <= now) continue;
+      causes.push({
+        account,
+        until: entry.until,
+        why: entry.why ?? "error",
+        recorded: entry.why !== undefined,
+        ...(entry.reset === undefined ? {} : { reset: entry.reset }),
+      });
     }
-    if (resting[from] !== undefined && resting[from] > now && !accounts.some((entry) => entry.account === from)) {
-      accounts.push({ account: from, until: resting[from] });
-    }
-    const back = nextAt !== undefined && nextAt > now ? ` Next one is back in ${formatDuration(nextAt - now)}.` : "";
+    const said = causes
+      .map((entry) =>
+        entry.recorded
+          ? `${entry.account} ${restingWords(entry, now)}`
+          : `${entry.account} is resting, and this piercloud did not record why`,
+      )
+      .join("; ");
+    // THE ADVICE IS THE ACT THAT ENDS THE CAUSE, and only for the causes a person
+    // can (a top-up, a sign-in): "add credit" over a signed-out account sends them
+    // to a page that will not help (maintainer review, 2026-12-23).
+    const needsCredit = causes.some((entry) => entry.why === "credit");
+    const needsSignIn = causes.some((entry) => entry.why === "signed-out");
+    const advice = [
+      needsCredit ? " Add credit with the provider, or add another account." : "",
+      needsSignIn ? " Sign in again, or add another account." : "",
+    ].join("");
     // A person who wrote a model list is told when that list could not help
     // either; a slice with no list keeps the sentence it always had.
     const spent = modelWalk === "none" ? " Nothing in your model list could be taken either." : "";
-    const text = `Every ${group.base} account is resting; stopped.${back}${spent}`;
+    const text = `Every ${group.base} account is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
+    const accounts = causes.map((entry) => ({
+      account: entry.account,
+      until: entry.until,
+      ...(entry.recorded ? { why: entry.why } : {}),
+      ...(entry.reset === undefined ? {} : { reset: entry.reset }),
+    }));
     const line: ChatLine = {
       kind: RESTING_LINE_KIND,
       requestId: `fallback-resting:${taskId}`,
@@ -1143,7 +1200,10 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       data: {
         text,
         base: group.base,
-        ...(nextAt === undefined ? {} : { until: nextAt }),
+        // NO TOP-LEVEL `until`: it carried THIS half's pause, and a host that drew
+        // it said "the first one is back at 06:19" about an account nobody had
+        // topped up. The provider's own clock travels per account, as `reset`, and
+        // only when it named one (maintainer review, 2026-12-23).
         accounts,
         taskId,
         detail,

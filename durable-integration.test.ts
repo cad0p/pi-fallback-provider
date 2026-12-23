@@ -345,7 +345,9 @@ describe("durable account switching against real pi-durable and a fake provider"
       const transformed = transformMessages(second.messages, second.model);
       expect(transformed.some((message: any) => message.role === "assistant" && message.stopReason === "error")).toBe(false);
       expect(transformed.map((message: any) => message.role)).toEqual(["user"]);
-      expect(world.restingStore["anthropic"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+      // The rest carries why it happened (2026-12-23): a panel and this half
+      // after a restart say the reason without the error text in hand.
+      expect(world.restingStore["anthropic"]).toMatchObject({ until: Date.UTC(2026, 11, 22, 17, 0, 0), why: "limit" });
     } finally {
       await world.close();
     }
