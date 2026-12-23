@@ -36,6 +36,7 @@ and rebuild.
 - Publish the alias-to-base map on pi.events (closes #26)
 - The durable half switches like the CLI, one round per turn (closes #49)
 - *(pc.json)* The half declares "provides": ["accounts"] (closes #61)
+- *(durable)* Go on with the next model of the person's ordered scope (closes #67)
 
 ### 🐛 Bug Fixes
 
