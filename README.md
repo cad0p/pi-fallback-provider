@@ -503,9 +503,27 @@ The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
 or the root object as the row map) and the model scope from the same
 document's
-`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`, and needs
-the host's model catalog to carry
-the per-account provider ids (for example `anthropic-2`) the relay routes.
+`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`, and
+translates the document's names to the Pi's own provider ids
+(`shared/providers.ts`).
+
+**Why a translation at all (measured 2026-12-23, pinned build 202612210324,
+throwaway sandbox).** On a Roam every kept `models.json` entry is a *model
+provider thing*: its id is a UUIDv5 and the entry's name is the thing's name.
+The pi-ai model composed from it carries the provider TYPE — `"compatible"` —
+never the thing, so a failed assistant message says `provider: "compatible"` for
+EVERY account of every compatible provider. A host that took that field for the
+account (which is right for the CLI and pc-agentd, whose providers ARE the
+document's rows) found no row for `compatible`, or read the chat as moved, and
+did nothing: measured live, the chat stopped on the 402 and no switch happened.
+
+So the host may answer two questions instead — `accounts.accountOf(model)` and
+`accounts.modelFor(account, modelId)` — and the Roam adapter answers them from
+the Pi's own `things` table, read-only through `node:sqlite` (the kept providers
+of `models.json`: name and thing id). The model id never changes in a switch, so
+no model is crossed; `accountOf` is what makes "the person picked another model
+meanwhile" answerable at all. A store it cannot read is no provider: then nothing
+is configured and nothing is claimed.
 `pnpm pack:pc` builds the reproducible `pi-fallback-provider-<version>-pc.tar.gz`
 carrying `pc.json`, the durable half, the shared modules, and the plugin files.
 

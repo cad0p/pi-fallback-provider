@@ -219,9 +219,35 @@ export type ConversationHost = {
   line(line: ChatLine): Promise<void>;
 };
 
+/** The model a host configures for one of the document's accounts (see
+ * {@link AccountsHost}). */
+export type AccountModel = { readonly provider: string; readonly modelId: string };
+
 export type AccountsHost = {
   readonly accounts?: {
     groups(): readonly AccountGroup[] | Promise<readonly AccountGroup[]>;
+    /**
+     * The document's account a conversation's configured model belongs to.
+     *
+     * WHY THIS SEAM (measured in a throwaway Pi Roam, 2026-12-23): a host whose
+     * model providers are things does not put the account in the failure. Roam
+     * composes each kept models.json entry into a pi-ai model whose `provider` is
+     * the provider TYPE ("compatible"), so EVERY account of every compatible
+     * provider writes "compatible" into its failed message, while the
+     * conversation's configured model names the provider's own thing id. Neither
+     * is the account the document lists, so the host — the only side that knows
+     * its own naming — says which account the conversation is on. Absent (the CLI
+     * and pc-agentd, whose providers ARE the document's rows): the failed
+     * message's own `provider` is the account, as it always was.
+     */
+    accountOf?(model: ModelRefLike): string | undefined | Promise<string | undefined>;
+    /**
+     * The model to configure for account `account` on `modelId`. Absent: the
+     * account id IS the provider, which is what the CLI and pc-agentd need.
+     * A host that answers undefined says "this account is no provider here", and
+     * the walk never configures it.
+     */
+    modelFor?(account: string, modelId: string): AccountModel | undefined | Promise<AccountModel | undefined>;
   };
   readonly conversation?: (
     conversationId: ConversationIdLike,
@@ -584,8 +610,15 @@ async function switchModel(options: {
       // next awake account of the same row is tried before the walk moves on.
       let account: string | undefined;
       for (const candidateAccount of candidate.accounts) {
+        const target = await modelForAccount(host, candidateAccount, candidate.id);
+        // An account the host cannot name a model for is no provider here
+        // (Roam: a document entry with no kept provider behind it).
+        if (target === undefined) {
+          log(host, `fallback-accounts: ${candidateAccount} is no model provider here`);
+          continue;
+        }
         try {
-          await conversation.configure({ model: { provider: candidateAccount, modelId: candidate.id } });
+          await conversation.configure({ model: target });
           account = candidateAccount;
           break;
         } catch (error) {
@@ -648,7 +681,13 @@ async function latestAssistantEntry(conversation: ConversationHost): Promise<Ent
  * person's pick (the composer said Mistral, the chat ran DeepSeek again). A
  * read that fails is "cannot say", never a reason to skip a switch it could make.
  */
-async function movedSince(conversation: ConversationHost, provider: string, modelId: string): Promise<boolean> {
+async function movedSince(
+  host: AccountsHost,
+  conversation: ConversationHost,
+  provider: string,
+  modelId: string,
+  known: { readonly account: string; readonly model: ModelRefLike } | undefined,
+): Promise<boolean> {
   let current: ModelRefLike | undefined;
   try {
     current = await conversation.model();
@@ -656,7 +695,63 @@ async function movedSince(conversation: ConversationHost, provider: string, mode
     return false;
   }
   if (!current || typeof current.provider !== "string" || typeof current.modelId !== "string") return false;
+  // A HOST THAT NAMES ACCOUNTS IS ASKED ABOUT THE MODEL, NOT THE PROVIDER: on
+  // such a host the failed message's provider is the provider TYPE, so comparing
+  // providers would call every failure "the person moved the chat" and never
+  // switch (measured in a Pi Roam sandbox, 2026-12-23: the guard fired on a chat
+  // nobody had touched). The failed model id is in the message and is exact, so
+  // the model is what a move is measured by.
+  if (known !== undefined) return current.modelId !== modelId;
   return current.provider !== provider || current.modelId !== modelId;
+}
+
+/**
+ * The document's account a conversation is on, when the host can name one (see
+ * `AccountsHost.accounts.accountOf`). Undefined is a host that cannot, never an
+ * account — a failure to read is "cannot say", and the caller falls back to the
+ * failed message's own provider.
+ */
+async function currentAccount(
+  host: AccountsHost,
+  conversation: ConversationHost,
+): Promise<{ account: string; model: ModelRefLike } | undefined> {
+  const name = host.accounts?.accountOf;
+  if (typeof name !== "function") return undefined;
+  let model: ModelRefLike | undefined;
+  try {
+    model = await conversation.model();
+  } catch {
+    return undefined;
+  }
+  if (!model || typeof model.provider !== "string" || model.provider === "") return undefined;
+  try {
+    const account = await name(model);
+    if (typeof account !== "string" || account === "") return undefined;
+    return { account, model };
+  } catch (error) {
+    log(host, `fallback-accounts: the account of this conversation is unreadable: ${errorTextOf(error)}`);
+    return undefined;
+  }
+}
+
+/**
+ * The model to configure for one of the document's accounts: the host's own
+ * naming when it has one (`accounts.modelFor`), else the account id as the
+ * provider — the CLI's and pc-agentd's shape, where a provider IS the row.
+ * Undefined means the host says this account is no provider here.
+ */
+async function modelForAccount(host: AccountsHost, account: string, modelId: string): Promise<AccountModel | undefined> {
+  const resolve = host.accounts?.modelFor;
+  if (typeof resolve !== "function") return { provider: account, modelId };
+  try {
+    const resolved = await resolve(account, modelId);
+    if (!resolved || typeof resolved.provider !== "string" || resolved.provider === "") return undefined;
+    const id = typeof resolved.modelId === "string" && resolved.modelId !== "" ? resolved.modelId : modelId;
+    return { provider: resolved.provider, modelId: id };
+  } catch (error) {
+    log(host, `fallback-accounts: account ${account} cannot be configured here: ${errorTextOf(error)}`);
+    return undefined;
+  }
 }
 
 async function clearRestFor(host: AccountsHost, state: CoreState, conversation: ConversationHost, now: number): Promise<void> {
@@ -741,8 +836,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       modelRef = undefined;
     }
   }
-  const from = provider ?? modelRef?.provider;
-  const modelId = typeof message.model === "string" && message.model !== "" ? message.model : modelRef?.modelId;
+  // WHICH ACCOUNT FAILED: the host's own naming when it has one (Roam's model
+  // providers are things, and the failed message carries the provider TYPE),
+  // else the failed message's provider — the CLI's and pc-agentd's shape.
+  const known = await currentAccount(host, conversation);
+  const from = known?.account ?? provider ?? modelRef?.provider;
+  const modelId =
+    typeof message.model === "string" && message.model !== ""
+      ? message.model
+      : known?.model.modelId ?? modelRef?.modelId;
   if (!from || !modelId) return;
 
   const errorText =
@@ -761,7 +863,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // another account of the SAME row would ask the same host again.
   const transport = category === null && isTransportFailure(errorText);
   // A person's own pick wins over a stale failure (see movedSince).
-  if (await movedSince(conversation, from, modelId)) {
+  if (await movedSince(host, conversation, from, modelId, known)) {
     log(host, "fallback-accounts: the chat moved since this run failed — leaving it where it is");
     return;
   }
@@ -977,8 +1079,13 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     cycleLength: Math.max(order.length, 1),
     debug: (message) => log(host, `fallback-accounts: ${message}`),
     switchTo: async (next) => {
+      const target = await modelForAccount(host, next, modelId);
+      if (target === undefined) {
+        log(host, `fallback-accounts: ${next} is no model provider here`);
+        return false;
+      }
       try {
-        await conversation!.configure({ model: { provider: next, modelId } });
+        await conversation!.configure({ model: target });
       } catch (error) {
         log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
         return false;

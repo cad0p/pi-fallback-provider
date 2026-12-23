@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### 🐛 Bug Fixes
+
+- **Pi Roam: the account switch never ran.** A Roam's composed pi-ai models carry the
+  provider TYPE (`compatible`), never the model provider thing's id, so the durable half
+  read every failure as "the chat moved since this run failed" and switched nothing — and
+  even past that guard, the document's account names had no bridge to the provider ids
+  `configure()` needs. The host may now name the conversation's account
+  (`accounts.accountOf`) and resolve an account to a model (`accounts.modelFor`); the Roam
+  adapter answers from the Pi's kept model providers (name ↔ thing id, read-only), and a
+  move is measured by the MODEL id, which the failed message does carry. Measured in a
+  throwaway sandbox on build 202612210324.
+
 ## [0.2.0] - 2026-09-07
 
 <!-- USER-EDITABLE SECTION START -->
