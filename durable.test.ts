@@ -304,6 +304,29 @@ describe("durable account switching", () => {
     expect(conv.lines.filter((line) => line.kind === EXHAUSTED_LINE_KIND)).toHaveLength(1);
   });
 
+  it("closes the turn when every account was tried, even if the last failure is a limit", async () => {
+    // The dead end a reviewer found on 2026-12-23: the first account answers a
+    // bad request (which rests NOTHING, the CLI's rule), the second reaches its
+    // limit (which rests it), and the turn ended in silence — no line, no
+    // continue, and the walking stopped with nothing said. The one-round limit
+    // owns the closing line whatever the last failure was, unless every account
+    // of the row is resting: then the reset time is the thing a person needs.
+    const { host, conv, ext } = setup();
+    await fire(host, ext, conv.failRun("anthropic", "400 Bad Request: bad tools", "t1"));
+    await fire(host, ext, conv.failRun("anthropic-2", "You've hit your limit · resets 5pm (UTC)", "t2"));
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: MODEL_ID }]);
+    expect(conv.continues).toHaveLength(1);
+    const closing = conv.lines.at(-1)!;
+    expect(closing.kind).toBe(EXHAUSTED_LINE_KIND);
+    expect(closing.text).toContain("Every anthropic account failed this turn");
+    expect(closing.text).toContain("400 Bad Request: bad tools");
+    expect(closing.text).toContain("resets 5pm (UTC)");
+    // The limit still rests its own account: the person's order is not guessed at.
+    expect(host.restingStore["anthropic-2"]).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
+    expect(host.restingStore["anthropic"]).toBeUndefined();
+  });
+
   it("waits for pi's own retries: a run that answers does not switch", async () => {
     const { host, conv, ext } = setup();
     const signal = conv.answerRun("anthropic", "t1");

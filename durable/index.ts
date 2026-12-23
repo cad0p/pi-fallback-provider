@@ -19,8 +19,9 @@
  *    (classify.ts's decideFailure): the reason, whether the network is to blame,
  *    and the rest the account earns. Only a reason another account can fix rests
  *    an account, until the reset the provider named; a bare rate limit rests in
- *    this process only; an unreachable host and an error every account repeats
- *    rest nothing;
+ *    this process only (shared by every conversation this process serves, as the
+ *    CLI's is by every session it serves); an unreachable host and an error every
+ *    account repeats rest nothing;
  *  - the next account in the person's order that is not resting (and is
  *    servable) is configured with the same model id;
  *  - one passive line is written to the chat saying from which account, to
@@ -506,10 +507,11 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // A turn that has already been closed out is spent: the person was told once,
   // and no further failure of it switches or tells again.
   if (closed) return;
-  // The candidates: every other account that is not resting and not tried yet,
-  // servable ones first (a stale "not servable" then costs one try, never the
-  // only account).
-  const eligible = order.filter((id) => id !== from && !isResting(resting, id, now));
+  // The candidates: every other account that is not resting and not tried yet
+  // (`settle.ts`'s walk skips a tried one anyway, so leaving it in the list only
+  // invented a pass that could come back with nothing), servable ones first (a
+  // stale "not servable" then costs one try, never the only account).
+  const eligible = order.filter((id) => id !== from && !tried.has(id) && !isResting(resting, id, now));
   const candidates = [
     ...eligible.filter((id) => servable.includes(id)),
     ...eligible.filter((id) => !servable.includes(id)),
@@ -517,14 +519,15 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   const detail = oneLine(errorText, 140);
 
   // Every account of the row has been tried this turn and each one failed: ONE
-  // closing line names them and why, and nothing is continued. This is the
-  // unclassified case (a bad request, a context overflow): the error is not a
-  // reason any account can fix, and no reset time is coming, so the person is
-  // told what each account said. A CLASSIFIED failure is the resting line's
-  // business below — a limit's reset time is what a person needs there.
-  // classifyAccountError answers null (never undefined) when nothing names the
-  // error, so this is the null test: an unclassified repeat ends the turn.
-  if (category === null && order.length > 0 && order.every((id) => tried.has(id))) {
+  // closing line names them and why, and nothing is continued. WHETHER the last
+  // failure was classified decides nothing here: a turn whose first account
+  // answered a bad request rests nothing, so once the last account's limit is
+  // reached there is no candidate left to walk and no rest to wait for — and
+  // that turn ended in silence before (reviewer finding, 2026-12-23). The ONE
+  // exception is a row where every account is now resting: the reset time is
+  // what a person needs there, and the resting line below says it.
+  const everyoneResting = order.length > 0 && order.every((id) => isResting(resting, id, now));
+  if (order.length > 0 && order.every((id) => tried.has(id)) && !everyoneResting) {
     const reasons = [...attempts];
     if (!reasons.some((attempt) => attempt.account === from)) reasons.push({ account: from, reason: errorText });
     const named = order.map((id) => ({

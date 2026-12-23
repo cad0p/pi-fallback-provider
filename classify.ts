@@ -363,7 +363,9 @@ export interface FailureVerdict {
   readonly category: AccountErrorCategory | null;
   /** The network, not the account: no rest, and never an account's fault. */
   readonly transport: boolean;
-  /** A rate limit that named no reset time (see {@link isBareRateLimit}). */
+  /** A rate limit that named no reset time ({@link isBareRateLimit}). Answered
+   * only once a reason was named at all: it describes the rest this verdict
+   * chose, and is not the standalone answer to "is this a bare 429?". */
   readonly bareRateLimit: boolean;
   /** The rest this failure earns, or null when it rests nothing. */
   readonly rest: RestVerdict | null;

@@ -208,13 +208,6 @@ export interface BoundaryDeps {
   now?: () => number;
 }
 
-/** Warning shown when every candidate of the scope is resting after a limit. */
-/** How long a bare rate limit rests an account IN THIS PROCESS (owner rule 5:
- * never written to the shared file, but a minute of memory here). The constant
- * lives in classify.ts, beside the decideFailure that places it; re-exported
- * here because this half's tests and callers name it. */
-export { BARE_RATE_LIMIT_REST_MS } from "./classify";
-
 /**
  * The rests a bare rate limit leaves, kept in memory and only in this process.
  * Owner rule 5 (2026-12-22) says a bare 429 is no machine-wide fact; the owner's
