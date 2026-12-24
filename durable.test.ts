@@ -965,10 +965,14 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.lines.at(-1)!.kind).toBe(MODEL_SWITCH_LINE_KIND);
   });
 
-  it.each(["pi.user", "pi.harness.input"])("a message stored as %s begins a new turn, so earlier failures don't count", async (kind) => {
+  it.each([
+    ["pi.user", undefined],
+    ["pi.harness.input", undefined],
+    ["pc.news", { harness: "drawn" }],
+  ])("a message stored as %s begins a new turn, so earlier failures don't count", async (kind, data) => {
     const accounts = ["anthropic", "anthropic-2", "anthropic-3"];
     const { host, conv, ext } = setup([{ base: "anthropic", order: accounts, auto: true, accounts: accounts.map((id) => ({ id })) }]);
-    const say = (id: string) => conv.entriesList.push({ id, kind, model: [{ role: "user", content: "again" }] });
+    const say = (id: string) => conv.entriesList.push({ id, kind, data, model: [{ role: "user", content: "again" }] });
     for (const [i, account] of accounts.entries()) {
       say(`user-t${i}`);
       await fire(host, ext, conv.failRun(account, "400 Bad Request: bad tools", `t${i}`));
@@ -1044,6 +1048,19 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
     expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2"]);
     expect(conv.lines).toHaveLength(1);
+  });
+
+  it("does not go on with a failure from long ago when the chat is opened again", async () => {
+    const { host, conv } = setup();
+    conv.failRun("anthropic", "quota exceeded", "t1");
+    const failed = conv.entriesList.at(-1)!.model![0] as { timestamp?: number };
+    failed.timestamp = Date.now() - 3_600_000;
+    await recover(host, ["c1"]);
+    expect(conv.configured).toHaveLength(0);
+    expect(conv.continues).toHaveLength(0);
+    failed.timestamp = Date.now();
+    await recover(host, ["c1"]);
+    expect(conv.continues).toHaveLength(1);
   });
 
   it("does not place a late continue over the person's own pick", async () => {
