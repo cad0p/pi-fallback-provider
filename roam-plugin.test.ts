@@ -23,6 +23,11 @@ describe("parseModelScope (the person's ordered model list)", () => {
     });
   });
 
+  it("keeps an entry that names several rows with a star, and one with a thinking level", () => {
+    const order = ["mistral*/devstral", "openai-codex/gpt-5.1-codex:high"];
+    expect(parseModelScope(JSON.stringify({ models: { order, auto: true } }))).toEqual({ order, auto: true });
+  });
+
   it("treats the models key as the document's own setting, never as a row of accounts", () => {
     // The root-object-as-row-map shape is accepted too, and there "models" sits
     // next to the rows: read as a row it would invent one provider whose
