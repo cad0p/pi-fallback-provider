@@ -84,6 +84,27 @@ describe("the shared rest store", () => {
     expect(store.read(NOW)).toEqual({ a: NOW + 21 * 86_400_000 });
   });
 
+  it("two chats of one Pi share a rest and its reason, and an account that answered is free for both", () => {
+    const one = createRestStore(dir, warn);
+    const two = createRestStore(dir, warn);
+    one.mark("a", NOW + 300_000, NOW, { why: "credit" });
+    two.mark("b", NOW + 3_600_000, NOW, { why: "limit", reset: NOW + 3_600_000 });
+    expect(one.entries(NOW)).toEqual({
+      a: { until: NOW + 300_000, why: "credit" },
+      b: { until: NOW + 3_600_000, why: "limit", reset: NOW + 3_600_000 },
+    });
+    two.clear("a");
+    expect(Object.keys(one.entries(NOW))).toEqual(["b"]);
+  });
+
+  it("the reason is no account to a reader of times, and a mark without one writes the plain file", () => {
+    const store = createRestStore(dir, warn);
+    store.mark("a", NOW + 300_000, NOW, { why: "limit", reset: NOW + 200_000 });
+    expect(readRests(dir, warn, NOW)).toEqual({ a: NOW + 300_000 });
+    store.mark("b", NOW + 300_000, NOW);
+    expect(readFileSync(restFile(dir, "b"), "utf-8")).toBe(`{\n  "b": ${NOW + 300_000}\n}\n`);
+  });
+
   it("a stale lock does not hang a mark, and the lock is gone afterwards", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(`${restFile(dir, "a")}.lock`, "", "utf-8");

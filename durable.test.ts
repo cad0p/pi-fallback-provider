@@ -581,6 +581,16 @@ describe("durable account switching", () => {
     expect(conv.lines).toHaveLength(2);
   });
 
+  it("calls the accounts what the host's own page calls them, and keeps the ids in the data", async () => {
+    const host = new FakeHost();
+    Object.assign(host.accounts, { labelOf: (id: string) => (id === "anthropic-2" ? "Anthropic 2" : undefined) });
+    const ext = createAccountsExtension(host);
+    const conv = host.conversations.get("c1")!;
+    await fire(host, ext, conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1"));
+    expect(conv.lines[0].text).toContain("Switched from anthropic to Anthropic 2: anthropic ");
+    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", to: "anthropic-2" });
+  });
+
   it("says out of credit with what to do, and no time at all", async () => {
     // MEASURED ON PIER, 2026-12-23: both Claude API keys answered 400 "Your
     // credit balance is too low to access the Anthropic API", and every surface
