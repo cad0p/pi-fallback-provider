@@ -22,12 +22,14 @@ type Play = {
   unservable?: readonly string[];
   max?: number;
   stopAt?: number;
+  /** The host tells of each end itself as well, before or after the hook. */
+  told?: "before" | "after";
   /** Something that happens 300 ms after run number `at` failed. */
   meanwhile?: { at: number; do: (chat: { entries: EntryLike[]; pick: (provider: string, modelId: string) => void }) => void };
 };
 
 /** One agent on opencode-go/deepseek-v4.1-flash with a list of its own; every run ends as `answers` says for its account. */
-async function play(answers: Record<string, string>, { order = LIST, lacks = [], unservable = [], max = 9, stopAt, meanwhile }: Play = {}) {
+async function play(answers: Record<string, string>, { order = LIST, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
   let model = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
   let level: string | undefined;
   let runs = 0;
@@ -46,7 +48,9 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
     finish = resolve;
   });
   const goesOn = (): GoesOn => (globalThis as unknown as Record<symbol, GoesOn>)[GOES_ON]!;
+  let tell: (end: unknown) => unknown = () => {};
   const host = {
+    on: (_event: string, handler: typeof tell) => void (tell = handler),
     accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id, servable: !unservable.includes(id) })) })) },
     modelScope: () => ({ order, auto: true, own: true }),
     resting: { load: () => ({ ...rests }), save: (now: Record<string, unknown>) => void Object.assign(rests, now) },
@@ -72,7 +76,7 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
   const hook = (createAccountsExtension(host) as any).hooks[0].handlers;
   const api = { conversationId: "5", models: { getModel: (provider: string) => (lacks.includes(provider) ? undefined : {}) } };
   function run(): void {
-    const taskId = `t${++runs}`;
+    const taskId = ++runs;
     const now = runs;
     const answer = answers[model.provider] ?? "ok";
     tries.push(`${model.provider}/${model.modelId}${level === undefined ? "" : `:${level}`}`);
@@ -88,8 +92,11 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
       kind: "pi.assistant",
       model: [{ role: "assistant", stopReason: "error", provider: model.provider, model: model.modelId, errorMessage: ERRORS[answer], timestamp: Date.now() }],
     });
-    live = { runFailure: { reason: "model_error", taskId } } as LiveLike;
-    const ended = hook.onRunEnd({ kind: "unanswered", reason: "model_error", taskId }, api);
+    live = { runFailure: { reason: "model_error", taskId } } as unknown as LiveLike;
+    const end = { conversationId: "5", kind: "unanswered", reason: "model_error", taskId: String(taskId) };
+    const before = told === "before" ? tell(end) : undefined;
+    const hooked = hook.onRunEnd({ kind: "unanswered", reason: "model_error", taskId }, api);
+    const ended = Promise.all([before, hooked, told === "after" ? tell(end) : undefined]);
     asked.push(goesOn().asks("5"));
     if (meanwhile?.at === runs)
       setTimeout(() => meanwhile.do({ entries, pick: (provider, modelId) => void (model = { provider, modelId }) }), 300);
@@ -151,6 +158,14 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     const { tries } = await play({ "opencode-go": "402" }, { lacks: ["mistral", "mistral-2"] });
 
     expect(tries).toEqual([FIRST, LUNA]);
+  });
+
+  it.each(["before", "after"] as const)("goes on once when the host tells of the end itself, %s the hook", async (told) => {
+    const { how, tries, lines } = await play({ "opencode-go": "402", mistral: "402" }, { told, lacks: ["mistral-2"] });
+
+    expect(how).toBe("answered");
+    expect(tries).toEqual([FIRST, MISTRAL, LUNA]);
+    expect(lines).toHaveLength(2);
   });
 
   it("goes on with nothing when its list is empty", async () => {
