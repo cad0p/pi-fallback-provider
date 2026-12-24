@@ -48,7 +48,7 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
     finish = resolve;
   });
   const goesOn = (): GoesOn => (globalThis as unknown as Record<symbol, GoesOn>)[GOES_ON]!;
-  let tell: (end: unknown) => void = () => {};
+  let tell: (end: unknown) => unknown = () => {};
   const host = {
     on: (_event: string, handler: typeof tell) => void (tell = handler),
     accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id, servable: !unservable.includes(id) })) })) },
@@ -94,9 +94,9 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
     });
     live = { runFailure: { reason: "model_error", taskId } } as unknown as LiveLike;
     const end = { conversationId: "5", kind: "unanswered", reason: "model_error", taskId: String(taskId) };
-    if (told === "before") tell(end);
-    const ended = hook.onRunEnd({ kind: "unanswered", reason: "model_error", taskId }, api);
-    if (told === "after") tell(end);
+    const before = told === "before" ? tell(end) : undefined;
+    const hooked = hook.onRunEnd({ kind: "unanswered", reason: "model_error", taskId }, api);
+    const ended = Promise.all([before, hooked, told === "after" ? tell(end) : undefined]);
     asked.push(goesOn().asks("5"));
     if (meanwhile?.at === runs)
       setTimeout(() => meanwhile.do({ entries, pick: (provider, modelId) => void (model = { provider, modelId }) }), 300);
