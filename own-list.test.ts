@@ -63,8 +63,10 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
         setTimeout(run, 1);
         return "placed" as const;
       },
-      line: async (line: { text: string; data: { until?: number } }) =>
-        void (line.data.until === undefined ? lines.push(line.text) : waited.push(line.data.until - Date.now())),
+      line: async (line: { text: string; data: { until?: number } }) => {
+        if (line.data.until !== undefined) waited.push(line.data.until - Date.now());
+        else if (line.text !== "") lines.push(line.text);
+      },
     }),
   } as unknown as AccountsHost;
   const hook = (createAccountsExtension(host) as any).hooks[0].handlers;
@@ -215,7 +217,7 @@ describe("a process that just started", () => {
     model: [{ role: "assistant", stopReason: "error", provider: "opencode-go", model: "deepseek-v4.1-flash", errorMessage: ERRORS["402"], timestamp: Date.now() }],
   });
   /** Agents "1" and "2" failed before the restart, "3" answered. */
-  const start = () => {
+  const start = (written: Record<string, EntryLike[]> = {}) => {
     const went: string[] = [];
     const host = {
       accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id })) })) },
@@ -224,7 +226,7 @@ describe("a process that just started", () => {
       conversation: (id: string) => {
         let model = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
         return {
-          entries: async () => ({ items: id === "3" ? [] : [failed(`e${id}`)] }),
+          entries: async () => ({ items: [...(written[id] ?? []), ...(id === "3" ? [] : [failed(`e${id}`)])] }),
           live: async () => (id === "3" ? {} : { runFailure: { reason: "model_error", taskId: `t${id}` } }),
           model: async () => model,
           configure: async (change: { model: typeof model }) => void (model = change.model),
@@ -232,7 +234,7 @@ describe("a process that just started", () => {
             went.push(id);
             return "placed" as const;
           },
-          line: async () => {},
+          line: async ({ kind, data }: { kind: string; data: unknown }) => void (written[id] ??= []).unshift({ id: kind, kind, data }),
         };
       },
     } as unknown as AccountsHost;
@@ -259,5 +261,15 @@ describe("a process that just started", () => {
 
     await recover(host, ["1", "2", "3"]);
     expect(went).toEqual(["2"]);
+  });
+
+  it("does not start an agent again that was stopped, or whose list was used up, before the restart", async () => {
+    const written: Record<string, EntryLike[]> = { "2": [{ id: "x", kind: "fallback.accounts-exhausted", data: { text: "All fallback models exhausted." } }] };
+    start(written).goesOn.stop("1");
+    await vi.waitFor(() => expect(written["1"]).toHaveLength(1));
+
+    const next = start(written);
+    await recover(next.host, ["1", "2", "3"]);
+    expect(next.went).toEqual([]);
   });
 });

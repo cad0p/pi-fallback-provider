@@ -114,6 +114,8 @@ export const MODEL_SWITCH_LINE_KIND = "fallback.model-switch";
 /** An agent with a list of its own waits before it goes on. Not for the page: whoever reads the chat from its journal
  * learns here that the failed run wasn't the end. */
 export const MODEL_WAIT_LINE_KIND = "fallback.model-wait";
+/** Someone stopped the agent while it could still go on: a restart must not start it again. Not for the page either. */
+export const MODEL_STOP_LINE_KIND = "fallback.model-stop";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
 /** The endpoint that did not answer, and every candidate of it is behind it. */
 export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
@@ -220,6 +222,7 @@ export type ChatLineData =
       readonly own: true;
       readonly taskId: string;
     }
+  | { readonly stopped: true }
   | {
       readonly text: string;
       readonly base: string;
@@ -264,6 +267,7 @@ export type ChatLine = {
     | typeof SWITCH_LINE_KIND
     | typeof MODEL_SWITCH_LINE_KIND
     | typeof MODEL_WAIT_LINE_KIND
+    | typeof MODEL_STOP_LINE_KIND
     | typeof RESTING_LINE_KIND
     | typeof EXHAUSTED_LINE_KIND
     | typeof UNREACHABLE_LINE_KIND
@@ -673,9 +677,9 @@ async function turnAttempts(
     // A person's turn is the boundary: what came before it is another turn.
     if (beginsTurn(entry)) break;
     // A closing line already told this turn's story (every account tried, or
-    // every account resting): the turn is spent, and another event must not
-    // tell the person the same thing again.
-    if (entry.kind === EXHAUSTED_LINE_KIND || entry.kind === RESTING_LINE_KIND) {
+    // every account resting, or a stop): the turn is spent, and another event must
+    // not tell the person the same thing again.
+    if (entry.kind === EXHAUSTED_LINE_KIND || entry.kind === RESTING_LINE_KIND || entry.kind === MODEL_STOP_LINE_KIND) {
       closed = true;
       break;
     }
@@ -1543,6 +1547,12 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   }
   if (own !== undefined) {
     state.handled.add(key);
+    try {
+      if ((await turnAttempts(conversation, known?.account)).closed) return;
+    } catch (error) {
+      log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
+      return;
+    }
     await goOnWithOwnList({
       host,
       state,
@@ -1972,6 +1982,18 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
       const going = state.going.get(conversation);
       if (going !== undefined) going.stopped = true;
       else if (Date.now() < state.startingUntil) state.stoppedEarly.add(conversation);
+      else return;
+      // The mark above ends with the process, and a failed run may be looked at again by the next one.
+      void Promise.resolve(host.conversation?.(conversation))
+        .then((chat) =>
+          chat?.line({
+            kind: MODEL_STOP_LINE_KIND,
+            requestId: `fallback-stop:${going?.run ?? String(Date.now())}`,
+            text: "",
+            data: { stopped: true },
+          }),
+        )
+        .catch((error: unknown) => log(host, `fallback-accounts: the stop is not written: ${errorTextOf(error)}`));
     },
   };
   (globalThis as Record<symbol, unknown>)[GOES_ON] = goesOn;
