@@ -371,6 +371,9 @@ type CoreState = {
   cursors: Map<string, number>;
 };
 
+/** What the extension of a host remembers, for `recover()` in the same process. */
+const states = new WeakMap<AccountsHost, CoreState>();
+
 /** Remembers that a chat went on with entry `index` of a list of `length`. */
 function wentOnWith(state: CoreState, list: string, index: number, length: number): void {
   if (index >= 0) state.cursors.set(list, (index + 1) % length);
@@ -1391,7 +1394,9 @@ function unreachableText(base: string, walked: ModelWalkOutcome): string {
  */
 export async function recover(host: AccountsHost, conversationIds: readonly ConversationIdLike[]): Promise<void> {
   if (!host || !Array.isArray(conversationIds) || conversationIds.length === 0) return;
-  const state = newState(host?.delay);
+  // In the process that made the switch, the extension's own memory: Pi Roam also calls this when a session's settings
+  // change, as they do in the middle of a switch, and a second pass from the top would pick another account.
+  const state = states.get(host) ?? newState(host?.delay);
   for (const conversationId of conversationIds) {
     try {
       if (typeof host.conversation !== "function") return;
@@ -1428,6 +1433,7 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
  */
 export default function createAccountsExtension(host: AccountsHost): ExtensionLike {
   const state = newState(host?.delay);
+  if (host) states.set(host, state);
   if (typeof host?.on === "function") {
     try {
       host.on("run_end", (event: RunEndSignal) => handleRunEnd(host, event, state));

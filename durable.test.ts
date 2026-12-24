@@ -1002,6 +1002,20 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(models.conv.configured.at(-1)?.provider).toBe("google");
   });
 
+  it("switches once when the host recovers in the middle of a switch, as Pi Roam does when the model changes", async () => {
+    const accounts = ["anthropic", "anthropic-2", "anthropic-3"];
+    const { host, conv, ext } = setup([{ base: "anthropic", order: accounts, auto: true, accounts: accounts.map((id) => ({ id })) }]);
+    await fire(host, ext, conv.failRun("anthropic", "400 bad request", "t1"));
+    conv.entriesList.push({ id: "user-t2", kind: "pi.user", model: [{ role: "user", content: "again" }] });
+    const configure = conv.configure.bind(conv);
+    conv.configure = async (change) => {
+      await recover(host, ["c1"]);
+      await configure(change);
+    };
+    await fire(host, ext, conv.failRun("anthropic-2", "400 bad request", "t2"));
+    expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2", "anthropic-3"]);
+  });
+
   it("walks the person's list from the top, skipping the model the chat is already on", async () => {
     // The CLI's fresh cursor: the list is walked from its first entry, and the
     // current model is skipped. Here the chat is on second, so the FIRST model
