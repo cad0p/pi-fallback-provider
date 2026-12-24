@@ -369,6 +369,9 @@ type CoreState = {
    * with, as the CLI's cursor (index.ts `fallbackCursor`), and like that one only
    * in this process. Per chat, one for its model list and one for each row. */
   cursors: Map<string, number>;
+  /** Per chat, a switch that was made but whose continue could not be placed (a
+   * harness that closes): `recover()` places that continue, and nothing else. */
+  unplaced: Map<string, { readonly taskId: string; readonly model: AccountModel }>;
 };
 
 /** What the extension of a host remembers, for `recover()` in the same process. */
@@ -390,7 +393,31 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     episode: createEpisodeState(),
     delay: delay ?? buildDelayPolicy({}),
     cursors: new Map(),
+    unplaced: new Map(),
   };
+}
+
+/** Goes on after a switch to `model`, once per failed run (the request id). */
+async function placeContinue(options: {
+  readonly host: AccountsHost;
+  readonly state: CoreState;
+  readonly conversation: ConversationHost;
+  readonly conversationId: ConversationIdLike;
+  readonly taskId: string;
+  readonly model: AccountModel;
+}): Promise<void> {
+  const { host, state, conversation, taskId, model } = options;
+  const chat = String(options.conversationId);
+  state.unplaced.delete(chat);
+  try {
+    const status = await conversation.continue(`fallback-continue:${taskId}`);
+    if (status === "busy") {
+      log(host, `fallback-accounts: continue for ${chat} was busy; the next run uses ${model.provider}/${model.modelId}`);
+    }
+  } catch (error) {
+    state.unplaced.set(chat, { taskId, model });
+    log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
+  }
 }
 
 function log(host: AccountsHost, message: string): void {
@@ -735,6 +762,7 @@ async function switchModel(options: {
       // An account that refuses the configure does not drop the model: the
       // next awake account of the same row is tried before the walk moves on.
       let account: string | undefined;
+      let model: AccountModel | undefined;
       for (const candidateAccount of candidate.accounts) {
         const target = await modelForAccount(host, candidateAccount, candidate.id);
         // An account the host cannot name a model for is no provider here
@@ -746,12 +774,13 @@ async function switchModel(options: {
         try {
           await conversation.configure({ model: target, ...(candidate.thinking === undefined ? {} : { thinking: candidate.thinking }) });
           account = candidateAccount;
+          model = target;
           break;
         } catch (error) {
           log(host, `fallback-accounts: configure ${candidateAccount} for ${candidate.row}/${candidate.id} failed: ${errorTextOf(error)}`);
         }
       }
-      if (account === undefined) return false;
+      if (account === undefined || model === undefined) return false;
       const { provider, id } = parseModelEntry(candidate.to);
       wentOnWith(state, modelList(options.conversationId), indexOfScoped(scope, provider, id), scope.length);
       const accounts = orderOf(findGroup(options.groups, candidate.row)!);
@@ -782,16 +811,7 @@ async function switchModel(options: {
       } catch (error) {
         log(host, `fallback-accounts: model switch line failed: ${errorTextOf(error)}`);
       }
-      try {
-        const status = await conversation.continue(`fallback-continue:${options.taskId}`);
-        if (status === "busy") {
-          log(host, `fallback-accounts: continue for the model switch was busy; the next run uses ${candidate.to}`);
-        }
-      } catch (error) {
-        // Not placed (a harness that closes): recover() may still place it.
-        state.handled.delete(`${String(options.conversationId)}:${options.taskId}`);
-        log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
-      }
+      await placeContinue({ host, state, conversation, conversationId: options.conversationId, taskId: options.taskId, model });
       return true;
     },
   });
@@ -1357,16 +1377,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
         // A line that cannot be written never undoes a switch the harness made.
         log(host, `fallback-accounts: switch line failed: ${errorTextOf(error)}`);
       }
-      try {
-        const status = await conversation!.continue(`fallback-continue:${taskId}`);
-        if (status === "busy") {
-          log(host, `fallback-accounts: continue for ${String(conversationId)} was busy; the next run uses ${next}`);
-        }
-      } catch (error) {
-        // Not placed (a harness that closes): recover() may still place it.
-        state.handled.delete(key);
-        log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
-      }
+      await placeContinue({ host, state, conversation: conversation!, conversationId, taskId, model: target });
       return true;
     },
   });
@@ -1409,6 +1420,18 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
       const live = await conversation.live();
       if (live?.run !== undefined) continue;
       if (live?.runFailure?.reason !== "model_error") continue;
+      // The switch is made and only its continue is missing. The chat is already
+      // on the next account, so the whole failure again would blame that one.
+      const unplaced = state.unplaced.get(String(conversationId));
+      if (unplaced !== undefined && unplaced.taskId === String(live.runFailure.taskId)) {
+        const { taskId, model } = unplaced;
+        const current = await conversation.model();
+        // Another model by now is the person's pick: it stays, and nothing is sent.
+        if (current?.provider === model.provider && current?.modelId === model.modelId) {
+          await placeContinue({ host, state, conversation, conversationId, taskId, model });
+        } else state.unplaced.delete(String(conversationId));
+        continue;
+      }
       await handleRunEnd(
         host,
         {
