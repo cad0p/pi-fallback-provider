@@ -126,22 +126,23 @@ const LIMIT_RULES: readonly Rule[] = [
  * subscription ended or lapsed (anomalyco/opencode#58314, #68520).
  *
  * ONLY WORDS ABOUT THE WORKSPACE OR THE ACCOUNT COUNT: a 403 is also what one
- * MODEL the plan does not include answers ("Model access is disabled"), and what
- * one refused request answers, and resting an account for those would hide an
- * account that is fine everywhere else. So there is no rule for a bare 403 and
- * none for `permission_error` alone.
+ * MODEL the plan does not include answers ("Model access is disabled", "Model
+ * glm-5 is not enabled for this workspace" — which names a workspace and is
+ * still about one model), and what one refused request answers. Resting an
+ * account for those would hide an account that is fine everywhere else, so
+ * there is no rule for a bare 403, none for `permission_error` alone, and none
+ * that keys on the type field beside any mention of a workspace (security read,
+ * 2026-12-24: it caught the model wording above, and two lookaheads over a long
+ * error page went quadratic — 40 KB took 4.3 s).
  */
 const REFUSED_RULES: readonly Rule[] = [
-  // "Workspace access denied" / "Workspace access restricted", the words
-  // OpenCode Console and Go's API both use.
+  // "Workspace access denied" (OpenCode Go's API) / "Workspace access
+  // restricted" (its Console, anomalyco/opencode#58314).
   { category: "refused", pattern: /workspace (?:access )?(?:denied|restricted|suspended)/i },
   // "An active OpenCode Go subscription is required to use Go models": the
   // workspace's plan lapsed or ended, which is the account's, not a model's.
-  { category: "refused", pattern: /active [\w.-]+ subscription is required/i },
-  // The same body with the type and the message in the other order, or with the
-  // words between other fields: a permission error whose text names the
-  // workspace at all.
-  { category: "refused", pattern: /(?=[\s\S]*permission_error)(?=[\s\S]*workspace)/i },
+  // One to four words, because the plan's name has two ("OpenCode Go").
+  { category: "refused", pattern: /active (?:[\w.-]+ ){1,4}subscription is required/i },
 ];
 
 /** Signed out / invalid credentials: another account may still be signed in. */

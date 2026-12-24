@@ -199,7 +199,11 @@ export function readRest(dir: string, account: string, warn: Warn = () => {}, no
 /** Why an account rests, when its file says it. */
 type About = { readonly why?: RestWhy; readonly reset?: number };
 
-const WHYS: ReadonlySet<unknown> = new Set<RestWhy>(["limit", "credit", "signed-out", "error"]);
+// EVERY reason a rest can carry belongs here, or a file is written with one and
+// read back without it: a chat that read it then said "is resting, and this
+// piercloud did not record why" about a cause we had (security read, 2026-12-24
+// — "refused" was missing).
+const WHYS: ReadonlySet<unknown> = new Set<RestWhy>(["limit", "credit", "signed-out", "refused", "error"]);
 
 /** The `about` of one account's file; a file without one, or one that can't be read, says nothing. */
 function readAbout(dir: string, account: string): About {

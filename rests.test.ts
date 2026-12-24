@@ -38,6 +38,17 @@ describe("the shared rest store", () => {
     expect(second.isResting("mistral-3-polimi", NOW)).toBe(true);
   });
 
+  it("every reason the classifier can name survives its file, refused included", () => {
+    // WHYS gates what is read back: a category missing from it is written and
+    // then dropped, and the all-resting line says "did not record why" about a
+    // cause we had (security read, 2026-12-24 — "refused" was missing).
+    const first = createRestStore(dir, warn);
+    first.mark("opencode-go-5", Date.UTC(2027, 0, 1), NOW, { why: "refused" });
+    expect(first.entries(NOW)).toEqual({ "opencode-go-5": { until: Date.UTC(2027, 0, 1), why: "refused" } });
+    // A new process reads the same file and keeps the reason.
+    expect(createRestStore(dir, warn).entries(NOW)["opencode-go-5"]?.why).toBe("refused");
+  });
+
   it("a rest that is over is not a rest, and prune deletes its file", () => {
     writeRest(dir, "old", Date.UTC(2026, 11, 22, 9, 0, 0), warn, Date.UTC(2026, 11, 22, 8, 0, 0));
     expect(readRests(dir, warn, NOW)).toEqual({});

@@ -320,6 +320,14 @@ describe("a refused workspace rests its account, a refused model does not", () =
     ).toBeNull();
   });
 
+  it("a 403 that NAMES a workspace but is about one model rests nothing", () => {
+    // The security read's counter-example: the first draft keyed on
+    // "permission_error" beside any mention of a workspace, which caught this.
+    expect(
+      classifyAccountError('403: {"type":"permission_error","message":"Model glm-5 is not enabled for this workspace"}'),
+    ).toBeNull();
+  });
+
   it("a bare 403, or permission_error with no workspace, rests nothing", () => {
     expect(classifyAccountError("403 Forbidden")).toBeNull();
     expect(classifyAccountError('403: {"type":"permission_error","message":"not allowed"}')).toBeNull();
