@@ -52,6 +52,8 @@ export interface SettleSwitchOptions<T> {
    * be used and the pass moves on to the next one.
    */
   readonly switchTo: (candidate: T) => Promise<boolean>;
+  /** Told before the inter-attempt delay, with how long it takes. */
+  readonly onDelay?: (ms: number) => Promise<void>;
   readonly debug: (...args: unknown[]) => void;
   /**
    * The host's own abort signal. pi clears the agent run before
@@ -211,6 +213,7 @@ export async function runSettleSwitch<T>(
     debug(
       `inter-attempt delay ${delayMs}ms after ${episode.switches} fallback switch(es) (cycle length ${options.cycleLength})`,
     );
+    await options.onDelay?.(delayMs);
     const waited = await waitCancellable({
       ms: delayMs,
       what: "inter-attempt delay",

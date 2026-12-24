@@ -1,0 +1,7 @@
+.line {
+  margin: 0;
+  overflow-wrap: anywhere;
+  text-align: center;
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+}

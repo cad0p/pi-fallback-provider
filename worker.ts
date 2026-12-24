@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
-import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
+import { admitBySessionAccess, AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
 import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
 import { parseMarks, type RequestMark } from "./billing.ts";
 import createAccountsExtension, {
@@ -20,7 +20,9 @@ import createAccountsExtension, {
   type ConversationHost,
   type ConversationIdLike,
   type ModelRefLike,
+  type ModelScopeLike,
 } from "./durable/index.ts";
+import { type RetryLine, RetryLines, Retrying } from "./contract.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
@@ -61,9 +63,9 @@ const HELPER_MODELS = Symbol.for("pi.helper-models");
 type HelperModels = (conversation: string) => Promise<readonly string[] | undefined>;
 
 /** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's. */
-async function modelsOf(conversation: ConversationIdLike): Promise<ReturnType<typeof parseModelScope>> {
+async function modelsOf(conversation: ConversationIdLike): Promise<ModelScopeLike | undefined> {
   const own = await (globalThis as { [HELPER_MODELS]?: HelperModels })[HELPER_MODELS]?.(String(conversation));
-  return own === undefined ? readModels() : { order: own, auto: true };
+  return own === undefined ? readModels() : { order: own, auto: true, own: true };
 }
 
 /** How long one read of the Pi's providers stands: a run end asks once for the
@@ -97,7 +99,7 @@ function providerNamingNow(workerDir: string): ProviderNaming {
 }
 
 /** The host contract over Durable's harness; reads the current harness at each call. */
-function roamHost(harness: { value: any }, workerDir: () => string, heldThings?: { readonly value?: any }): AccountsHost {
+function roamHost(harness: { value: any }, workerDir: () => string, heldThings: { readonly value?: any }, tell: (line: RetryLine) => Promise<unknown>): AccountsHost {
   const context = BACKGROUND_CONTEXT;
   // THE RESTS EVERY CHAT OF THIS PI READS, in the CLI's own files (rests.ts): a
   // worker is one session, so a rest kept in its memory made every new chat ask
@@ -217,6 +219,11 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings?:
         },
       };
     },
+    retrying: (id, line) => {
+      tell({ conversation: String(id), text: line ?? "" }).catch((error) =>
+        reportError("pc.fallback-accounts: the status is not shown", error, context),
+      );
+    },
     log: (message) => {
       try {
         reportError("pc.fallback-accounts: " + message, new Error(message), context);
@@ -228,13 +235,33 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings?:
 }
 
 export default defineFacet((host) => {
+  host.serve(RetryLines, (_params, self) => {
+    const lines = self.writable<readonly RetryLine[]>([]);
+    return {
+      lines: self.derive([lines], ([value]) => [...value]),
+      tell: async (line) => {
+        const others = lines.value.filter(({ conversation }) => conversation !== line.conversation);
+        lines.set(line.text === "" ? others : [...others, line]);
+        return null;
+      },
+    };
+  });
+  host.serve(
+    Retrying,
+    ({ conversation }, _principal, _admitted, self) => {
+      const { lines } = self.get(RetryLines, {});
+      return { text: () => self.derive([lines], ([value]) => value.find((line) => line.conversation === conversation)?.text ?? "") };
+    },
+    { admit: admitBySessionAccess(Retrying) },
+  );
   contribute(host, fallbackAccountsPlugin.id("accounts"), (self) => {
     const harness = self.registry(SessionHarness);
     const settings = self.registry(SessionSettings);
     // The session's own objects (its agent thing, its workspace): where a model
     // switch is written so the chat follows it (see configure in roamHost).
     const runtime = self.registry(WorkerRuntime);
-    const adapter = roamHost(harness, () => runtime.value.dir, self.registry(HeldThings));
+    const lines = self.get(RetryLines, {});
+    const adapter = roamHost(harness, () => runtime.value.dir, self.registry(HeldThings), (line) => lines.tell(line, BACKGROUND_CONTEXT));
     self.contribute(HarnessPlugins, [createAccountsExtension(adapter)]);
 
     // A crash between a failed run's end and the continue leaves pi.live.runFailure
@@ -253,7 +280,7 @@ export default defineFacet((host) => {
         for (const key of known.conversations.keys()) ids.add(Number(key));
       }
       const list = [...ids].filter((id) => Number.isFinite(id));
-      if (list.length > 0) await recover(adapter, list);
+      await recover(adapter, list, known?.known === true);
     };
     self.on(harness, async ({ value }, context) => {
       if (value === undefined) return;

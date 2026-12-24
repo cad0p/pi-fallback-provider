@@ -20,19 +20,28 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import {
-  buildModelOrder,
   earliestRestEnd,
   episodeElapsedMs,
   fallbackDelayMs,
   formatPreAnnounceBanner,
   indexOfScoped,
-  isResting,
   noteError,
   resetEpisode,
   sleepAbortable,
 } from "./policy";
 import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
-import { BARE_RATE_LIMIT_REST_MS, decideFailure } from "./classify";
+import {
+  createBareRests,
+  createTransportMemory,
+  flatCandidates,
+  noteFailure,
+  OFFLINE_MESSAGE,
+  OFFLINE_STATUS,
+  OFFLINE_WAIT_MS,
+  restingMessage,
+  type BareRests,
+  type TransportMemory,
+} from "./failure-step";
 import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
@@ -55,6 +64,16 @@ export {
   sleepAbortable,
 } from "./policy";
 export type { DelayEnv, EpisodeState, FallbackDelayPolicy } from "./policy";
+export {
+  createBareRests,
+  createTransportMemory,
+  OFFLINE_MESSAGE,
+  OFFLINE_STATUS,
+  OFFLINE_WAIT_MS,
+  restingMessage,
+  transportHost,
+} from "./failure-step";
+export type { BareRests, TransportMemory } from "./failure-step";
 
 /** Footer status key used for the pre-announce banner. */
 export const STATUS_KEY = "pi-fallback";
@@ -208,133 +227,6 @@ export interface BoundaryDeps {
   now?: () => number;
 }
 
-/**
- * The rests a bare rate limit leaves, kept in memory and only in this process.
- * Owner rule 5 (2026-12-22) says a bare 429 is no machine-wide fact; the owner's
- * re-check found what that costs: two accounts that both answer "429 Too Many
- * Requests" switched back and forth forever. Each rests a minute here, and the
- * walk's own "every candidate is resting" stop ends the turn with the usual
- * message instead of a loop.
- */
-export interface BareRests {
-  read(now: number): RestingUntil;
-  mark(account: string, until: number, now: number): void;
-}
-
-/** A fresh in-memory bare-rest memory (one per process, given to both handlers). */
-export function createBareRests(): BareRests {
-  const held: Record<string, number> = {};
-  return {
-    read(now: number): RestingUntil {
-      const out: Record<string, number> = {};
-      for (const [account, until] of Object.entries(held)) {
-        if (until > now) out[account] = until;
-      }
-      return out;
-    },
-    mark(account: string, until: number, now: number): void {
-      if (!Number.isFinite(until) || until <= now) {
-        delete held[account];
-        return;
-      }
-      const existing = held[account];
-      held[account] = existing !== undefined && existing > until ? existing : until;
-    },
-  };
-}
-
-/** How long a run waits before it asks the network again while offline. */
-export const OFFLINE_WAIT_MS = 5_000;
-
-/** The one line a person gets while the network is out. */
-export const OFFLINE_MESSAGE = "You're offline. Waiting for the network.";
-
-/** The footer status while the network is out (the banner must not promise a switch). */
-export const OFFLINE_STATUS = "⚠ offline — waiting for the network";
-
-/**
- * What the run has learnt about the network since a provider last answered.
- *
- * A transport failure (classify.ts's {@link isTransportFailure}) is not the
- * account's, but on its own it is not proof that the NETWORK is out either: one
- * provider may be down while every other host answers. The evidence that
- * separates the two is what this memory keeps:
- *
- *  - the FIRST transport failure of a stretch moves the run to the next
- *    candidate ONCE — that is the only way to learn whether another endpoint
- *    answers (a provider outage falls over, as it should);
- *  - the SECOND transport failure with no provider answer in between IS the
- *    network: every host that was tried failed the same way, so the run stays on
- *    its account and waits (boundary.ts's offline branch);
- *  - any answer (an error that is not transport) clears the evidence: the
- *    network works, and the next transport failure is that endpoint's again.
- *
- * Owner report, 2026-12-22: the laptop's Wi-Fi was off 16:36–16:52Z and every
- * running agent walked the whole candidate ring about seven times (~110 errors
- * per account) because nothing told a dead network from a dead account.
- */
-export interface TransportMemory {
-  /** Record one transport failure by `host`; says what the run now knows. */
-  noteTransportFailure(host: string): { readonly offline: boolean; readonly hosts: readonly string[] };
-  /** A provider answered (any failure that is not transport): forget the failures. */
-  noteAnswer(): void;
-  /** Forget everything (the run finished, a fresh prompt, a person's stop). */
-  reset(): void;
-  /** Whether the evidence says the network is out. */
-  offline(): boolean;
-  /** Whether the offline line was already said in this offline stretch. */
-  noticeShown(): boolean;
-  /** Remember that the offline line was said. */
-  noteNoticeShown(): void;
-}
-
-/** A fresh transport memory (one per process, given to both handlers). */
-export function createTransportMemory(): TransportMemory {
-  let failures = 0;
-  let hosts: string[] = [];
-  let shown = false;
-  return {
-    noteTransportFailure(host: string) {
-      failures += 1;
-      if (!hosts.includes(host)) hosts = [...hosts, host];
-      return { offline: failures >= 2, hosts: [...hosts] };
-    },
-    noteAnswer(): void {
-      failures = 0;
-      hosts = [];
-      shown = false;
-    },
-    reset(): void {
-      failures = 0;
-      hosts = [];
-      shown = false;
-    },
-    offline(): boolean {
-      return failures >= 2;
-    },
-    noticeShown(): boolean {
-      return shown;
-    },
-    noteNoticeShown(): void {
-      shown = true;
-    },
-  };
-}
-
-/**
- * The host a provider name belongs to: its base, because the sibling accounts of
- * one provider share one endpoint (`mistral-6-api` and `mistral-6-api-2`).
- */
-export function transportHost(account: string): string {
-  return parseAliasId(account)?.base ?? account;
-}
-
-export function restingMessage(at: number, now: number): string {
-  const when = new Date(at).toISOString().slice(0, 16).replace("T", " ");
-  const when_ = at > now ? when : new Date(now).toISOString().slice(0, 16).replace("T", " ");
-  return `Every fallback account is resting after a provider limit. The first one is back at ${when_} UTC.`;
-}
-
 /** Boundary handler return shape: drafts to commit and whether to continue. */
 export type BoundaryResult = {
   entries?: BoundaryDraftLike[];
@@ -401,14 +293,17 @@ function candidateOrderFrom(
   resting: RestingUntil | undefined = undefined,
   now: number = Date.now(),
 ): Array<{ provider: string; id: string }> {
-  const order = buildModelOrder(scoped, current?.provider ?? "", current?.id ?? "", cursor);
   const available = new Set(
     registry.getAvailable().map((model) => `${model.provider}/${model.id}`),
   );
-  return order.filter(
-    (model) =>
-      available.has(`${model.provider}/${model.id}`) && !isResting(resting, model.provider, now),
-  );
+  return flatCandidates({
+    scoped,
+    current,
+    cursor,
+    available: (model) => available.has(`${model.provider}/${model.id}`),
+    resting,
+    now,
+  });
 }
 
 /**
@@ -596,75 +491,28 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // switch the two differ, and resting the wrong one spares the account
       // that is really spent.
       const account = failed?.provider ?? current?.provider;
-      // WHAT THE FAILURE MEANS — why, whether the network is to blame, and the
-      // rest the account earns — is one decision (classify.ts's decideFailure),
-      // the same one the durable half makes, so a failure cannot mean one thing
-      // here and another on a slice. What stays in this host is WHERE a rest is
-      // written: the machine-wide rest files (rests.ts) or this process's memory.
-      // THE ROUTES, so the shared rule can tell a move that teaches something
-      // from one that does not: every account id collapses to the provider host
-      // it reaches (a sibling account is the SAME endpoint), which is the fact
-      // `decideFailure` needs and only this host can supply.
-      const verdict = decideFailure({
+      // WHAT THE FAILURE MEANS (failure-step.ts): one step, the same one a durable
+      // host takes for an agent with a list of its own. What stays in this host is
+      // WHERE a rest is written: the machine-wide rest files (rests.ts).
+      const step = noteFailure({
         text,
         account,
+        provider: previous.split("/")[0] ?? "unknown",
+        scoped,
+        episode: deps.episode,
+        transport: transportMemory,
+        bareRests,
         now,
-        endpoints: {
-          failed: transportHost(account ?? previous.split("/")[0] ?? "unknown"),
-          candidates: scoped.map((entry) => transportHost(entry.model.provider)),
-        },
+        debug: deps.debug,
       });
-      // A reason another account can fix: a monthly quota, a 402, a sign-in.
-      const category = verdict.category;
-      // A failure to reach the network at all says nothing about the account.
-      const transport = verdict.transport;
-      // PACING IS FOR FAILURES NOTHING EXPLAINS (owner report, 2026-12-22): a hop
-      // the account's own answer explains, or one the network caused, waits for
-      // nothing. The 60s cap used to carry over a Wi-Fi outage, so every spent
-      // account that answered 402 cost another minute after the network was back.
-      if (category !== null || transport) deps.episode.switches = 0;
-      if (transport) {
-        // The failure is the network's, not the account's: no rest, and the
-        // evidence decides whether this is one endpoint or no network at all
-        // (see TransportMemory). The first transport failure of a stretch moves
-        // to the next candidate once; the second, with no provider answer in
-        // between, is the network and the run waits on its own account.
-        // AND A MOVE IS ONLY WORTH MAKING IF IT TEACHES SOMETHING (owner ruling
-        // 2026-12-23): when every candidate reaches the endpoint that did not
-        // answer — sibling accounts behind one host — there is nothing to learn,
-        // so this is the wait from the start, not after a wasted hop.
-        const host = account === undefined ? (previous.split("/")[0] ?? "unknown") : transportHost(account);
-        const evidence = transportMemory.noteTransportFailure(host);
-        offline = evidence.offline || !verdict.anotherEndpoint;
-        deps.debug(
-          `no answer from ${host} (${evidence.hosts.join(", ")}): ${
-            offline
-              ? `the network is out — waiting ${String(OFFLINE_WAIT_MS)}ms on ${previous}`
-              : "every candidate reaches the same endpoint — waiting instead of moving"
-          }`,
-        );
-      } else if (text.trim() !== "") {
-        // A provider answered, even with an error: the network is up, so the
-        // next transport failure is that endpoint's own trouble again.
-        transportMemory.noteAnswer();
-      }
-      // The failed account's own words decide its rest, and the rest is written
-      // for EVERY session on this machine (rests.ts): a monthly quota that ends
-      // on a date must not be asked again in an hour. Only a reason another
-      // account can fix rests it — a bad request would repeat everywhere, so it
-      // is switched away from without being rested.
-      if (verdict.rest !== null) {
-        const rest = verdict.rest;
-        if (rest.placement === "process") {
-          // A bare rate limit writes no shared rest (owner rule 5) — but the
-          // process remembers, so two accounts that both answer 429 cannot
-          // switch back and forth.
-          bareRests.mark(rest.account, rest.until, now);
-          deps.debug(`bare rate limit on ${rest.account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
-        } else {
-          deps.rests?.mark(rest.account, rest.until, now);
-          deps.debug(`resting ${rest.account} until ${new Date(rest.until).toISOString()} (${category})`);
-        }
+      offline = step.offline;
+      const { category, rest } = step.verdict;
+      // The failed account's own words decide its rest, and it is written for EVERY
+      // session on this machine: a monthly quota that ends on a date must not be
+      // asked again in an hour. Only a reason another account can fix rests it.
+      if (rest?.placement === "shared") {
+        deps.rests?.mark(rest.account, rest.until, now);
+        deps.debug(`resting ${rest.account} until ${new Date(rest.until).toISOString()} (${category})`);
       }
       restingNow = { ...bareRests.read(now), ...(deps.rests?.read(now) ?? {}) };
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
