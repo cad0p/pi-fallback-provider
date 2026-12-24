@@ -414,7 +414,7 @@ type CoreState = {
   own: Map<string, OwnWalk>;
   /** The conversations whose last run failed and that may still go on (being decided, or waiting for the next try), with
    * how many calls are at it: `recover()` may look at one that is under way. */
-  going: Map<string, number>;
+  going: Map<string, { calls: number; stopped: boolean }>;
 };
 
 type OwnWalk = { cursor: number; readonly episode: EpisodeState; readonly bare: BareRests; readonly transport: TransportMemory };
@@ -430,8 +430,9 @@ function ownWalkOf(state: CoreState, conversationId: ConversationIdLike): OwnWal
 }
 
 /** Where whoever waits for a conversation's answer (the subagents' engine) asks whether a run that failed is the end of
- * it: `(conversation) => boolean`, true while this half may still go on with another model. */
+ * it: `asks` is true while this half may still go on with another model, and `stop` has it not go on. */
 export const GOES_ON = Symbol.for("pi.goes-on");
+export type GoesOn = { asks(conversation: string): boolean; stop(conversation: string): void };
 
 /** What the extension of a host remembers, for `recover()` in the same process. */
 const states = new WeakMap<AccountsHost, CoreState>();
@@ -1200,13 +1201,14 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return afterRunEnd(host, signal, state);
   }
   // Said before anything is awaited: whoever waits for this conversation's answer asks at once.
-  state.going.set(chat, (state.going.get(chat) ?? 0) + 1);
+  const going = state.going.get(chat) ?? { calls: 0, stopped: false };
+  state.going.set(chat, going);
+  going.calls += 1;
   try {
     await afterRunEnd(host, signal, state);
   } finally {
-    const others = (state.going.get(chat) ?? 1) - 1;
-    if (others === 0) state.going.delete(chat);
-    else state.going.set(chat, others);
+    going.calls -= 1;
+    if (going.calls === 0) state.going.delete(chat);
   }
 }
 
@@ -1350,16 +1352,13 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
     return;
   }
 
-  const ownList = async (): Promise<ModelScopeLike | undefined> => {
-    try {
-      const list = await host.modelScope?.(conversationId);
-      return list?.own === true ? list : undefined;
-    } catch (error) {
-      log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
-      return undefined;
-    }
-  };
-  const own = await ownList();
+  let own: ModelScopeLike | undefined;
+  try {
+    const list = await host.modelScope?.(conversationId);
+    if (list?.own === true) own = list;
+  } catch (error) {
+    log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
+  }
   if (own !== undefined) {
     state.handled.add(key);
     await goOnWithOwnList({
@@ -1378,8 +1377,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       stands: async () => {
         const current = await conversation!.live().catch(() => undefined);
         if (current === undefined || current.run !== undefined || String(current.runFailure?.taskId ?? taskId) !== taskId) return false;
-        // The list is empty once the agent was stopped, and a file edited meanwhile holds from the next failure on.
-        return ((await ownList())?.order.length ?? 0) > 0;
+        return state.going.get(String(conversationId))?.stopped !== true;
       },
     });
     return;
@@ -1774,7 +1772,14 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
 export default function createAccountsExtension(host: AccountsHost): ExtensionLike {
   const state = newState(host?.delay);
   if (host) states.set(host, state);
-  (globalThis as Record<symbol, unknown>)[GOES_ON] = (conversation: string): boolean => state.going.has(conversation);
+  const goesOn: GoesOn = {
+    asks: (conversation) => state.going.get(conversation)?.stopped === false,
+    stop: (conversation) => {
+      const going = state.going.get(conversation);
+      if (going !== undefined) going.stopped = true;
+    },
+  };
+  (globalThis as Record<symbol, unknown>)[GOES_ON] = goesOn;
   if (typeof host?.on === "function") {
     try {
       host.on("run_end", (event: RunEndSignal) => handleRunEnd(host, event, state));
