@@ -965,6 +965,18 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.lines.at(-1)!.kind).toBe(MODEL_SWITCH_LINE_KIND);
   });
 
+  it.each(["pi.user", "pi.harness.input"])("a message stored as %s begins a new turn, so earlier failures don't count", async (kind) => {
+    const { host, conv, ext } = setup();
+    const say = (id: string) => conv.entriesList.push({ id, kind, model: [{ role: "user", content: "again" }] });
+    const accounts = ["anthropic", "anthropic-2", "anthropic-3", "anthropic"];
+    for (const [i, account] of accounts.entries()) {
+      say(`user-t${i}`);
+      await fire(host, ext, conv.failRun(account, "400 Bad Request: bad tools", `t${i}`));
+    }
+    expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2", "anthropic-3", "anthropic", "anthropic-2"]);
+    expect(conv.lines.map((line) => line.kind)).toEqual(accounts.map(() => SWITCH_LINE_KIND));
+  });
+
   it("writes the model line and the continue once, however often the run end arrives", async () => {
     const { host, conv, ext } = setup(ROWS, SCOPE);
     await fire(host, ext, conv.failRun("anthropic", LIMIT, "t1"));

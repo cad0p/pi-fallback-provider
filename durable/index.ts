@@ -385,6 +385,10 @@ function wentOnWith(state: CoreState, list: string, index: number, length: numbe
 const modelList = (conversationId: ConversationIdLike): string => `${String(conversationId)}:models`;
 const accountList = (conversationId: ConversationIdLike, base: string): string => `${String(conversationId)}:${base}`;
 
+/** The entry a message to the agent is stored as: pi-durable's own, and the one
+ * Pi Roam's harness places instead (its INPUT_ENTRY). */
+const INPUT_KINDS: ReadonlySet<string> = new Set(["pi.user", "pi.harness.input"]);
+
 function newState(delay?: FallbackDelayPolicy): CoreState {
   return {
     handled: new Set(),
@@ -535,7 +539,7 @@ async function turnAttempts(
   let named = failed;
   for (const entry of items) {
     // A person's turn is the boundary: what came before it is another turn.
-    if (entry.kind === "pi.user") break;
+    if (INPUT_KINDS.has(entry.kind)) break;
     // A closing line already told this turn's story (every account tried, or
     // every account resting): the turn is spent, and another event must not
     // tell the person the same thing again.
