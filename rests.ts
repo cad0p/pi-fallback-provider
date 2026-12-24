@@ -245,6 +245,7 @@ export function readRests(dir: string, warn: Warn = () => {}, now: number = Date
     try {
       parsed = JSON.parse(readFileSync(path, "utf-8"));
     } catch (err) {
+      if ((err as { code?: unknown } | null)?.code === "ENOENT") continue; // another session ended it just now
       warn(`fallback rest unreadable in ${name} (${String(err)}); treating it as none`);
       continue;
     }
