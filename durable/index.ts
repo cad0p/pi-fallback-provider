@@ -788,6 +788,8 @@ async function switchModel(options: {
           log(host, `fallback-accounts: continue for the model switch was busy; the next run uses ${candidate.to}`);
         }
       } catch (error) {
+        // Not placed (a harness that closes): recover() may still place it.
+        state.handled.delete(`${String(options.conversationId)}:${options.taskId}`);
         log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
       }
       return true;
@@ -1361,6 +1363,8 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
           log(host, `fallback-accounts: continue for ${String(conversationId)} was busy; the next run uses ${next}`);
         }
       } catch (error) {
+        // Not placed (a harness that closes): recover() may still place it.
+        state.handled.delete(key);
         log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
       }
       return true;

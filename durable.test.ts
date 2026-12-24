@@ -1016,6 +1016,23 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2", "anthropic-3"]);
   });
 
+  it("places the continue at the next recover when it could not be placed", async () => {
+    const { host, conv, ext } = setup();
+    const place = conv.continue.bind(conv);
+    conv.continue = async () => {
+      throw new Error("closing");
+    };
+    const signal = conv.failRun("anthropic", "quota exceeded", "t1");
+    await fire(host, ext, signal);
+    expect(conv.continues).toHaveLength(0);
+    // The harness opens again, and the chat is still on the account that failed.
+    conv.continue = place;
+    conv.modelRef = { provider: "anthropic", modelId: MODEL_ID };
+    await recover(host, ["c1"]);
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+    expect(conv.lines).toHaveLength(1);
+  });
+
   it("walks the person's list from the top, skipping the model the chat is already on", async () => {
     // The CLI's fresh cursor: the list is walked from its first entry, and the
     // current model is skipped. Here the chat is on second, so the FIRST model
