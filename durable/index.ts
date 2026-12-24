@@ -452,7 +452,7 @@ type CoreState = {
   failing: Map<string, EpisodeState>;
 };
 
-type Going = { readonly run: string; calls: number; stopped: boolean; wentOn: boolean };
+type Going = { readonly run: string; calls: number; stopped: boolean; wentOn: boolean; serves?: RunEndSignal["serves"] };
 
 /** How long a process that never looks at its failed runs may say that they go on. */
 const STARTING_MS = 30_000;
@@ -1283,6 +1283,9 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     going = { run, calls: 0, stopped: state.stoppedEarly.delete(chat), wentOn: false };
     state.going.set(chat, going);
   }
+  going.serves ??= signal.serves;
+  // A host can tell of one end twice: its own event, and this extension's hook. The first is being followed already.
+  if (run !== "" && going.calls > 0) return;
   going.calls += 1;
   try {
     await afterRunEnd(host, signal, state);
@@ -1397,6 +1400,8 @@ function accountCandidates(options: {
     .filter((id) => !tried.has(id) && !isResting(resting, id, now));
   return [...eligible.filter((id) => servable.includes(id)), ...eligible.filter((id) => !servable.includes(id))];
 }
+
+const idOf = (id: unknown): string | undefined => (typeof id === "string" || typeof id === "number" ? String(id) : undefined);
 
 async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: CoreState): Promise<void> {
   const { conversationId } = signal;
@@ -1565,7 +1570,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       errorText,
       taskId,
       now,
-      serves: signal.serves,
+      serves: (model) => state.going.get(String(conversationId))?.serves?.(model) ?? true,
       stands: async (on) => {
         const going = state.going.get(String(conversationId));
         if (going === undefined || going.run !== String(signal.taskId ?? "") || going.stopped) return false;
@@ -2064,9 +2069,10 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
               kind,
               reason,
               detail: typeof record.detail === "string" ? record.detail : undefined,
-              taskId: typeof record.taskId === "string" ? record.taskId : undefined,
-              first: typeof record.first === "string" ? record.first : undefined,
-              last: typeof record.last === "string" ? record.last : undefined,
+              // pi-durable numbers its tasks and entries.
+              taskId: idOf(record.taskId),
+              first: idOf(record.first),
+              last: idOf(record.last),
               ...(typeof models?.getModel !== "function"
                 ? {}
                 : { serves: ({ provider, modelId }: AccountModel) => models.getModel!(provider, modelId) !== undefined }),
