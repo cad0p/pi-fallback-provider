@@ -5,10 +5,11 @@
  *
  * The durable half only switches accounts after a run has ENDED in
  * `model_error` and only when the error is one a different account can fix:
- * the provider's limit was reached, the account is out of credit, or the
- * account is signed out. A bad request, a context overflow, a content filter,
- * a missing model, a network/transport failure or a provider-side 5xx/overload
- * is the same on every account, so it never switches.
+ * the provider's limit was reached, the account is out of credit, the account
+ * is signed out, or the provider refuses the WORKSPACE that account's key
+ * belongs to. A bad request, a context overflow, a content filter, a missing
+ * model, a network/transport failure or a provider-side 5xx/overload is the
+ * same on every account, so it never switches.
  *
  * The patterns come from pi-ai's real error shapes (its
  * NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN and the wording providers send)
@@ -19,7 +20,7 @@
  * can import this module.
  */
 
-export type AccountErrorCategory = "limit" | "credit" | "signed-out";
+export type AccountErrorCategory = "limit" | "credit" | "signed-out" | "refused";
 
 /** Rest when the error text names no reset time (limit / out of credit). */
 export const DEFAULT_REST_MS = 60 * 60 * 1000;
@@ -39,6 +40,21 @@ export const CREDIT_REST_MS = 5 * 60 * 1000;
 
 /** Rest for a signed-out account: only the person can fix it. */
 export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Rest for an account whose WORKSPACE its provider refuses (OpenCode Go's
+ * "403 Workspace access denied"), which is a fact about the account and not a
+ * burst: only the person can repair the workspace's plan or access.
+ *
+ * ONE HOUR, NOT A DAY (owner, 2026-12-24; measured on pier: thirteen OpenCode Go
+ * accounts of one provider answered 403 "Workspace access denied" on EVERY turn,
+ * so a chat spent thirteen refusals — about 6 s — before it reached an account
+ * that answered, and did it again on the next turn, because nothing rested
+ * them). A day would hide a workspace the person repairs within the hour; an
+ * hour costs at most thirteen cheap refusals an hour, and a walk skips a
+ * resting account without a request at all.
+ */
+export const REFUSED_REST_MS = 60 * 60 * 1000;
 
 /** How long a BARE rate limit — a 429, "too many requests" or "rate limit"
  * that names NO reset time — rests an account, and only in the process that
@@ -98,6 +114,37 @@ const LIMIT_RULES: readonly Rule[] = [
   { category: "limit", pattern: /allowance (?:reached|exhausted)/i },
 ];
 
+/**
+ * A WORKSPACE the provider refuses, which is the account's own standing and not
+ * one model's: another account of the same provider may still answer.
+ *
+ * MEASURED (OpenCode Go, pier, 2026-12-24): the body is
+ * `{"type":"error","error":{"type":"permission_error","message":"Workspace access denied"}}`
+ * with HTTP 403, and the same key answers it on the inference endpoint, on Zen's
+ * metering endpoint and from another machine, so nothing the client sends is
+ * involved. OpenCode Console says the same about a workspace whose Go
+ * subscription ended or lapsed (anomalyco/opencode#58314, #68520).
+ *
+ * ONLY WORDS ABOUT THE WORKSPACE OR THE ACCOUNT COUNT: a 403 is also what one
+ * MODEL the plan does not include answers ("Model access is disabled", "Model
+ * glm-5 is not enabled for this workspace" — which names a workspace and is
+ * still about one model), and what one refused request answers. Resting an
+ * account for those would hide an account that is fine everywhere else, so
+ * there is no rule for a bare 403, none for `permission_error` alone, and none
+ * that keys on the type field beside any mention of a workspace (security read,
+ * 2026-12-24: it caught the model wording above, and two lookaheads over a long
+ * error page went quadratic — 40 KB took 4.3 s).
+ */
+const REFUSED_RULES: readonly Rule[] = [
+  // "Workspace access denied" (OpenCode Go's API) / "Workspace access
+  // restricted" (its Console, anomalyco/opencode#58314).
+  { category: "refused", pattern: /workspace (?:access )?(?:denied|restricted|suspended)/i },
+  // "An active OpenCode Go subscription is required to use Go models": the
+  // workspace's plan lapsed or ended, which is the account's, not a model's.
+  // One to four words, because the plan's name has two ("OpenCode Go").
+  { category: "refused", pattern: /active (?:[\w.-]+ ){1,4}subscription is required/i },
+];
+
 /** Signed out / invalid credentials: another account may still be signed in. */
 const SIGNED_OUT_RULES: readonly Rule[] = [
   { category: "signed-out", pattern: /invalid[ _-]?api[ _-]?key/i },
@@ -125,7 +172,10 @@ const SIGNED_OUT_RULES: readonly Rule[] = [
   { category: "signed-out", pattern: /(?<![a-z0-9])401(?![a-z0-9])/ },
 ];
 
-const RULES: readonly Rule[] = [...CREDIT_RULES, ...LIMIT_RULES, ...SIGNED_OUT_RULES];
+// Order is the answer: a credit or limit body is never a standing refusal (it
+// may quote a workspace), and a refusal's own words win over the "unauthorized"
+// a 403 body sometimes also carries.
+const RULES: readonly Rule[] = [...CREDIT_RULES, ...LIMIT_RULES, ...REFUSED_RULES, ...SIGNED_OUT_RULES];
 
 /**
  * Classify one provider error text. Answers the reason another account can
@@ -146,6 +196,7 @@ export function classifyAccountError(text: string | null | undefined): AccountEr
 export function accountErrorLabel(category: AccountErrorCategory): string {
   if (category === "credit") return "out of credit";
   if (category === "signed-out") return "signed out";
+  if (category === "refused") return "refused by its provider";
   return "limit reached";
 }
 
@@ -203,6 +254,7 @@ export function accountReason(
   const parsed = parseResetAt(text, now);
   const clock = parsed === undefined ? "" : ` (resets ${clockOf(parsed, now)})`;
   if (category === "signed-out") return "is signed out";
+  if (category === "refused") return `is refused by its provider${clock}`;
   if (category === "limit") return `reached its usage limit${clock}`;
   if (category === "credit") return parsed === undefined ? "is out of credit" : `reached its usage limit${clock}`;
   return "failed (a provider error)";
@@ -379,7 +431,14 @@ export function restFor(text: string | null | undefined, category: AccountErrorC
     // time and not the cap (maintainer review, 2026-12-23).
     return { until: Math.min(parsed, now + MAX_REST_MS), why, reset: parsed };
   }
-  const pause = why === "signed-out" ? SIGNED_OUT_REST_MS : why === "credit" ? CREDIT_REST_MS : DEFAULT_REST_MS;
+  const pause =
+    why === "signed-out"
+      ? SIGNED_OUT_REST_MS
+      : why === "credit"
+        ? CREDIT_REST_MS
+        : why === "refused"
+          ? REFUSED_REST_MS
+          : DEFAULT_REST_MS;
   return { until: Math.min(now + pause, now + MAX_REST_MS), why };
 }
 
@@ -396,6 +455,7 @@ export function restUntilFor(text: string | null | undefined, category: AccountE
  *   "is at its limit until 17:00 UTC"
  *   "is at its limit, and the provider named no reset time"
  *   "is signed out"
+ *   "is refused by its provider"
  *   "failed (a provider error)"
  *
  * This is the same table {@link accountReason} reads (a quota that NAMES a
@@ -409,6 +469,7 @@ export function restUntilFor(text: string | null | undefined, category: AccountE
  */
 export function restingWords(rest: Rest, now: number): string {
   if (rest.why === "signed-out") return "is signed out";
+  if (rest.why === "refused") return "is refused by its provider";
   if (rest.why === "error") return "failed (a provider error)";
   const clock = rest.reset === undefined ? "" : ` until ${clockOf(rest.reset, now)}`;
   if (rest.why === "credit" && rest.reset === undefined) return "is out of credit";
@@ -416,10 +477,11 @@ export function restingWords(rest: Rest, now: number): string {
   return `is at its limit${clock}`;
 }
 
-/** Whether a reason is one only the person can end (a top-up, a new sign-in),
- * which is what makes the sentence carry advice instead of a time. */
-export function isSelfFixable(why: RestWhy): why is "credit" | "signed-out" {
-  return why === "credit" || why === "signed-out";
+/** Whether a reason is one only the person can end (a top-up, a new sign-in, a
+ * workspace repaired in the provider's console), which is what makes the
+ * sentence carry advice instead of a time. */
+export function isSelfFixable(why: RestWhy): why is "credit" | "signed-out" | "refused" {
+  return why === "credit" || why === "signed-out" || why === "refused";
 }
 
 /**
