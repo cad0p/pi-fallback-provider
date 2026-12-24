@@ -399,6 +399,8 @@ API or on Node:
   ordered-account selection with resting accounts (`nextAccount`,
   `earliestRestEnd`, `markResting`, `isResting`, `clearResting`,
   `pruneResting`).
+- `@cad0p/pi-fallback-provider/providers` — the names a person writes
+  (`opencode-go-2`) to Pi Roam's own provider ids and back
 
 The deciding itself is one piece of code, not one per surface: the CLI
 extension (`boundary.ts`) and the durable half (`durable/index.ts`, loaded by
