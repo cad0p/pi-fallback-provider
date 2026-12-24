@@ -979,6 +979,29 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)).toHaveLength(1);
   });
 
+  it("goes on down the list after a switch, for accounts and for models, as the CLI does", async () => {
+    const accounts = ["anthropic", "anthropic-2", "anthropic-3"];
+    const { host, conv, ext } = setup([{ base: "anthropic", order: accounts, auto: true, accounts: accounts.map((id) => ({ id })) }]);
+    const turn = async (from: string, id: string) => {
+      conv.entriesList.push({ id: "user-" + id, kind: "pi.user", model: [{ role: "user", content: "again" }] });
+      await fire(host, ext, conv.failRun(from, "400 bad request", id));
+      return conv.configured.at(-1)?.provider;
+    };
+
+    // No account rests after a bad request, so the first one could be asked again.
+    expect(await turn("anthropic", "t1")).toBe("anthropic-2");
+    expect(await turn("anthropic-2", "t2")).toBe("anthropic-3");
+    expect(await turn("anthropic-3", "t3")).toBe("anthropic");
+
+    const rows = ["anthropic", "openai-codex", "google"].map((base) => ({ base, order: [base], auto: true, accounts: [{ id: base }] }));
+    const models = setup(rows, { order: ["anthropic/claude-sonnet-4", "openai-codex/gpt-5.1-codex", "google/gemini-3-pro"], auto: true });
+    await fire(models.host, models.ext, models.conv.failRun("anthropic", "400 bad request", "m1"));
+    expect(models.conv.configured.at(-1)?.provider).toBe("openai-codex");
+    models.conv.entriesList.push({ id: "user-m2", kind: "pi.user", model: [{ role: "user", content: "again" }] });
+    await fire(models.host, models.ext, models.conv.failRun("openai-codex", "400 bad request", "m2", "gpt-5.1-codex"));
+    expect(models.conv.configured.at(-1)?.provider).toBe("google");
+  });
+
   it("walks the person's list from the top, skipping the model the chat is already on", async () => {
     // The CLI's fresh cursor: the list is walked from its first entry, and the
     // current model is skipped. Here the chat is on second, so the FIRST model

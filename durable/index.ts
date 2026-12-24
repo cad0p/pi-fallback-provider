@@ -74,6 +74,7 @@ import {
   buildDelayPolicy,
   buildModelOrder,
   createEpisodeState,
+  indexOfScoped,
   restEntry,
   isResting,
   markResting,
@@ -364,7 +365,19 @@ type CoreState = {
   /** How long to wait between switches: the policy default (the CLI's own 2 s
    * growing to 60 s) unless the host states one (host.delay). */
   delay: FallbackDelayPolicy;
+  /** Where the next walk of a list starts: after the entry the chat last went on
+   * with, as the CLI's cursor (index.ts `fallbackCursor`), and like that one only
+   * in this process. Per chat, one for its model list and one for each row. */
+  cursors: Map<string, number>;
 };
+
+/** Remembers that a chat went on with entry `index` of a list of `length`. */
+function wentOnWith(state: CoreState, list: string, index: number, length: number): void {
+  if (index >= 0) state.cursors.set(list, (index + 1) % length);
+}
+
+const modelList = (conversationId: ConversationIdLike): string => `${String(conversationId)}:models`;
+const accountList = (conversationId: ConversationIdLike, base: string): string => `${String(conversationId)}:${base}`;
 
 function newState(delay?: FallbackDelayPolicy): CoreState {
   return {
@@ -373,6 +386,7 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     bare: {},
     episode: createEpisodeState(),
     delay: delay ?? buildDelayPolicy({}),
+    cursors: new Map(),
   };
 }
 
@@ -582,11 +596,9 @@ type ModelCandidate = {
  * The models to go on with, in the person's order, minus every model whose row
  * has no account awake right now.
  *
- * THE WALK IS THE CLI'S OWN FUNCTION (policy.ts `buildModelOrder`) at the cursor a
- * FRESH session has: the person's list from the top, wrapping, the current model
- * skipped. That is the honest stateless reading of an ordered scope — the durable
- * half has no cursor to carry between runs — and it means the person's first
- * choice is always tried first, whatever model the chat happened to be on.
+ * THE WALK IS THE CLI'S OWN FUNCTION (policy.ts `buildModelOrder`) at the CLI's
+ * cursor: the person's list from the top, and once the chat has switched, from the
+ * entry after the one it went on with; wrapping, the current model skipped.
  *
  * A model's row is its provider: when every account of that row is resting (the
  * row is used up) or the person's list carries no account for it at all, the
@@ -602,11 +614,12 @@ function modelCandidates(options: {
   groups: readonly AccountGroup[];
   resting: RestingUntil;
   now: number;
+  cursor: number;
   /** Never a model of `row`: an endpoint that did not answer is not made
    * reachable by moving to another model served behind it. */
   skipRow?: boolean;
 }): ModelCandidate[] {
-  const walk = buildModelOrder(options.scope, options.row, options.model, 0);
+  const walk = buildModelOrder(options.scope, options.row, options.model, options.cursor);
   const awake = (group: AccountGroup): string[] =>
     orderOf(group).filter((id) => !isResting(options.resting, id, options.now));
   const out: ModelCandidate[] = [];
@@ -699,6 +712,7 @@ async function switchModel(options: {
     groups: options.groups,
     resting: options.resting,
     now: options.now,
+    cursor: state.cursors.get(modelList(options.conversationId)) ?? 0,
     ...(options.skipFailedRow === true ? { skipRow: true } : {}),
   });
   if (candidates.length === 0) return "none";
@@ -735,6 +749,10 @@ async function switchModel(options: {
         }
       }
       if (account === undefined) return false;
+      const { provider, id } = parseModelEntry(candidate.to);
+      wentOnWith(state, modelList(options.conversationId), indexOfScoped(scope, provider, id), scope.length);
+      const accounts = orderOf(findGroup(options.groups, candidate.row)!);
+      wentOnWith(state, accountList(options.conversationId, candidate.row), accounts.indexOf(account), accounts.length);
       // The same rule as the account line: one plain sentence, the raw answer in `detail`.
       const text = `Switched model from ${fromModel} to ${candidate.to}: ${options.from} ${accountReason(
         options.category,
@@ -1138,7 +1156,13 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // (`settle.ts`'s walk skips a tried one anyway, so leaving it in the list only
   // invented a pass that could come back with nothing), servable ones first (a
   // stale "not servable" then costs one try, never the only account).
-  const eligible = order.filter((id) => id !== from && !tried.has(id) && !isResting(resting, id, now));
+  const walk = buildModelOrder(
+    order.map((id) => ({ model: { provider: id, id: modelId } })),
+    from,
+    modelId,
+    state.cursors.get(accountList(conversationId, group.base)) ?? 0,
+  ).map(({ provider: id }) => id);
+  const eligible = walk.filter((id) => !tried.has(id) && !isResting(resting, id, now));
   const candidates = [
     ...eligible.filter((id) => servable.includes(id)),
     ...eligible.filter((id) => !servable.includes(id)),
@@ -1308,6 +1332,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
         log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
         return false;
       }
+      wentOnWith(state, accountList(conversationId, group.base), order.indexOf(next), order.length);
       // ONE PLAIN SENTENCE, AND THE RAW ANSWER KEPT BESIDE IT (2026-12-23). The
       // provider's own error text was appended here, so a person read
       // "because out of credit: 402: {"type":"insufficient_quota",…}" — the
