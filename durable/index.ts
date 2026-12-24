@@ -52,7 +52,7 @@
  *   host.accounts.groups() -> AccountGroup[]        (read only)
  *   host.conversation(id)  -> ConversationHost      (committed reads + mutations)
  *   host.resting?.load()/save(map)                  (optional durable rest store)
- *   host.modelScope?.()    -> ModelScopeLike        (optional: the person's ordered
+ *   host.modelScope?.(id)  -> ModelScopeLike        (optional: one conversation's ordered
  *                                                    model list; off unless auto is true)
  *   host.on?.("run_end", handler)                   (hosts without pi-durable 1.10 onRunEnd)
  *   host.now?.()                                    (clock, default Date.now)
@@ -253,7 +253,7 @@ export type ConversationHost = {
   /** Resolves once the conversation's NEXT request runs on this model: a
    * continue follows at once, and on the account that ran out it would fail
    * again and be blamed on this one. Rejects when that does not happen. */
-  configure(change: { readonly model: ModelRefLike }): Promise<void>;
+  configure(change: { readonly model: ModelRefLike; readonly thinking?: string }): Promise<void>;
   /** Submit a continue; a known requestId answers "duplicate" without writing. */
   continue(requestId: string): Promise<"placed" | "duplicate" | "busy">;
   /** Write one passive chat line; a known requestId is a no-op (no duplicate line). */
@@ -297,12 +297,13 @@ export type AccountsHost = {
     load(): RestingUntil | Promise<RestingUntil>;
     save(resting: RestingUntil): Promise<void> | void;
   };
-  /** The person's ordered model scope (see {@link ModelScopeLike}); read at
-   * each call, so a change needs no restart. Absent is no model fallback.
+  /** The ordered model scope of one conversation (see {@link ModelScopeLike}): a
+   * helper's own when its agent file has one, else the person's. Read at each
+   * call, so a change needs no restart. Absent is no model fallback.
    *
    * Named modelScope, not models: a durable host already has a `models` of its
    * own (pc-agentd's classifier catalog), and one object cannot be two things. */
-  readonly modelScope?: () => ModelScopeLike | undefined | Promise<ModelScopeLike | undefined>;
+  readonly modelScope?: (conversationId: ConversationIdLike) => ModelScopeLike | undefined | Promise<ModelScopeLike | undefined>;
   readonly on?: (event: string, handler: (event: RunEndSignal) => unknown) => unknown;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
@@ -516,16 +517,34 @@ async function turnAttempts(
   return { attempts: out.reverse(), closed };
 }
 
-/** The person's ordered model scope as the shared policy walk reads it: each
- * entry parsed the way pi parses a scoped model ("provider/id", the id may carry
- * slashes). A malformed entry is dropped, never guessed. */
-function modelScopeOf(order: readonly string[]): ScopedModelLike[] {
-  const scope: ScopedModelLike[] = [];
+const THINKING_LEVELS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** One entry of a scope, with the thinking level written after it. */
+type ScopeEntry = ScopedModelLike & { readonly thinking?: string };
+
+/** Whether "pattern" (a provider, "*" for any letters) names the row "base". */
+function namesRow(pattern: string, base: string): boolean {
+  const parts = pattern.toLowerCase().split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${parts.join(".*")}$`).test(base.toLowerCase());
+}
+
+/** The ordered model scope as the shared policy walk reads it: each entry parsed
+ * the way pi parses a scoped model ("provider/id", the id may carry slashes, an
+ * optional ":level" at the end). A provider with a "*" is every row it names, in
+ * the account list's order. A malformed entry is dropped, never guessed, and so
+ * is one with a "*" in the model id: no model list is at hand here. */
+function modelScopeOf(order: readonly string[], groups: readonly AccountGroup[]): ScopeEntry[] {
+  const scope: ScopeEntry[] = [];
   for (const entry of order) {
     if (typeof entry !== "string") continue;
-    const parsed = parseModelEntry(entry.trim());
-    if (parsed.provider === "" || parsed.id === "") continue;
-    scope.push({ model: parsed });
+    const text = entry.trim();
+    const colon = text.lastIndexOf(":");
+    const level = colon === -1 ? "" : text.slice(colon + 1);
+    const thinking = THINKING_LEVELS.has(level) ? { thinking: level } : {};
+    const { provider, id } = parseModelEntry(THINKING_LEVELS.has(level) ? text.slice(0, colon) : text);
+    if (provider === "" || id === "" || id.includes("*")) continue;
+    const rows = provider.includes("*") ? groups.map(({ base }) => base).filter((base) => namesRow(provider, base)) : [provider];
+    for (const row of rows) scope.push({ model: { provider: row, id }, ...thinking });
   }
   return scope;
 }
@@ -555,6 +574,8 @@ type ModelCandidate = {
   readonly id: string;
   readonly to: string;
   readonly accounts: readonly string[];
+  /** The level written after the model; left out, the chat keeps its own. */
+  readonly thinking?: string;
 };
 
 /**
@@ -575,7 +596,7 @@ type ModelCandidate = {
  * `<row>-<n>`-spelled entry names first: a person who wrote the account meant it.
  */
 function modelCandidates(options: {
-  scope: readonly ScopedModelLike[];
+  scope: readonly ScopeEntry[];
   row: string;
   model: string;
   groups: readonly AccountGroup[];
@@ -606,9 +627,11 @@ function modelCandidates(options: {
     const preferred = available.filter((id) => servable.includes(id));
     const ordered = preferred.length > 0 ? preferred : available;
     const named = group.base !== entry.provider && ordered.includes(entry.provider) ? entry.provider : undefined;
+    const written = options.scope.find(({ model }) => model.provider === entry.provider && model.id === entry.id);
     out.push({
       row: group.base,
       id: entry.id,
+      ...(written?.thinking === undefined ? {} : { thinking: written.thinking }),
       to: `${entry.provider}/${entry.id}`,
       accounts: named === undefined ? ordered : [named, ...ordered.filter((id) => id !== named)],
     });
@@ -637,6 +660,7 @@ export type ModelWalkOutcome = "switched" | "none" | "absent";
 async function switchModel(options: {
   host: AccountsHost;
   state: CoreState;
+  conversationId: ConversationIdLike;
   conversation: ConversationHost;
   groups: readonly AccountGroup[];
   resting: RestingUntil;
@@ -658,13 +682,13 @@ async function switchModel(options: {
   if (typeof host.modelScope !== "function") return "absent";
   let models: ModelScopeLike | undefined;
   try {
-    models = await host.modelScope();
+    models = await host.modelScope(options.conversationId);
   } catch (error) {
     log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
     return "absent";
   }
   if (!models || models.auto !== true || !Array.isArray(models.order)) return "absent";
-  const scope = modelScopeOf(models.order);
+  const scope = modelScopeOf(models.order, options.groups);
   if (scope.length === 0) return "absent";
   const row = rowOf(options.groups, options.from);
   const fromModel = `${row}/${options.modelId}`;
@@ -703,7 +727,7 @@ async function switchModel(options: {
           continue;
         }
         try {
-          await conversation.configure({ model: target });
+          await conversation.configure({ model: target, ...(candidate.thinking === undefined ? {} : { thinking: candidate.thinking }) });
           account = candidateAccount;
           break;
         } catch (error) {
@@ -1031,6 +1055,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     const walked = await switchModel({
       host,
       state,
+      conversationId,
       conversation,
       groups,
       resting: restingAt,
@@ -1131,6 +1156,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     switchModel({
       host,
       state,
+      conversationId,
       conversation: conversation!,
       groups,
       resting,

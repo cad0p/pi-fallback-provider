@@ -59,7 +59,7 @@ class FakeConversation implements ConversationHost {
   modelRef: { provider: string; modelId: string } = { provider: "anthropic", modelId: MODEL_ID };
   lines: ChatLine[] = [];
   continues: Array<{ requestId: string; status: string }> = [];
-  configured: Array<{ provider: string; modelId: string }> = [];
+  configured: Array<{ provider: string; modelId: string; thinking?: string }> = [];
   lineByRequest = new Map<string, ChatLine>();
   continueByRequest = new Map<string, string>();
   configureError: Error | undefined;
@@ -86,9 +86,9 @@ class FakeConversation implements ConversationHost {
     return { ...this.modelRef };
   }
 
-  async configure(change: { model: { provider: string; modelId: string } }): Promise<void> {
+  async configure(change: { model: { provider: string; modelId: string }; thinking?: string }): Promise<void> {
     if (this.configureError) throw this.configureError;
-    this.configured.push({ ...change.model });
+    this.configured.push({ ...change.model, ...(change.thinking === undefined ? {} : { thinking: change.thinking }) });
     this.modelRef = { ...change.model };
   }
 
@@ -178,7 +178,9 @@ class FakeHost implements AccountsHost {
   refuseUnknownEvents = false;
 
   readonly accounts = { groups: () => this.groups };
-  readonly modelScope = () => this.modelScopeState;
+  /** The list one helper brought of its own, by conversation. */
+  helperScopes = new Map<string, { order: readonly string[]; auto?: boolean }>();
+  readonly modelScope = (id: string | number) => this.helperScopes.get(String(id)) ?? this.modelScopeState;
   readonly resting = {
     load: () => ({ ...this.restingStore }),
     save: (resting: Record<string, number>) => {
@@ -1016,6 +1018,43 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     expect(line.data).toMatchObject({ why: "error", to: "openai-codex/gpt-5.1-codex" });
     expect(line.text).toContain("a provider error");
     expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+  });
+
+  it("goes on with the helper's own list, not the person's", async () => {
+    const { host, conv, ext } = setup(ROWS, { order: ["openai-codex/gpt-5.1-codex"], auto: true });
+    host.groups = [...host.groups, { base: "opencode-go", order: ["opencode-go"], auto: true, accounts: [{ id: "opencode-go" }] }];
+    host.helperScopes.set("c1", { order: ["opencode-go/deepseek-v4.1-flash"], auto: true });
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "opencode-go", modelId: "deepseek-v4.1-flash" });
+  });
+
+  it("stops a helper whose own list is empty, though the person's has a model left", async () => {
+    const { host, conv, ext } = setup(ROWS, SCOPE);
+    host.helperScopes.set("c1", { order: [], auto: true });
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured).toEqual([{ provider: "anthropic-2", modelId: "claude-sonnet-4" }]);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+  });
+
+  it("runs the next model at the level written after it", async () => {
+    const { host, conv, ext } = setup(ROWS, { order: ["openai-codex/gpt-5.1-codex:xhigh"], auto: true });
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex", thinking: "xhigh" });
+  });
+
+  it("takes a provider with a star as every row it names, and drops a star in the model id", async () => {
+    const { host, conv, ext } = setup(ROWS, { order: ["openai-codex/gpt-*", "mist*/devstral-2"], auto: true });
+    host.groups = [...host.groups, { base: "mistral", order: ["mistral"], auto: true, accounts: [{ id: "mistral" }] }];
+
+    await exhaustAnthropic(host, conv, ext);
+
+    expect(conv.configured.at(-1)).toEqual({ provider: "mistral", modelId: "devstral-2" });
   });
 
   it("falls through to the row's next account when one refuses the configure", async () => {
