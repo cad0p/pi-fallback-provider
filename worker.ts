@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
 import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
 import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
+import { parseMarks, type RequestMark } from "./billing.ts";
 import createAccountsExtension, {
   recover,
   type AccountsHost,
@@ -41,6 +42,16 @@ function readModels(): ReturnType<typeof parseModelScope> {
     return parseModelScope(readFileSync(accountsFilePath(), "utf8"));
   } catch {
     return undefined;
+  }
+}
+
+/** The person's request-marks.json (billing.ts), where the administrator laid it. A
+ * Pi without the file sends every request as it is. */
+function readMarks(): readonly RequestMark[] {
+  try {
+    return parseMarks(readFileSync(process.env.PC_REQUEST_MARKS_FILE?.trim() || "/etc/pi/request-marks.json", "utf8"));
+  } catch {
+    return [];
   }
 }
 
@@ -131,6 +142,7 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings?:
       },
     },
     modelScope: (id: ConversationIdLike) => modelsOf(id),
+    requestMarks: () => readMarks(),
     conversation: async (id: ConversationIdLike): Promise<ConversationHost | undefined> => {
       const open = harness.value;
       if (open === undefined || open === null || open.closing) return undefined;
