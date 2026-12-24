@@ -35,6 +35,8 @@ import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { planPayload } from "./billing";
+
 import {
   buildNativeAliasProvider,
   cachePath,
@@ -398,6 +400,9 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // Bridge back to pi's result type from the framework-free boundary types.
     return (await onBoundary(event, ctx)) as AgentBeforeSettleEventResult | undefined;
   });
+
+  // A row that names a budget says so in the body (billing.ts): `mistral-plan`.
+  pi.on("before_provider_request", (event, ctx) => planPayload(ctx.model?.provider, ctx.model?.api, event.payload));
 
   // Pre-announce the likely next model while pi retries; clear the banner
   // once a turn settles without an error.

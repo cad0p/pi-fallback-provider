@@ -7,13 +7,10 @@
 // until then no switch happens, never a wrong one). The conversation reads and
 // mutations go through Durable: configure the next account's model, submit a
 // continue with the deterministic request id, and write one passive chat line.
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
-import { AgentDoc, ConversationBusy, LiveDoc } from "@earendil-works/p4/v1/worker";
+import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
 import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
 import createAccountsExtension, {
   recover,
@@ -24,13 +21,7 @@ import createAccountsExtension, {
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
-import {
-  PROVIDER_ROWS_SQL,
-  modelChoiceOf,
-  providerNaming,
-  type ProviderNaming,
-  type ProviderThing,
-} from "./shared/providers.ts";
+import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
@@ -56,27 +47,6 @@ function readModels(): ReturnType<typeof parseModelScope> {
  * needs no faster answer than the turn that follows it. */
 const NAMING_MEMO_MS = 2_000;
 
-/**
- * The Pi's own store, or undefined: <XDG_DATA_HOME|$HOME/.local/share>/pi/pis/<pi>/server/store.sqlite,
- * the pi named "default" first (that is every Pi made by the installer).
- */
-function storeFile(): string | undefined {
-  const data = process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share");
-  const root = join(data, "pi", "pis");
-  let names: string[];
-  try {
-    names = readdirSync(root);
-  } catch {
-    return undefined;
-  }
-  names.sort((a, b) => (a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b)));
-  for (const name of names) {
-    const file = join(root, name, "server", "store.sqlite");
-    if (existsSync(file)) return file;
-  }
-  return undefined;
-}
-
 let namingMemo: { readonly at: number; readonly naming: ProviderNaming } | undefined;
 
 /**
@@ -84,20 +54,13 @@ let namingMemo: { readonly at: number; readonly naming: ProviderNaming } | undef
  * A store this cannot read is NO provider, never a wrong one: every translation
  * answers undefined, and the half then configures nothing and claims nothing.
  */
-function providerNamingNow(): ProviderNaming {
+function providerNamingNow(workerDir: string): ProviderNaming {
   const now = Date.now();
   if (namingMemo !== undefined && now - namingMemo.at < NAMING_MEMO_MS) return namingMemo.naming;
-  let naming = providerNaming([]);
+  let naming = providerNaming(undefined, [], []);
   try {
-    const file = storeFile();
-    if (file !== undefined) {
-      const db = new DatabaseSync(file, { readOnly: true });
-      try {
-        naming = providerNaming(db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[]);
-      } finally {
-        db.close();
-      }
-    }
+    const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
+    naming = readProviderNaming(workerDir, accounts);
   } catch (error) {
     try {
       reportError("pc.fallback-accounts: the Pi's model providers are unreadable", error as Error, BACKGROUND_CONTEXT);
@@ -109,20 +72,8 @@ function providerNamingNow(): ProviderNaming {
   return naming;
 }
 
-/** The thinking level the conversation has now, for the model choice a switch
- * writes (p4's ModelChoice carries one); "medium" when the agent doc is mute. */
-async function thinkingOf(open: any, conversationId: number, context: any): Promise<string> {
-  try {
-    const agent = await open.durable.snapshot(AgentDoc, conversationId, context);
-    const level = agent?.thinkingLevel;
-    return typeof level === "string" ? level : "medium";
-  } catch {
-    return "medium";
-  }
-}
-
 /** The host contract over Durable's harness; reads the current harness at each call. */
-function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }): AccountsHost {
+function roamHost(harness: { value: any }, workerDir: () => string, heldThings?: { readonly value?: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
   return {
     accounts: {
@@ -132,12 +83,12 @@ function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }
       // shared/providers.ts), so the adapter — the only side that knows its own
       // namings — names the conversation's model provider.
       accountOf: (model: ModelRefLike) =>
-        typeof model?.provider === "string" && model.provider !== "" ? providerNamingNow().nameOf(model.provider) : undefined,
+        typeof model?.provider === "string" && model.provider !== "" ? providerNamingNow(workerDir()).nameOf(model.provider) : undefined,
       // WHAT TO CONFIGURE FOR ONE OF THE DOCUMENT'S ACCOUNTS: the SAME model id on
       // the model provider that account is (an account switch, never a model one).
       // An account with no kept provider here is undefined: nothing is configured.
       modelFor: (account: string, modelId: string) => {
-        const provider = providerNamingNow().idOf(account);
+        const provider = providerNamingNow(workerDir()).idOf(account);
         return provider === undefined ? undefined : { provider, modelId };
       },
     },
@@ -173,12 +124,19 @@ function roamHost(harness: { value: any }, heldThings?: { readonly value?: any }
         configure: async (change) => {
           const agent = heldThings?.value?.agent;
           if (agent !== undefined && agent !== null && typeof agent.setModel === "function") {
-            const open = harness.value;
             const conversationId = conversation.id;
-            const thinking = open === undefined || open === null ? "medium" : await thinkingOf(open, conversationId, context);
-            await agent.setModel(
-              { conversation: String(conversationId), model: modelChoiceOf(change.model.provider, change.model.modelId, thinking) },
-              context,
+            await switchModel(
+              {
+                setModel: (model) => agent.setModel({ conversation: String(conversationId), model }, context),
+                read: async () => {
+                  const doc = await open.durable.snapshot(AgentDoc, conversationId, context);
+                  return doc?.model === undefined
+                    ? undefined
+                    : { provider: doc.model.provider, modelId: doc.model.modelId, thinking: doc.thinkingLevel };
+                },
+              },
+              change.model.provider,
+              change.model.modelId,
             );
             return;
           }
@@ -219,7 +177,8 @@ export default defineFacet((host) => {
     const settings = self.registry(SessionSettings);
     // The session's own objects (its agent thing, its workspace): where a model
     // switch is written so the chat follows it (see configure in roamHost).
-    const adapter = roamHost(harness, self.registry(HeldThings));
+    const runtime = self.registry(WorkerRuntime);
+    const adapter = roamHost(harness, () => runtime.value.dir, self.registry(HeldThings));
     self.contribute(HarnessPlugins, [createAccountsExtension(adapter)]);
 
     // A crash between a failed run's end and the continue leaves pi.live.runFailure

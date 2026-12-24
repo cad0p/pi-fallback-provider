@@ -4,7 +4,7 @@
 #
 # The archive's root (no top directory) is one extension tree: pc.json (naming
 # the durable half), durable/index.ts with every module it imports (accounts.ts,
-# classify.ts, policy.ts and settle.ts), shared/pi.ts and shared/providers.ts,
+# billing.ts, classify.ts, policy.ts and settle.ts), shared/pi.ts and shared/providers.ts,
 # plugin.json/plugin.ts/worker.ts/
 # package.json (the Pi Roam plugin pc.fallback-accounts), README.md and
 # CHANGELOG.md. pc.json, plugin.json and the plugin package.json are stamped
@@ -21,7 +21,7 @@ mkdir -p "$stage/durable" "$stage/shared"
 cp "$root/pc.json" "$root/plugin.json" "$root/plugin.ts" "$root/worker.ts" "$stage/"
 cp "$root/durable/index.ts" "$stage/durable/"
 cp "$root/shared/pi.ts" "$root/shared/providers.ts" "$stage/shared/"
-cp "$root/accounts.ts" "$root/classify.ts" "$root/policy.ts" "$root/settle.ts" "$root/README.md" "$root/CHANGELOG.md" "$stage/"
+cp "$root/accounts.ts" "$root/billing.ts" "$root/classify.ts" "$root/policy.ts" "$root/settle.ts" "$root/README.md" "$root/CHANGELOG.md" "$stage/"
 node -e '
 const fs = require("fs");
 const [dir, v, repoDir] = process.argv.slice(1);
@@ -34,7 +34,7 @@ const plugin = {
   version: v,
   type: "module",
   description: repo.description,
-  files: ["durable", "shared", "accounts.ts", "classify.ts", "policy.ts", "settle.ts", "pc.json", "plugin.json", "plugin.ts", "worker.ts", "README.md", "CHANGELOG.md"],
+  files: ["durable", "shared", "accounts.ts", "billing.ts", "classify.ts", "policy.ts", "settle.ts", "pc.json", "plugin.json", "plugin.ts", "worker.ts", "README.md", "CHANGELOG.md"],
   peerDependencies: { "@earendil-works/p4": "^1.11.0" },
   license: repo.license,
 };

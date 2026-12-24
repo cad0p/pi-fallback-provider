@@ -414,6 +414,18 @@ not a variation.
 `accounts.test.ts` runs them and a host in another language can pin a copy
 and run the same cases.
 
+### A provider row that spends a plan (`mistral-plan`)
+
+Mistral reads which budget a request spends from its body: with
+`metadata.call_source: "vibe_code"` it bills the account's Le Chat plan, without
+it the API budget. The key and the headers decide nothing. So the choice is a
+provider row: requests of a provider called `mistral-plan`, and of its accounts
+(`mistral-plan-2`), carry the field, and those of `mistral` never do. Both halves
+ask the same function (`billing.ts`): the CLI in `before_provider_request`, the
+durable half in `pi.generation`'s `beforeProviderRequest`. The package defines no
+such provider; it is there when your `models.json` (or your host's) has it, with
+`api: "mistral-conversations"`.
+
 ### Durable account switching (pi-durable and Pi Roam)
 
 The durable half lives at `@cad0p/pi-fallback-provider/durable` (default
@@ -565,7 +577,7 @@ translates the document's names to the Pi's own provider ids
 
 **Why a translation at all (measured 2026-12-23, pinned build 202612210324,
 throwaway sandbox).** On a Roam every kept `models.json` entry is a *model
-provider thing*: its id is a UUIDv5 and the entry's name is the thing's name.
+provider thing*, with a UUIDv5 for an id.
 The pi-ai model composed from it carries the provider TYPE — `"compatible"` —
 never the thing, so a failed assistant message says `provider: "compatible"` for
 EVERY account of every compatible provider. A host that took that field for the
@@ -575,11 +587,20 @@ did nothing: measured live, the chat stopped on the 402 and no switch happened.
 
 So the host may answer two questions instead — `accounts.accountOf(model)` and
 `accounts.modelFor(account, modelId)` — and the Roam adapter answers them from
-the Pi's own `things` table, read-only through `node:sqlite` (the kept providers
-of `models.json`: name and thing id). The model id never changes in a switch, so
+the Pi's own store, read-only through `node:sqlite`. The match is by id, not by
+name: the Pi derives a kept thing's id from its own id, the provider's kind and
+the entry's key in the file, so the adapter derives the same id for each account
+(the key is the account id, or `pc-relay-<id>` when it is no built-in
+provider's). A thing's name is only what the picker shows ("Mistral"). The model id never changes in a switch, so
 no model is crossed; `accountOf` is what makes "the person picked another model
 meanwhile" answerable at all. A store it cannot read is no provider: then nothing
 is configured and nothing is claimed.
+
+A switch there also waits until the conversation is really on the new account:
+the session's `setModel` writes the session's row and the harness takes it on a
+later pass, so a `continue` sent at once ran on the account that had just run
+out, and its second failure was put down to the new one.
+
 `pnpm pack:pc` builds the reproducible `pi-fallback-provider-<version>-pc.tar.gz`
 carrying `pc.json`, the durable half, the shared modules, and the plugin files.
 

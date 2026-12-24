@@ -3,9 +3,14 @@
  *
  * Loaded by a durable host (a server-side durable harness, or the Pi Roam
  * plugin wrapper) from an extension archive. Its default export is a factory `(host) => Extension`
- * whose one hook observes the end of every generation run:
+ * whose first hook observes the end of every generation run:
  *
  *   pi.generation.onRunEnd(end, api, context)
+ *
+ * and whose second names the budget a request spends, for a row that has one
+ * (billing.ts: `mistral-plan`):
+ *
+ *   pi.generation.beforeProviderRequest({ model, payload }, api, context)
  *
  * The rules:
  *  - pi's own retries come first: the hook only acts after a run has ENDED in
@@ -55,6 +60,7 @@
  */
 
 import { parseAliasId } from "../accounts.ts";
+import { planPayload } from "../billing.ts";
 import {
   accountReason,
   decideFailure,
@@ -175,6 +181,8 @@ export type ChatLineData =
       readonly text: string;
       readonly from: string;
       readonly to: string;
+      /** The account the run was on: what the turn's earlier messages ran on. */
+      readonly fromProvider: string;
       /** The account of the new model's row the conversation was configured on. */
       readonly toProvider: string;
       readonly why: AccountErrorCategory | "error";
@@ -242,6 +250,9 @@ export type ConversationHost = {
   live(): Promise<LiveLike | undefined>;
   /** The conversation's current agent model. */
   model(): Promise<ModelRefLike | undefined>;
+  /** Resolves once the conversation's NEXT request runs on this model: a
+   * continue follows at once, and on the account that ran out it would fail
+   * again and be blamed on this one. Rejects when that does not happen. */
   configure(change: { readonly model: ModelRefLike }): Promise<void>;
   /** Submit a continue; a known requestId answers "duplicate" without writing. */
   continue(requestId: string): Promise<"placed" | "duplicate" | "busy">;
@@ -312,7 +323,19 @@ export type RunEndSignal = {
 
 export type RunEndApiLike = { readonly conversationId?: ConversationIdLike };
 
+/** The provider request a host is about to send: the model it goes to, and its body. */
+export type ProviderRequestLike = {
+  readonly model?: { readonly provider?: unknown; readonly id?: unknown; readonly api?: unknown };
+  readonly payload?: unknown;
+};
+
 export type GenerationHookHandler = {
+  /** The body to send instead, or undefined to send it as it is. */
+  beforeProviderRequest(
+    request: ProviderRequestLike,
+    api: RunEndApiLike,
+    context?: unknown,
+  ): Promise<{ readonly payload: unknown } | undefined>;
   onRunEnd(end: unknown, api: RunEndApiLike, context?: unknown): Promise<void>;
 };
 
@@ -448,14 +471,23 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
  * message after the person's own last message, in order. The journal is the
  * record, so a restart, a recovery scan or a second event reads the same list —
  * no host has to keep it.
+ *
+ * `failed` is the account the newest message ran on, given where the host names
+ * accounts: there a message's provider is the provider TYPE, and a type can spell
+ * another account of the same row. The switch lines between the messages then say
+ * which account each earlier one ran on. (Measured in a Pi Roam sandbox,
+ * 2026-12-23: anthropic-2 ran out, its message said "anthropic", and the chat
+ * stopped with "Every anthropic account failed" with anthropic never asked.)
  */
 async function turnAttempts(
   conversation: ConversationHost,
+  failed: string | undefined,
 ): Promise<{ attempts: Array<{ account: string; model: string; reason: string }>; closed: boolean }> {
   const page = await conversation.entries({ order: "descending" }, 50);
   const items = Array.isArray(page?.items) ? page.items : [];
   const out: Array<{ account: string; model: string; reason: string }> = [];
   let closed = false;
+  let named = failed;
   for (const entry of items) {
     // A person's turn is the boundary: what came before it is another turn.
     if (entry.kind === "pi.user") break;
@@ -466,9 +498,14 @@ async function turnAttempts(
       closed = true;
       break;
     }
+    if (named !== undefined && (entry.kind === SWITCH_LINE_KIND || entry.kind === MODEL_SWITCH_LINE_KIND)) {
+      const data = entry.data as { from?: unknown; fromProvider?: unknown } | undefined;
+      const before = entry.kind === SWITCH_LINE_KIND ? data?.from : data?.fromProvider;
+      if (typeof before === "string" && before !== "") named = before;
+    }
     const message = assistantMessageOf(entry);
     if (!message) continue;
-    const account = typeof message.provider === "string" ? message.provider : "";
+    const account = named ?? (typeof message.provider === "string" ? message.provider : "");
     if (account === "") continue;
     out.push({
       account,
@@ -688,6 +725,7 @@ async function switchModel(options: {
           text,
           from: fromModel,
           to: candidate.to,
+          fromProvider: options.from,
           toProvider: account,
           why: options.category ?? "error",
           detail: options.detail,
@@ -815,9 +853,11 @@ async function clearRestFor(host: AccountsHost, state: CoreState, conversation: 
     return;
   }
   if (!model || typeof model.provider !== "string" || model.provider === "") return;
+  // Rests are kept by ACCOUNT, which on a Roam is the host's word, not the provider's id.
+  const account = (await currentAccount(host, conversation))?.account ?? model.provider;
   const resting = await loadResting(host, state, now);
-  if (resting[model.provider] === undefined) return;
-  delete resting[model.provider];
+  if (resting[account] === undefined) return;
+  delete resting[account];
   await saveResting(host, state, resting);
 }
 
@@ -984,7 +1024,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     const restingAt = await loadResting(host, state, now);
     let attempts: Array<{ account: string; model: string; reason: string }> = [];
     try {
-      attempts = (await turnAttempts(conversation)).attempts;
+      attempts = (await turnAttempts(conversation, known?.account)).attempts;
     } catch (error) {
       log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
     }
@@ -1058,7 +1098,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   let attempts: Array<{ account: string; model: string; reason: string }> = [];
   let closed = false;
   try {
-    const turn = await turnAttempts(conversation);
+    const turn = await turnAttempts(conversation, known?.account);
     attempts = turn.attempts;
     closed = turn.closed;
   } catch (error) {
@@ -1350,6 +1390,25 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
       {
         task: GENERATION_TASK,
         handlers: {
+          // THE ACCOUNT IS READ FROM THE REQUEST, never from the conversation: the
+          // two differ while a switch is under way (measured, 2026-12-23), and the
+          // body has to match the account the request is really sent to.
+          async beforeProviderRequest(request: ProviderRequestLike): Promise<{ readonly payload: unknown } | undefined> {
+            const provider = request?.model?.provider;
+            if (typeof provider !== "string" || provider === "") return undefined;
+            const name = host?.accounts?.accountOf;
+            let account: string | undefined = provider;
+            if (typeof name === "function") {
+              try {
+                account = await name({ provider, modelId: String(request.model?.id ?? "") });
+              } catch (error) {
+                log(host, `fallback-accounts: the account of this request is unreadable: ${errorTextOf(error)}`);
+                return undefined;
+              }
+            }
+            const payload = planPayload(account, request.model?.api, request.payload);
+            return payload === undefined ? undefined : { payload };
+          },
           async onRunEnd(end: unknown, api: RunEndApiLike): Promise<void> {
             if (end === null || typeof end !== "object") return;
             const record = end as Record<string, unknown>;

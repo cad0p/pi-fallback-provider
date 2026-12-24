@@ -72,14 +72,14 @@ class RoamConversation implements ConversationHost {
   }
 
   /** A run that ended in model_error, exactly as Roam writes it: the message names the TYPE. */
-  failRun(providerId: string, errorMessage: string, taskId: string, modelId = MODEL_ID): RunEndSignal {
+  failRun(providerId: string, errorMessage: string, taskId: string, modelId = MODEL_ID, type = TYPE): RunEndSignal {
     const entry: EntryLike = {
       id: "assistant-" + taskId,
       kind: "pi.assistant",
       model: [
         {
           role: "assistant",
-          provider: TYPE,
+          provider: type,
           api: "openai-completions",
           model: modelId,
           stopReason: "error",
@@ -206,6 +206,50 @@ describe("a host whose providers are things (Pi Roam)", () => {
     expect(conv.continues).toEqual([]);
     expect(conv.lines).toEqual([]);
     expect(host.logs.join("\n")).toContain("ghost is no model provider here");
+  });
+
+  it("asks the first account when the second runs out and the type spells the first", async () => {
+    // A built-in provider's type is its first account's id: "anthropic-2" ran out,
+    // its message said "anthropic", and the half closed the turn with "Every
+    // anthropic account failed" (measured in a sandbox, 2026-12-23).
+    const { host, conv, ext } = setup();
+
+    await fire(host, ext, conv.failRun(IDS["fake-2"]!, "400 bad request", "t1", MODEL_ID, "fake"));
+
+    expect(conv.configured).toEqual([{ provider: IDS.fake!, modelId: MODEL_ID }]);
+    expect(conv.lines.map((line) => line.kind)).toEqual([SWITCH_LINE_KIND]);
+
+    // Then the first fails as well: each is named with its own answer, and it ends.
+    await fire(host, ext, conv.failRun(IDS.fake!, "400 other request", "t2", MODEL_ID, "fake"));
+
+    expect(conv.configured).toHaveLength(1);
+    expect(conv.lines).toHaveLength(2);
+    expect(conv.lines[1]!.data).toMatchObject({
+      accounts: [
+        { account: "fake", reason: "400 other request" },
+        { account: "fake-2", reason: "400 bad request" },
+      ],
+    });
+  });
+
+  it("submits no continue on an account the chat did not take, and says no switch", async () => {
+    const { host, conv, ext } = setup();
+    conv.configure = () => Promise.reject(new Error("the chat did not take the model within 10 s"));
+
+    await fire(host, ext, conv.failRun(IDS.fake!, QUOTA, "t1"));
+
+    expect(conv.continues).toEqual([]);
+    expect(conv.lines).toEqual([]);
+  });
+
+  it("ends the rest of an account that answered, by its account and not its thing id", async () => {
+    const { host, conv, ext } = setup();
+    host.restingStore = { fake: NOW + 60_000, "fake-2": NOW + 60_000 };
+    conv.modelRef = { provider: IDS["fake-2"]!, modelId: MODEL_ID };
+
+    await fire(host, ext, { conversationId: "c1", kind: "answered", reason: "stop", taskId: "t1" });
+
+    expect(Object.keys(host.restingStore)).toEqual(["fake"]);
   });
 
   it("keeps the type-named message from being read as an account (the sandbox's failure)", async () => {
