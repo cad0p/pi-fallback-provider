@@ -48,6 +48,9 @@ export function createBareRests(): BareRests {
 /** How long a run waits before it asks the network again while offline. */
 export const OFFLINE_WAIT_MS = 5_000;
 
+/** The status while the network is out: it must not promise a switch. */
+export const OFFLINE_STATUS = "⚠ offline — waiting for the network";
+
 /** The one line a person gets while the network is out. */
 export const OFFLINE_MESSAGE = "You're offline. Waiting for the network.";
 

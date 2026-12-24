@@ -36,6 +36,7 @@ import {
   flatCandidates,
   noteFailure,
   OFFLINE_MESSAGE,
+  OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
   restingMessage,
   type BareRests,
@@ -67,6 +68,7 @@ export {
   createBareRests,
   createTransportMemory,
   OFFLINE_MESSAGE,
+  OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
   restingMessage,
   transportHost,
@@ -224,9 +226,6 @@ export interface BoundaryDeps {
   /** The clock, for tests; defaults to `Date.now`. */
   now?: () => number;
 }
-
-/** The footer status while the network is out (the banner must not promise a switch). */
-export const OFFLINE_STATUS = "⚠ offline — waiting for the network";
 
 /** Boundary handler return shape: drafts to commit and whether to continue. */
 export type BoundaryResult = {
