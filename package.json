@@ -9,6 +9,7 @@
     "./classify": "./classify.ts",
     "./durable": "./durable/index.ts",
     "./policy": "./policy.ts",
+    "./providers": "./shared/providers.ts",
     "./package.json": "./package.json"
   },
   "repository": {
