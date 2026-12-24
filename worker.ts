@@ -42,6 +42,17 @@ function readModels(): ReturnType<typeof parseModelScope> {
   }
 }
 
+/** Where a plugin that starts helpers says which models one of them may go on with: the `scoped_models` of its agent
+ * file (pc.subagents). Undefined for a chat, and for a helper whose file has no list. */
+const HELPER_MODELS = Symbol.for("pi.helper-models");
+type HelperModels = (conversation: string) => Promise<readonly string[] | undefined>;
+
+/** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's. */
+async function modelsOf(conversation: ConversationIdLike): Promise<ReturnType<typeof parseModelScope>> {
+  const own = await (globalThis as { [HELPER_MODELS]?: HelperModels })[HELPER_MODELS]?.(String(conversation));
+  return own === undefined ? readModels() : { order: own, auto: true };
+}
+
 /** How long one read of the Pi's providers stands: a run end asks once for the
  * account that failed and once per candidate, and a person's settings change
  * needs no faster answer than the turn that follows it. */
@@ -92,7 +103,7 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings?:
         return provider === undefined ? undefined : { provider, modelId };
       },
     },
-    modelScope: () => readModels(),
+    modelScope: (id: ConversationIdLike) => modelsOf(id),
     conversation: async (id: ConversationIdLike): Promise<ConversationHost | undefined> => {
       const open = harness.value;
       if (open === undefined || open === null || open.closing) return undefined;
@@ -137,10 +148,16 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings?:
               },
               change.model.provider,
               change.model.modelId,
+              undefined,
+              undefined,
+              change.thinking,
             );
             return;
           }
-          await conversation.configure({ model: change.model }, context);
+          await conversation.configure(
+            { model: change.model, ...(change.thinking === undefined ? {} : { thinkingLevel: change.thinking }) },
+            context,
+          );
         },
         continue: async (requestId) => {
           try {

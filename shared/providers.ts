@@ -156,9 +156,11 @@ export async function switchModel(
   modelId: string,
   timeoutMs = 10_000,
   stepMs = 25,
+  /** The thinking level to run at; left out, the conversation keeps its own. */
+  thinking?: string,
 ): Promise<void> {
   const before = await door.read();
-  await door.setModel(modelChoiceOf(provider, modelId, before?.thinking));
+  await door.setModel(modelChoiceOf(provider, modelId, thinking ?? before?.thinking));
   try {
     await modelApplied(door.read, provider, modelId, timeoutMs, stepMs);
   } catch (error) {

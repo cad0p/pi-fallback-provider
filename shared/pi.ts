@@ -109,9 +109,9 @@ export function parseAccountsJson(text: string): PiAccountGroup[] {
  * provider). */
 export type PiModelScope = { readonly order: readonly string[]; readonly auto: boolean };
 
-/** One entry of the list: a row id, a slash, and a model id pi-ai's catalogs
- * carry (openrouter's own ids carry slashes too). */
-const MODEL_ENTRY = /^[a-z0-9][a-z0-9._-]{0,127}\/[A-Za-z0-9._:@+~-][A-Za-z0-9._:@+~/-]{0,199}$/;
+/** One entry of the list: a row id (a "*" in it names several rows), a slash,
+ * and a model id pi-ai's catalogs carry (openrouter's own ids carry slashes too). */
+const MODEL_ENTRY = /^[a-z0-9*][a-z0-9*._-]{0,127}\/[A-Za-z0-9._:@+~-][A-Za-z0-9._:@+~/-]{0,199}$/;
 
 /** Parse the model list out of one /etc/pi/accounts.json document. Absent or
  * empty is NO list (the behaviour every slice had before models); a malformed

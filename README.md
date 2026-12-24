@@ -498,8 +498,9 @@ one whose network was down.
 **Going on with the next model.** When the account walk of the current model's
 provider has nowhere left to go — every account of that row is resting or tried,
 there is only the one, or every account of it failed this turn — the half walks
-the person's ordered model scope, if the host supplies one
-(`host.modelScope()`): `policy.ts` `buildModelOrder` at the cursor a fresh session
+the conversation's ordered model scope, if the host supplies one
+(`host.modelScope(conversationId)`: the person's list, or a helper's own when its
+agent file has `scoped_models`): `policy.ts` `buildModelOrder` at the cursor a fresh session
 has (the list from its first entry, wrapping, the current model skipped, each
 model at most once per turn), with the same pacing. It runs for an error
 `classify` names nothing for too — a provider that cannot be reached is exactly
@@ -510,7 +511,10 @@ first awake account of that model's row in the person's order (falling through
 to the next one if a configure is refused), writes one `fallback.model-switch`
 line naming both models, the account and the reason, and submits the same one
 continue. The list is OFF unless it says `auto: true`: a cross-model move changes
-who receives the conversation, so it never happens on its own. The switch
+who receives the conversation, so it never happens on its own. An entry may end
+in a thinking level (`openai-codex/gpt-5.1-codex:high`), and its provider may
+carry a `*` (`mistral*/devstral` is every row it names, in the account list's
+order); an entry with a `*` in the model id is left out. The switch
 configures that one conversation and nothing else, so a new chat still starts on
 the default once the first model's accounts are back. Turning automatic
 switching off for a provider (`auto: false` on its account group) also stops the
@@ -540,13 +544,13 @@ type AccountsHost = {
     entries(query?, limit?, cursor?): Promise<{ items: EntryLike[]; next?: unknown }>;
     live(): Promise<{ run?: unknown; runFailure?: { taskId?: string; reason?: string; detail?: string } }>;
     model(): Promise<{ provider: string; modelId: string } | undefined>;
-    configure(change: { model: { provider: string; modelId: string } }): Promise<void>;
+    configure(change: { model: { provider: string; modelId: string }; thinking?: string }): Promise<void>;
     continue(requestId: string): Promise<"placed" | "duplicate" | "busy">;
     line(line: ChatLine): Promise<void>;
   };
   resting?: { load(): RestingUntil; save(resting: RestingUntil): void };
-  // The person's ordered model scope, read at each run end: ["<row>/<model-id>", ...]
-  modelScope?(): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
+  // One conversation's ordered model scope, read at each run end: ["<row>/<model-id>[:<level>]", ...]
+  modelScope?(conversationId): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
   on?(event: "run_end", handler: (event: RunEndSignal) => unknown): unknown;
   now?(): number;
   log?(message: string): void;
