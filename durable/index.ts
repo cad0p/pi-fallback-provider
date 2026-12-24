@@ -8,7 +8,7 @@
  *   pi.generation.onRunEnd(end, api, context)
  *
  * and whose second names the budget a request spends, for a row that has one
- * (billing.ts: `mistral-plan`):
+ * (billing.ts: `mistral-plan`, and what the host's `requestMarks` say):
  *
  *   pi.generation.beforeProviderRequest({ model, payload }, api, context)
  *
@@ -60,7 +60,7 @@
  */
 
 import { parseAliasId } from "../accounts.ts";
-import { planPayload } from "../billing.ts";
+import { markedPayload, planPayload, type RequestMark } from "../billing.ts";
 import {
   accountReason,
   decideFailure,
@@ -319,6 +319,10 @@ export type AccountsHost = {
    * Named modelScope, not models: a durable host already has a `models` of its
    * own (pc-agentd's classifier catalog), and one object cannot be two things. */
   readonly modelScope?: (conversationId: ConversationIdLike) => ModelScopeLike | undefined | Promise<ModelScopeLike | undefined>;
+  /** The person's rules on what a provider's requests carry (billing.ts,
+   * {@link RequestMark}). Read at each request, so a change needs no restart.
+   * Absent is no rule. */
+  readonly requestMarks?: () => readonly RequestMark[] | Promise<readonly RequestMark[]>;
   readonly on?: (event: string, handler: (event: RunEndSignal) => unknown) => unknown;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
@@ -1540,7 +1544,14 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
                 return undefined;
               }
             }
-            const payload = planPayload(account, request.model?.api, request.payload);
+            let payload = planPayload(account, request.model?.api, request.payload);
+            if (payload === undefined) {
+              try {
+                payload = markedPayload(account, request.payload, (await host?.requestMarks?.()) ?? []);
+              } catch (error) {
+                log(host, `fallback-accounts: the request marks are unreadable: ${errorTextOf(error)}`);
+              }
+            }
             return payload === undefined ? undefined : { payload };
           },
           async onRunEnd(end: unknown, api: RunEndApiLike): Promise<void> {

@@ -428,6 +428,20 @@ durable half in `pi.generation`'s `beforeProviderRequest`. The package defines n
 such provider; it is there when your `models.json` (or your host's) has it, with
 `api: "mistral-conversations"`.
 
+A person whose rows have other names can say the same in a file, and the durable
+half follows it:
+
+```json
+{ "marks": [{ "providers": "^mistral(-|$)", "except": "-api$", "body": { "metadata": { "call_source": "vibe_code" } } }] }
+```
+
+`providers` and `except` are regular expressions on the account's name, and
+`body` is merged into the chat request, one level deep. Pi Roam reads
+`/etc/pi/request-marks.json` (or the file `PC_REQUEST_MARKS_FILE` names) at each
+request; another host hands the rules over as `AccountsHost.requestMarks`. A
+missing file or a rule that cannot be read marks nothing and stops no request.
+The CLI half doesn't read the file.
+
 ### Durable account switching (pi-durable and Pi Roam)
 
 The durable half lives at `@cad0p/pi-fallback-provider/durable` (default
