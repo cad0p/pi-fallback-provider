@@ -5,6 +5,7 @@ import {
   CREDIT_REST_MS,
   DEFAULT_REST_MS,
   MAX_REST_MS,
+  REFUSED_REST_MS,
   SIGNED_OUT_REST_MS,
   accountErrorLabel,
   accountReason,
@@ -277,6 +278,69 @@ describe("a rest remembers why, and the provider's clock only when it named one"
     expect(restingWords(restFor("400 Bad Request: bad tools", null, now), now)).toBe("failed (a provider error)");
     expect(isSelfFixable("error")).toBe(false);
     expect(isSelfFixable("limit")).toBe(false);
+  });
+});
+
+describe("a refused workspace rests its account, a refused model does not", () => {
+  const now = Date.UTC(2026, 11, 24, 19, 3, 44);
+
+  // The exact body pier's relay recorded for thirteen OpenCode Go keys on
+  // 2026-12-24, with HTTP 403, and the same key answered it from the owner's own
+  // laptop on Zen's metering endpoint — nothing the client sent was involved.
+  const workspaceDenied =
+    '403: {"type":"error","error":{"type":"permission_error","message":"Workspace access denied"}}';
+
+  it("names a workspace refusal, and rests the account for an hour", () => {
+    expect(classifyAccountError(workspaceDenied)).toBe("refused");
+    const rest = restFor(workspaceDenied, "refused", now);
+    expect(rest).toEqual({ until: now + REFUSED_REST_MS, why: "refused" });
+    expect(REFUSED_REST_MS).toBe(60 * 60 * 1000);
+    expect(restingWords(rest, now)).toBe("is refused by its provider");
+    expect(isSelfFixable("refused")).toBe(true);
+  });
+
+  it("says the same in a switch line and a label", () => {
+    expect(accountReason("refused", workspaceDenied, now)).toBe("is refused by its provider");
+    expect(accountErrorLabel("refused")).toBe("refused by its provider");
+  });
+
+  it("reads the workspace's lapsed plan as the account's own", () => {
+    expect(
+      classifyAccountError(
+        '403: {"error":{"type":"server_error","message":"Upstream request failed: An active OpenCode Go subscription is required to use Go models."}}',
+      ),
+    ).toBe("refused");
+  });
+
+  it("a 403 about ONE MODEL is not the account's", () => {
+    // OpenCode Zen answers this for a model the plan does not include, on a key
+    // whose other models work: resting the account would hide it everywhere.
+    expect(
+      classifyAccountError('403: {"type":"error","error":{"type":"permission_error","message":"Model access is disabled"}}'),
+    ).toBeNull();
+  });
+
+  it("a bare 403, or permission_error with no workspace, rests nothing", () => {
+    expect(classifyAccountError("403 Forbidden")).toBeNull();
+    expect(classifyAccountError('403: {"type":"permission_error","message":"not allowed"}')).toBeNull();
+    expect(classifyAccountError('permission_error: the request was refused')).toBeNull();
+    expect(decideFailure({ text: "403 Forbidden", account: "opencode-go-5", now }).rest).toBeNull();
+  });
+
+  it("a credit or limit body that mentions a workspace keeps its own reason", () => {
+    // The order of the rules: a refusal's words never outrank a bill or a window.
+    expect(classifyAccountError('402: {"type":"permission_error","message":"workspace out of credits"}')).toBe("credit");
+    expect(classifyAccountError('429: {"type":"permission_error","message":"workspace rate limit"}')).toBe("limit");
+  });
+
+  it("carries the reason into the verdict that moves the chat", () => {
+    const verdict = decideFailure({ text: workspaceDenied, account: "opencode-go-5", now });
+    expect(verdict.category).toBe("refused");
+    expect(verdict.transport).toBe(false);
+    expect(verdict.bareRateLimit).toBe(false);
+    // SHARED, not process: a refusal is a fact about the account, so every chat
+    // of the session skips it, which is what stops the next turn paying it again.
+    expect(verdict.rest).toEqual({ account: "opencode-go-5", until: now + REFUSED_REST_MS, placement: "shared" });
   });
 });
 
