@@ -1054,11 +1054,11 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     const { host, conv } = setup();
     conv.failRun("anthropic", "quota exceeded", "t1");
     const failed = conv.entriesList.at(-1)!.model![0] as { timestamp?: number };
-    failed.timestamp = Date.now() - 3_600_000;
+    failed.timestamp = host.now() - 3_600_000;
     await recover(host, ["c1"]);
     expect(conv.configured).toHaveLength(0);
     expect(conv.continues).toHaveLength(0);
-    failed.timestamp = Date.now();
+    failed.timestamp = host.now();
     await recover(host, ["c1"]);
     expect(conv.continues).toHaveLength(1);
   });
