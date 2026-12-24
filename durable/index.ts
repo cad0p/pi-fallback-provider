@@ -385,6 +385,18 @@ function wentOnWith(state: CoreState, list: string, index: number, length: numbe
 const modelList = (conversationId: ConversationIdLike): string => `${String(conversationId)}:models`;
 const accountList = (conversationId: ConversationIdLike, base: string): string => `${String(conversationId)}:${base}`;
 
+/** Whether a turn begins at this entry: a message to the agent. pi-durable stores
+ * one as `pi.user`; Pi Roam's harness as `pi.harness.input`, or under a plugin's
+ * own kind with its mark in the data (a webhook's news, a widget's send). */
+function beginsTurn(entry: EntryLike): boolean {
+  if (entry.kind === "pi.user" || entry.kind === "pi.harness.input") return true;
+  return (entry.data as { harness?: unknown } | null | undefined)?.harness === "drawn";
+}
+
+/** How old a failed answer may be for `recover()` to go on with it. A chat that
+ * failed longer ago is not sent again because somebody opens it. */
+const RECOVER_MAX_AGE_MS = 10 * 60_000;
+
 function newState(delay?: FallbackDelayPolicy): CoreState {
   return {
     handled: new Set(),
@@ -535,7 +547,7 @@ async function turnAttempts(
   let named = failed;
   for (const entry of items) {
     // A person's turn is the boundary: what came before it is another turn.
-    if (entry.kind === "pi.user") break;
+    if (beginsTurn(entry)) break;
     // A closing line already told this turn's story (every account tried, or
     // every account resting): the turn is spent, and another event must not
     // tell the person the same thing again.
@@ -1420,6 +1432,9 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
       const live = await conversation.live();
       if (live?.run !== undefined) continue;
       if (live?.runFailure?.reason !== "model_error") continue;
+      const failedAt = assistantMessageOf(await latestAssistantEntry(conversation))?.timestamp;
+      const now = typeof host.now === "function" ? host.now() : Date.now();
+      if (typeof failedAt === "number" && now - failedAt > RECOVER_MAX_AGE_MS) continue;
       // The switch is made and only its continue is missing. The chat is already
       // on the next account, so the whole failure again would blame that one.
       const unplaced = state.unplaced.get(String(conversationId));
