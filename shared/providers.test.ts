@@ -27,10 +27,10 @@ describe("readProviderNaming (the store of the Pi whose worker asks)", () => {
     mkdirSync(join(pi, "server"));
     const db = new DatabaseSync(join(pi, "server", "store.sqlite"));
     db.exec('create table "pi.things.store:pi.things.workspaces" (workspace text, kind text)');
-    db.exec('create table "pi.things.store:pi.things.things" (thing text, kind text, keptFile text, archivedAt integer)');
+    db.exec('create table "pi.things.store:pi.things.things" (thing text, kind text, name text, keptFile text, archivedAt integer)');
     db.prepare('insert into "pi.things.store:pi.things.workspaces" values (?, ?)').run(PI, "pi.things.pi");
-    const add = db.prepare('insert into "pi.things.store:pi.things.things" values (?, ?, ?, ?)');
-    for (const row of rows) add.run(row.thing, row.kind, row.keptFile ?? "models.json", row.archivedAt ?? 0);
+    const add = db.prepare('insert into "pi.things.store:pi.things.things" values (?, ?, ?, ?, ?)');
+    for (const row of rows) add.run(row.thing, row.kind, row.thing, row.keptFile ?? "models.json", row.archivedAt ?? 0);
     db.close();
     const worker = join(pi, "workers", "01a2a501-51b4-7685-b39a-d6413a3700a3");
     mkdirSync(worker, { recursive: true });
@@ -69,6 +69,19 @@ describe("providerNaming (the two namings of a Roam model provider)", () => {
     expect(naming.nameOf(FAKE)).toBe("fake");
     expect(naming.idOf("fake-3")).toBeUndefined();
     expect(naming.nameOf("compatible")).toBeUndefined();
+  });
+
+  it("gives an account the picker's name, and none that two accounts share", () => {
+    const named = (key: string, name: string) => ({ ...kept(COMPATIBLE, key), name });
+    const rows = [named("a", "Anthropic"), named("a-4", "Anthropic 4"), named("b", "Same"), named("b-2", "Same")];
+    const naming = providerNaming(PI, rows, ["a", "a-4", "b", "b-2"]);
+    expect(["a", "a-4", "b", "b-2", "gone"].map((account) => naming.labelOf(account))).toEqual([
+      "Anthropic",
+      "Anthropic 4",
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 
   it("names a slice's entries: a built-in provider, an account of it, and a relay row", () => {

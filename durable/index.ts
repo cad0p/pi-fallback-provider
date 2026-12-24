@@ -84,6 +84,7 @@ import {
   resetEpisode,
   type EpisodeState,
   type FallbackDelayPolicy,
+  type RestingEntry,
   type RestingStored,
   type RestingUntil,
   type ScopedModelLike,
@@ -290,6 +291,12 @@ export type AccountsHost = {
      * the walk never configures it.
      */
     modelFor?(account: string, modelId: string): AccountModel | undefined | Promise<AccountModel | undefined>;
+    /**
+     * What this host calls an account to a person, where that isn't its id: Pi
+     * Roam's picker says "Anthropic 4", and a chat line has to say the same. Only
+     * the sentences use it; `data` keeps the ids. Absent or undefined: the id.
+     */
+    labelOf?(account: string): string | undefined;
   };
   readonly conversation?: (
     conversationId: ConversationIdLike,
@@ -297,6 +304,13 @@ export type AccountsHost = {
   readonly resting?: {
     load(): RestingUntil | Promise<RestingUntil>;
     save(resting: RestingUntil): Promise<void> | void;
+    /**
+     * One account's change, for a store that other processes write too (Pi Roam
+     * runs each session in its own): a whole map saved there would undo a rest
+     * another chat wrote after this one read. With these, `save` isn't called.
+     */
+    mark?(account: string, rest: RestingEntry, now: number): Promise<void> | void;
+    clear?(account: string): Promise<void> | void;
   };
   /** The ordered model scope of one conversation (see {@link ModelScopeLike}): a
    * helper's own when its agent file has one, else the person's. Read at each
@@ -440,6 +454,15 @@ function log(host: AccountsHost, message: string): void {
   }
 }
 
+/** What a sentence calls `account`: the host's own name for it, else its id. */
+function labelOf(host: AccountsHost, account: string): string {
+  try {
+    return host.accounts?.labelOf?.(account) ?? account;
+  } catch {
+    return account;
+  }
+}
+
 function errorTextOf(error: unknown): string {
   return String((error as Error)?.message ?? error);
 }
@@ -458,11 +481,22 @@ async function loadResting(host: AccountsHost, state: CoreState, now: number): P
   return map;
 }
 
-async function saveResting(host: AccountsHost, state: CoreState, resting: Record<string, RestingStored>): Promise<void> {
+/** Keeps `resting`, in which `account` changed: rests until a time, or is gone from it. */
+async function saveResting(
+  host: AccountsHost,
+  state: CoreState,
+  resting: Record<string, RestingStored>,
+  account: string,
+  now: number,
+): Promise<void> {
   state.resting = { ...resting };
   if (!host.resting) return;
   try {
-    await host.resting.save({ ...resting });
+    const entry = restEntry(resting, account);
+    if (host.resting.mark !== undefined && host.resting.clear !== undefined) {
+      if (entry === undefined) await host.resting.clear(account);
+      else await host.resting.mark(account, entry, now);
+    } else await host.resting.save({ ...resting });
   } catch (error) {
     log(host, `fallback-accounts: resting save failed: ${errorTextOf(error)}`);
   }
@@ -798,7 +832,7 @@ async function switchModel(options: {
       const accounts = orderOf(findGroup(options.groups, candidate.row)!);
       wentOnWith(state, accountList(options.conversationId, candidate.row), accounts.indexOf(account), accounts.length);
       // The same rule as the account line: one plain sentence, the raw answer in `detail`.
-      const text = `Switched model from ${fromModel} to ${candidate.to}: ${options.from} ${accountReason(
+      const text = `Switched model from ${fromModel} to ${candidate.to}: ${labelOf(host, options.from)} ${accountReason(
         options.category,
         options.detail,
         options.now,
@@ -937,7 +971,7 @@ async function clearRestFor(host: AccountsHost, state: CoreState, conversation: 
   const resting = await loadResting(host, state, now);
   if (resting[account] === undefined) return;
   delete resting[account];
-  await saveResting(host, state, resting);
+  await saveResting(host, state, resting, account, now);
 }
 
 /**
@@ -1073,7 +1107,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // every host draws, and never a word in the model's context.
   if (group.auto === false) {
     state.handled.add(key);
-    const text = `Stopped: ${from} ${accountReason(category, errorText, now)}. Automatic switching is off.`;
+    const text = `Stopped: ${labelOf(host, from)} ${accountReason(category, errorText, now)}. Automatic switching is off.`;
     const line: ChatLine = {
       kind: AUTO_OFF_LINE_KIND,
       requestId: `fallback-auto-off:${taskId}`,
@@ -1165,7 +1199,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       markResting(state.bare, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
     } else {
       markResting(shared, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
-      await saveResting(host, state, shared);
+      await saveResting(host, state, shared, verdict.rest.account, now);
     }
   }
   const resting: RestingUntil = { ...state.bare, ...shared };
@@ -1249,7 +1283,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       reason: oneLine(reasons.find((attempt) => attempt.account === id)?.reason || "no reason was reported", 90),
     }));
     const text = `Every ${group.base} account failed this turn: ${named
-      .map((entry) => `${entry.account} (${entry.reason})`)
+      .map((entry) => `${labelOf(host, entry.account)} (${entry.reason})`)
       .join("; ")}.`;
     const line: ChatLine = {
       kind: EXHAUSTED_LINE_KIND,
@@ -1297,8 +1331,8 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     const said = causes
       .map((entry) =>
         entry.recorded
-          ? `${entry.account} ${restingWords(entry, now)}`
-          : `${entry.account} is resting, and this piercloud did not record why`,
+          ? `${labelOf(host, entry.account)} ${restingWords(entry, now)}`
+          : `${labelOf(host, entry.account)} is resting, and this piercloud did not record why`,
       )
       .join("; ");
     // THE ADVICE IS THE ACT THAT ENDS THE CAUSE, and only for the causes a person
@@ -1376,7 +1410,8 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
       // words that say what happened, buried in a JSON body. It stays in
       // `data.detail` (a host may show it, the failed answer above already
       // carries it); the sentence a person reads is the sentence.
-      const text = `Switched from ${from} to ${next}: ${from} ${accountReason(category, errorText, now)}.`;
+      const left = labelOf(host, from);
+      const text = `Switched from ${left} to ${labelOf(host, next)}: ${left} ${accountReason(category, errorText, now)}.`;
       const line: ChatLine = {
         kind: SWITCH_LINE_KIND,
         requestId: `fallback-line:${taskId}`,

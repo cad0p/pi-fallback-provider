@@ -15,7 +15,9 @@
  * only ITS account's file — temp file, then rename, atomic on POSIX — so no
  * writer can overwrite another's rest, and `read()` never writes at all.
  *
- * `<account>.json` holds `{ "<account id>": <epoch ms when it is back> }`. A
+ * `<account>.json` holds `{ "<account id>": <epoch ms when it is back> }`, and
+ * in Pi Roam also `"about": { "why": "credit", "reset": <the provider's own time> }`,
+ * for the line that says why an account rests. The CLI writes none and skips it. A
  * missing directory is no rests; a file that cannot be parsed or that names
  * something else is no rest and one warning, never a crash: a rest is an
  * optimisation, and a failed one must cost a retry, not the session. Every rest
@@ -30,9 +32,10 @@
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { MAX_REST_MS } from "./classify";
-import { markResting as markIn } from "./policy";
-import type { RestingUntil } from "./policy";
+import { MAX_REST_MS } from "./classify.ts";
+import type { RestWhy } from "./classify.ts";
+import { markResting as markIn, restEntry } from "./policy.ts";
+import type { RestingEntry, RestingStored } from "./policy.ts";
 
 /** The directory of per-account rests inside the pi agent directory. */
 export const RESTS_DIR_NAME = "fallback-rests";
@@ -193,6 +196,27 @@ export function readRest(dir: string, account: string, warn: Warn = () => {}, no
   return clampedUntil(until, now);
 }
 
+/** Why an account rests, when its file says it. */
+type About = { readonly why?: RestWhy; readonly reset?: number };
+
+const WHYS: ReadonlySet<unknown> = new Set<RestWhy>(["limit", "credit", "signed-out", "error"]);
+
+/** The `about` of one account's file; a file without one, or one that can't be read, says nothing. */
+function readAbout(dir: string, account: string): About {
+  let about: unknown;
+  try {
+    about = (JSON.parse(readFileSync(restFile(dir, account), "utf-8")) as { about?: unknown } | null)?.about;
+  } catch {
+    return {}; // readRest and readRests warn about a broken file
+  }
+  if (about === null || typeof about !== "object") return {};
+  const { why, reset } = about as { why?: unknown; reset?: unknown };
+  return {
+    ...(WHYS.has(why) ? { why: why as RestWhy } : {}),
+    ...(typeof reset === "number" && Number.isSafeInteger(reset) ? { reset } : {}),
+  };
+}
+
 /** The future time a rest may name: never past `until`, never past the 90-day cap. */
 export function clampedUntil(until: number, now: number): number | undefined {
   if (!Number.isFinite(until) || until <= now) return undefined;
@@ -246,7 +270,14 @@ export function readRests(dir: string, warn: Warn = () => {}, now: number = Date
  * a time not in the future at all deletes the file instead. A failed write is
  * one warning — a session must never fail because a rest could not be remembered.
  */
-export function writeRest(dir: string, account: string, until: number, warn: Warn = () => {}, now: number = Date.now()): void {
+export function writeRest(
+  dir: string,
+  account: string,
+  until: number,
+  warn: Warn = () => {},
+  now: number = Date.now(),
+  about: About = {},
+): void {
   const held = clampedUntil(until, now);
   const path = restFile(dir, account);
   if (held === undefined) {
@@ -257,7 +288,8 @@ export function writeRest(dir: string, account: string, until: number, warn: War
   const temp = `${path}.${String(process.pid)}.${String(tempCounter)}.tmp`;
   try {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(temp, `${JSON.stringify({ [account]: held }, null, 2)}\n`, "utf-8");
+    const said = about.why === undefined && about.reset === undefined ? {} : { about: { why: about.why, reset: about.reset } };
+    writeFileSync(temp, `${JSON.stringify({ ...said, [account]: held }, null, 2)}\n`, "utf-8");
     renameSync(temp, path);
   } catch (err) {
     try {
@@ -316,8 +348,12 @@ export function pruneRests(dir: string, now: number, warn: Warn = () => {}): voi
 export interface RestStore {
   /** The accounts resting at `now`; over rests are left out (and never rewritten). */
   read(now: number): Record<string, number>;
+  /** The same with why each one rests, where its file says so. */
+  entries(now: number): Record<string, RestingEntry>;
   /** Rest `account` until `until` (clamped); a time not in the future clears it. */
-  mark(account: string, until: number, now: number): void;
+  mark(account: string, until: number, now: number, about?: About): void;
+  /** Forget `account`'s rest: it answered. */
+  clear(account: string): void;
   /** Whether `account` is resting at `now`. */
   isResting(account: string, now: number): boolean;
   /** Delete the rest files that are over at `now`. */
@@ -331,10 +367,10 @@ export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
   // A mark the shared file could not take (a read-only directory, a lock that
   // cannot be broken) still holds FOR THIS PROCESS: the session behaves the
   // same and the next one retries the write (owner review, 2026-12-22).
-  const memory: Record<string, number> = {};
+  const memory: Record<string, RestingEntry> = {};
   const merged = (now: number): Record<string, number> => {
     const out = readRests(dir, warn, now);
-    for (const [account, until] of Object.entries(memory)) {
+    for (const [account, { until }] of Object.entries(memory)) {
       if (until <= now) {
         delete memory[account];
         continue;
@@ -346,27 +382,38 @@ export function createRestStore(dir: string, warn: Warn = () => {}): RestStore {
   };
   return {
     read: (now: number): Record<string, number> => merged(now),
-    mark(account: string, until: number, now: number): void {
+    entries(now: number): Record<string, RestingEntry> {
+      const out: Record<string, RestingEntry> = {};
+      for (const [account, until] of Object.entries(merged(now))) {
+        out[account] = memory[account]?.until === until ? memory[account] : { until, ...readAbout(dir, account) };
+      }
+      return out;
+    },
+    mark(account: string, until: number, now: number, about: About = {}): void {
       // KEEP THE LATER (owner review): this account's own file is read, and a
       // shorter, dateless limit never shortens a rest already there. No other
       // account's file is read or written, so two sessions cannot lose each
       // other's marks; and the read+write pair holds the account's lock, so two
       // sessions marking the SAME account cannot lose the later one either.
       const written = withLock(restFile(dir, account), warn, () => {
-        const resting: Record<string, number> = {};
+        const resting: Record<string, RestingStored> = {};
         const existing = readRest(dir, account, warn, now);
-        if (existing !== undefined) resting[account] = existing;
-        markIn(resting, account, until, now);
-        const kept = resting[account];
+        if (existing !== undefined) resting[account] = { until: existing, ...readAbout(dir, account) };
+        markIn(resting, account, until, now, about.why, about.reset);
+        const kept = restEntry(resting, account);
         if (kept === undefined) clearRest(dir, account, warn);
-        else writeRest(dir, account, kept, warn, now);
+        else writeRest(dir, account, kept.until, warn, now, kept);
         return true;
       });
       if (written === undefined) {
         const held = clampedUntil(until, now);
         if (held === undefined) delete memory[account];
-        else memory[account] = Math.max(memory[account] ?? 0, held);
+        else if ((memory[account]?.until ?? 0) <= held) memory[account] = { ...about, until: held };
       }
+    },
+    clear(account: string): void {
+      delete memory[account];
+      clearRest(dir, account, warn);
     },
     isResting(account: string, now: number): boolean {
       const until = merged(now)[account];

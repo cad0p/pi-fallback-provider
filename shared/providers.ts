@@ -28,13 +28,13 @@ import { DatabaseSync } from "node:sqlite";
 
 import { MISTRAL_PLAN_ROW } from "../billing.ts";
 
-/** One kept model provider, as the Pi's things table holds it. */
-export type ProviderThing = { readonly thing: string; readonly kind: string };
+/** One kept model provider, as the Pi's things table holds it; `name` is what a person reads in the picker and under the composer. */
+export type ProviderThing = { readonly thing: string; readonly kind: string; readonly name?: string };
 
 /** The kept model providers the models.json entries made, archived ones left out
  * (an entry removed while its thing still stands). */
 export const PROVIDER_ROWS_SQL =
-  "select thing, kind from \"pi.things.store:pi.things.things\" where keptFile = 'models.json' and kind like 'pi.providers.%' and archivedAt = 0";
+  "select thing, kind, name from \"pi.things.store:pi.things.things\" where keptFile = 'models.json' and kind like 'pi.providers.%' and archivedAt = 0";
 
 /** The Pi's own id: its root workspace's, the namespace of every kept thing's id. */
 export const PI_ID_SQL = "select workspace as pi from \"pi.things.store:pi.things.workspaces\" where kind = 'pi.things.pi'";
@@ -73,6 +73,8 @@ export type ProviderNaming = {
   idOf(account: string): string | undefined;
   /** The account one thing id is. */
   nameOf(thing: string): string | undefined;
+  /** What the Pi calls an account to a person ("Anthropic 4"); undefined for a name two accounts share. */
+  labelOf(account: string): string | undefined;
 };
 
 /** The id of the thing of `kind` kept under `key` in the Pi `pi`: RFC 9562's UUIDv5, as p4 derives it. */
@@ -97,17 +99,23 @@ export function keptThingId(pi: string, kind: string, key: string): string {
 export function providerNaming(pi: string | undefined, rows: readonly ProviderThing[], accounts: readonly string[]): ProviderNaming {
   const byAccount = new Map<string, string>();
   const byThing = new Map<string, string>();
-  for (const { thing, kind } of pi === undefined ? [] : rows) {
+  const labels = new Map<string, string>();
+  for (const { thing, kind, name } of pi === undefined ? [] : rows) {
     for (const account of [...accounts, MISTRAL_PLAN_ROW, kind.slice("pi.providers.".length)]) {
       if (keptThingId(pi!, kind, account) !== thing && keptThingId(pi!, kind, RELAY_PREFIX + account) !== thing) continue;
       byThing.set(thing, account);
       if (!byAccount.has(account)) byAccount.set(account, thing);
+      if (name !== undefined && name.trim() !== "" && !labels.has(account)) labels.set(account, name.trim());
       break;
     }
   }
   return {
     idOf: (account) => byAccount.get(account),
     nameOf: (thing) => byThing.get(thing),
+    labelOf: (account) => {
+      const label = labels.get(account);
+      return [...labels.values()].filter((each) => each === label).length === 1 ? label : undefined;
+    },
   };
 }
 

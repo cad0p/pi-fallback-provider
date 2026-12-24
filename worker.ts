@@ -8,6 +8,7 @@
 // mutations go through Durable: configure the next account's model, submit a
 // continue with the deterministic request id, and write one passive chat line.
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
 import { AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
@@ -20,6 +21,7 @@ import createAccountsExtension, {
   type ModelRefLike,
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
+import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
@@ -86,8 +88,33 @@ function providerNamingNow(workerDir: string): ProviderNaming {
 /** The host contract over Durable's harness; reads the current harness at each call. */
 function roamHost(harness: { value: any }, workerDir: () => string, heldThings?: { readonly value?: any }): AccountsHost {
   const context = BACKGROUND_CONTEXT;
+  // THE RESTS EVERY CHAT OF THIS PI READS, in the CLI's own files (rests.ts): a
+  // worker is one session, so a rest kept in its memory made every new chat ask
+  // the spent account again. They lie in the Pi's own folder, beside the store.
+  let opened: RestStore | undefined;
+  const rests = (): RestStore => {
+    if (opened === undefined) {
+      opened = createRestStore(restsDir(join(workerDir(), "..", "..")), (message) => {
+        try {
+          reportError("pc.fallback-accounts: " + message, new Error(message), context);
+        } catch {
+          // A log line never stops a switch.
+        }
+      });
+      opened.prune(Date.now());
+    }
+    return opened;
+  };
   return {
+    resting: {
+      load: () => rests().entries(Date.now()),
+      // Not called while mark and clear are here: another chat's rest would be lost.
+      save: () => {},
+      mark: (account, rest, now) => rests().mark(account, rest.until, now, rest),
+      clear: (account) => rests().clear(account),
+    },
     accounts: {
+      labelOf: (account: string) => providerNamingNow(workerDir()).labelOf(account),
       groups: () => readGroups(),
       // WHICH ACCOUNT A CONVERSATION IS ON, in the document's language: the failed
       // message cannot say it on a Roam (its provider is the provider TYPE, see
