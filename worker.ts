@@ -280,7 +280,7 @@ export default defineFacet((host) => {
         for (const key of known.conversations.keys()) ids.add(Number(key));
       }
       const list = [...ids].filter((id) => Number.isFinite(id));
-      if (list.length > 0) await recover(adapter, list);
+      await recover(adapter, list, known?.known === true);
     };
     self.on(harness, async ({ value }, context) => {
       if (value === undefined) return;

@@ -111,6 +111,9 @@ export const GENERATION_TASK = "pi.generation";
 export const SWITCH_LINE_KIND = "fallback.account-switch";
 /** The run moved to another MODEL of the person's ordered list. */
 export const MODEL_SWITCH_LINE_KIND = "fallback.model-switch";
+/** An agent with a list of its own waits before it goes on. Not for the page: whoever reads the chat from its journal
+ * learns here that the failed run wasn't the end. */
+export const MODEL_WAIT_LINE_KIND = "fallback.model-wait";
 export const RESTING_LINE_KIND = "fallback.accounts-resting";
 /** The endpoint that did not answer, and every candidate of it is behind it. */
 export const UNREACHABLE_LINE_KIND = "fallback.provider-unreachable";
@@ -208,6 +211,14 @@ export type ChatLineData =
       readonly why: AccountErrorCategory | "error";
       readonly detail: string;
       readonly taskId: string;
+      /** The list is the agent's own. */
+      readonly own?: true;
+    }
+  | {
+      /** An agent with a list of its own goes on, but not before this moment (epoch ms). */
+      readonly until: number;
+      readonly own: true;
+      readonly taskId: string;
     }
   | {
       readonly text: string;
@@ -235,6 +246,8 @@ export type ChatLineData =
       readonly account: string;
       readonly taskId: string;
       readonly detail: string;
+      /** The list is the agent's own. */
+      readonly own?: true;
     }
   | {
       /** Automatic switching is off: the account that ran out, why, and that nothing moved. */
@@ -250,6 +263,7 @@ export type ChatLine = {
   readonly kind:
     | typeof SWITCH_LINE_KIND
     | typeof MODEL_SWITCH_LINE_KIND
+    | typeof MODEL_WAIT_LINE_KIND
     | typeof RESTING_LINE_KIND
     | typeof EXHAUSTED_LINE_KIND
     | typeof UNREACHABLE_LINE_KIND
@@ -421,11 +435,23 @@ type CoreState = {
   /** What each conversation with a list of its own has learnt, as one CLI session keeps it. */
   own: Map<string, OwnWalk>;
   /** The conversations whose last run failed and that may still go on (being decided, or waiting for the next try), with
-   * how many calls are at it: `recover()` may look at one that is under way. */
-  going: Map<string, { calls: number; stopped: boolean; wentOn: boolean }>;
+   * how many calls are at it: `recover()` may look at one that is under way. One entry per failed run: the next run's
+   * failure starts anew, with a stop of the one before forgotten. */
+  going: Map<string, Going>;
+  /** Until when a conversation nothing is known of may still go on: a process that just started hasn't looked at its
+   * failed runs yet (`recover()`). Zero once it has. */
+  startingUntil: number;
+  /** The conversations stopped in that time, and those whose run ended in this process. */
+  stoppedEarly: Set<string>;
+  ended: Set<string>;
   /** Per chat, the failed answers in a row its status counts: every try, where `episode` counts runs. */
   failing: Map<string, EpisodeState>;
 };
+
+type Going = { readonly run: string; calls: number; stopped: boolean; wentOn: boolean };
+
+/** How long a process that never looks at its failed runs may say that they go on. */
+const STARTING_MS = 30_000;
 
 type OwnWalk = { cursor: number; readonly episode: EpisodeState; readonly bare: BareRests; readonly transport: TransportMemory };
 
@@ -478,6 +504,9 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     unplaced: new Map(),
     own: new Map(),
     going: new Map(),
+    startingUntil: 0,
+    stoppedEarly: new Set(),
+    ended: new Set(),
     failing: new Map(),
   };
 }
@@ -675,7 +704,7 @@ type ScopeEntry = ScopedModelLike & { readonly thinking?: string };
 
 /** Whether "pattern" (a provider, "*" for any letters) names the row "base". */
 function namesRow(pattern: string, base: string): boolean {
-  const parts = pattern.toLowerCase().split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\$&"));
+  const parts = pattern.toLowerCase().split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
   return new RegExp(`^${parts.join(".*")}$`).test(base.toLowerCase());
 }
 
@@ -939,6 +968,13 @@ function flatScopeOf(order: readonly string[], groups: readonly AccountGroup[]):
   return scope;
 }
 
+/** The candidates whose account can be used now, or all of them when the list says that of none: a stale "not servable"
+ * then costs one try, never the only account. */
+function servableFirst<T extends { readonly provider: string }>(groups: readonly AccountGroup[], candidates: readonly T[]): readonly T[] {
+  const servable = candidates.filter(({ provider }) => groups.some((group) => servableOf(group).includes(provider)));
+  return servable.length === 0 ? candidates : servable;
+}
+
 /** How long a model that was just configured may take to be there. */
 const SERVES_WAIT_MS = 1_000;
 
@@ -960,8 +996,8 @@ async function goOnWithOwnList(options: {
   readonly errorText: string;
   readonly taskId: string;
   readonly now: number;
-  /** Whether the failed run is still where the conversation is: nobody wrote to it, moved it or stopped it since. */
-  readonly stands: () => Promise<boolean>;
+  /** Whether the failed run is still where the conversation is, on this model: nobody wrote to it, moved it or stopped it. */
+  readonly stands: (on: ModelRefLike | undefined) => Promise<boolean>;
   readonly serves?: ((model: AccountModel) => boolean) | undefined;
 }): Promise<void> {
   const { host, state, conversationId, conversation, groups, from, modelId, errorText, taskId, now, stands } = options;
@@ -973,13 +1009,27 @@ async function goOnWithOwnList(options: {
         kind,
         requestId: `fallback-own:${taskId}`,
         text,
-        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140) },
+        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140), own: true },
       });
     } catch (error) {
       debug(`line failed: ${errorTextOf(error)}`);
     }
   };
+  const sayWait = async (ms: number): Promise<void> => {
+    try {
+      await conversation.line({
+        kind: MODEL_WAIT_LINE_KIND,
+        requestId: `fallback-wait:${taskId}`,
+        text: "",
+        data: { until: Date.now() + ms, own: true, taskId },
+      });
+    } catch (error) {
+      debug(`wait line failed: ${errorTextOf(error)}`);
+    }
+  };
   noteError(walk.episode, now);
+  /** The model the conversation is on: the one that failed, then what this configured. */
+  let on = await conversation.model();
   const scope = flatScopeOf(options.order, groups);
   const { verdict, offline } = noteFailure({
     text: errorText,
@@ -998,29 +1048,33 @@ async function goOnWithOwnList(options: {
     markResting(shared, from, verdict.rest.until, now, earned.why, earned.reset);
     await saveResting(host, state, shared, from, now);
   }
-  if (scope.length === 0) return;
+  if (scope.length === 0) {
+    if (options.order.length > 0) await say(EXHAUSTED_LINE_KIND, `No model to go on with: ${options.order.join(", ")} names none of your accounts.`);
+    return;
+  }
 
   if (offline) {
     if (!walk.transport.noticeShown()) {
       walk.transport.noteNoticeShown();
       await say(UNREACHABLE_LINE_KIND, OFFLINE_MESSAGE);
     }
+    await sayWait(OFFLINE_WAIT_MS);
     const waited = await waitCancellable({ ms: OFFLINE_WAIT_MS, what: "offline wait", cancelMessage: "offline wait cancelled", debug });
-    if (waited === "cancelled" || !(await stands())) return;
+    if (waited === "cancelled" || !(await stands(on))) return;
     const model = await conversation.model();
     if (model !== undefined) await placeContinue({ host, state, conversation, conversationId, taskId, model });
     return;
   }
 
   const resting: RestingUntil = { ...walk.bare.read(now), ...shared };
-  const candidates = flatCandidates({
+  const candidates = servableFirst(groups, flatCandidates({
     scoped: scope,
     current: { provider: from, id: modelId },
     cursor: walk.cursor,
     available: () => true,
     resting,
     now,
-  });
+  }));
   if (candidates.length === 0) {
     const back = earliestRestEnd(scope.map(({ model }) => model.provider), resting, now);
     if (back !== undefined) await say(RESTING_LINE_KIND, restingMessage(back, now));
@@ -1034,9 +1088,10 @@ async function goOnWithOwnList(options: {
     episode: walk.episode,
     delay: state.delay,
     cycleLength: scope.length,
+    onDelay: sayWait,
     debug,
     switchTo: async (candidate) => {
-      left ||= !(await stands());
+      left ||= !(await stands(on));
       if (left) return false;
       const target = await modelForAccount(host, candidate.provider, candidate.id);
       if (target === undefined) return false;
@@ -1048,6 +1103,7 @@ async function goOnWithOwnList(options: {
         debug(`configure ${candidate.provider}/${candidate.id} failed: ${errorTextOf(error)}`);
         return false;
       }
+      on = target;
       // The CLI's list holds only models it has. Here one it lacks shows itself once it is configured, and a run on it
       // would end with "no model", which nothing goes on from.
       const end = Date.now() + SERVES_WAIT_MS;
@@ -1070,6 +1126,7 @@ async function goOnWithOwnList(options: {
           why: verdict.category ?? "error",
           detail: oneLine(errorText, 140),
           taskId,
+          own: true,
         },
       };
       try {
@@ -1204,6 +1261,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   const { conversationId } = signal;
   if (conversationId === undefined || conversationId === null) return;
   const chat = String(conversationId);
+  if (state.startingUntil > 0) state.ended.add(chat);
   if (!isTerminalError(signal)) {
     // An answer or a person's stop: the next failure starts from nothing, as after any turn of the CLI's.
     const walk = state.own.get(chat);
@@ -1215,14 +1273,18 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
     return afterRunEnd(host, signal, state);
   }
   // Said before anything is awaited: whoever waits for this conversation's answer asks at once.
-  const going = state.going.get(chat) ?? { calls: 0, stopped: false, wentOn: false };
-  state.going.set(chat, going);
+  const run = String(signal.taskId ?? "");
+  let going = state.going.get(chat);
+  if (going?.run !== run) {
+    going = { run, calls: 0, stopped: state.stoppedEarly.delete(chat), wentOn: false };
+    state.going.set(chat, going);
+  }
   going.calls += 1;
   try {
     await afterRunEnd(host, signal, state);
   } finally {
     going.calls -= 1;
-    if (going.calls === 0) {
+    if (going.calls === 0 && state.going.get(chat) === going) {
       state.going.delete(chat);
       // It went on, or it is over: the status said what comes next, and that has come. The count goes on with it.
       showStatus(host, conversationId, undefined);
@@ -1279,14 +1341,14 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const models = await host.modelScope?.(conversationId);
   if (models?.own === true) {
     const walk = ownWalkOf(state, conversationId);
-    const [first] = flatCandidates({
+    const [first] = servableFirst(groups, flatCandidates({
       scoped: flatScopeOf(models.order, groups),
       current: { provider: from, id: modelId },
       cursor: walk.cursor,
       available: () => true,
       resting: { ...walk.bare.read(now), ...shared },
       now,
-    });
+    }));
     return first === undefined ? undefined : `${first.provider}/${first.id}`;
   }
   const resting: RestingUntil = { ...state.bare, ...shared };
@@ -1494,10 +1556,20 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       taskId,
       now,
       serves: signal.serves,
-      stands: async () => {
-        const current = await conversation!.live().catch(() => undefined);
-        if (current === undefined || current.run !== undefined || String(current.runFailure?.taskId ?? taskId) !== taskId) return false;
-        return state.going.get(String(conversationId))?.stopped !== true;
+      stands: async (on) => {
+        const going = state.going.get(String(conversationId));
+        if (going === undefined || going.run !== String(signal.taskId ?? "") || going.stopped) return false;
+        try {
+          const now = await conversation!.live();
+          if (now === undefined || now.run !== undefined || String(now.runFailure?.taskId ?? taskId) !== taskId) return false;
+          const model = await conversation!.model();
+          if (model?.provider !== on?.provider || model?.modelId !== on?.modelId) return false;
+          const page = await conversation!.entries({ order: "descending" }, 50);
+          return page.items.find((entry) => beginsTurn(entry) || assistantMessageOf(entry) !== undefined)?.id === failedEntry?.id;
+        } catch (error) {
+          log(host, `fallback-accounts: the chat is unreadable: ${errorTextOf(error)}`);
+          return false;
+        }
       },
     });
     return;
@@ -1821,22 +1893,27 @@ function unreachableText(base: string, walked: ModelWalkOutcome): string {
  * the continue. Hosts call this on start for the conversations they own; it is
  * idempotent and never doubles a continue that was already submitted.
  */
-export async function recover(host: AccountsHost, conversationIds: readonly ConversationIdLike[]): Promise<void> {
-  if (!host || !Array.isArray(conversationIds) || conversationIds.length === 0) return;
+export async function recover(
+  host: AccountsHost,
+  conversationIds: readonly ConversationIdLike[],
+  /** False: the host doesn't know all its conversations yet, and will call again. */
+  all = true,
+): Promise<void> {
+  if (!host || !Array.isArray(conversationIds)) return;
   // In the process that made the switch, the extension's own memory: Pi Roam also calls this when a session's settings
   // change, as they do in the middle of a switch, and a second pass from the top would pick another account.
   const state = states.get(host) ?? newState(host?.delay);
-  for (const conversationId of conversationIds) {
+  /** The run end one conversation still owes, once all that is read. */
+  const owed = async (conversationId: ConversationIdLike): Promise<RunEndSignal | undefined> => {
     try {
-      if (typeof host.conversation !== "function") return;
-      const conversation = await host.conversation(conversationId);
-      if (!conversation) continue;
+      const conversation = await host.conversation?.(conversationId);
+      if (!conversation) return undefined;
       const live = await conversation.live();
-      if (live?.run !== undefined) continue;
-      if (live?.runFailure?.reason !== "model_error") continue;
+      if (live?.run !== undefined) return undefined;
+      if (live?.runFailure?.reason !== "model_error") return undefined;
       const failedAt = assistantMessageOf(await latestAssistantEntry(conversation))?.timestamp;
       const now = typeof host.now === "function" ? host.now() : Date.now();
-      if (typeof failedAt === "number" && now - failedAt > RECOVER_MAX_AGE_MS) continue;
+      if (typeof failedAt === "number" && now - failedAt > RECOVER_MAX_AGE_MS) return undefined;
       // The switch is made and only its continue is missing. The chat is already
       // on the next account, so the whole failure again would blame that one.
       const unplaced = state.unplaced.get(String(conversationId));
@@ -1847,24 +1924,30 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
         if (current?.provider === model.provider && current?.modelId === model.modelId) {
           await placeContinue({ host, state, conversation, conversationId, taskId, model });
         } else state.unplaced.delete(String(conversationId));
-        continue;
+        return undefined;
       }
-      await handleRunEnd(
-        host,
-        {
-          conversationId,
-          kind: "unanswered",
-          reason: "model_error",
-          detail: live.runFailure.detail,
-          taskId: live.runFailure.taskId,
-          first: live.runFailure.first,
-        },
-        state,
-      );
+      const { detail, taskId, first } = live.runFailure;
+      return { conversationId, kind: "unanswered", reason: "model_error", detail, taskId, first };
     } catch (error) {
       log(host, `fallback-accounts: recover ${String(conversationId)} failed: ${errorTextOf(error)}`);
+      return undefined;
     }
+  };
+  const ends = await Promise.all(conversationIds.map(owed));
+  // Each is marked as going on before this process stops saying so of every conversation.
+  const went = ends.map((end) =>
+    end === undefined
+      ? undefined
+      : handleRunEnd(host, end, state).catch((error) =>
+          log(host, `fallback-accounts: recover ${String(end.conversationId)} failed: ${errorTextOf(error)}`),
+        ),
+  );
+  if (all) {
+    state.startingUntil = 0;
+    state.stoppedEarly.clear();
+    state.ended.clear();
   }
+  await Promise.all(went);
 }
 
 /**
@@ -1878,11 +1961,17 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
 export default function createAccountsExtension(host: AccountsHost): ExtensionLike {
   const state = newState(host?.delay);
   if (host) states.set(host, state);
+  state.startingUntil = Date.now() + STARTING_MS;
   const goesOn: GoesOn = {
-    asks: (conversation) => state.going.get(conversation)?.stopped === false,
+    asks: (conversation) => {
+      const going = state.going.get(conversation);
+      if (going !== undefined) return !going.stopped;
+      return Date.now() < state.startingUntil && !state.stoppedEarly.has(conversation) && !state.ended.has(conversation);
+    },
     stop: (conversation) => {
       const going = state.going.get(conversation);
       if (going !== undefined) going.stopped = true;
+      else if (Date.now() < state.startingUntil) state.stoppedEarly.add(conversation);
     },
   };
   (globalThis as Record<symbol, unknown>)[GOES_ON] = goesOn;
