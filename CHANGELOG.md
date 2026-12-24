@@ -37,6 +37,7 @@ and rebuild.
 - The durable half switches like the CLI, one round per turn (closes #49)
 - *(pc.json)* The half declares "provides": ["accounts"] (closes #61)
 - *(durable)* Go on with the next model of the person's ordered scope (closes #67)
+- A provider row that spends the Mistral plan, and a Roam switch that reaches the new account (closes #81)
 
 ### 🐛 Bug Fixes
 
