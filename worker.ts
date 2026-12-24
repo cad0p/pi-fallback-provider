@@ -20,6 +20,7 @@ import createAccountsExtension, {
   type ConversationHost,
   type ConversationIdLike,
   type ModelRefLike,
+  type ModelScopeLike,
 } from "./durable/index.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
@@ -61,9 +62,9 @@ const HELPER_MODELS = Symbol.for("pi.helper-models");
 type HelperModels = (conversation: string) => Promise<readonly string[] | undefined>;
 
 /** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's. */
-async function modelsOf(conversation: ConversationIdLike): Promise<ReturnType<typeof parseModelScope>> {
+async function modelsOf(conversation: ConversationIdLike): Promise<ModelScopeLike | undefined> {
   const own = await (globalThis as { [HELPER_MODELS]?: HelperModels })[HELPER_MODELS]?.(String(conversation));
-  return own === undefined ? readModels() : { order: own, auto: true };
+  return own === undefined ? readModels() : { order: own, auto: true, own: true };
 }
 
 /** How long one read of the Pi's providers stands: a run end asks once for the
