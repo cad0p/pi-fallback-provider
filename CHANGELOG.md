@@ -39,6 +39,7 @@ and rebuild.
 - *(durable)* Go on with the next model of the person's ordered scope (closes #67)
 - A provider row that spends the Mistral plan, and a Roam switch that reaches the new account (closes #81)
 - Export the provider naming for other extensions (closes #83)
+- *(durable)* A helper goes on with its own list of models (closes #85)
 
 ### 🐛 Bug Fixes
 
