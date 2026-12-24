@@ -500,9 +500,10 @@ provider has nowhere left to go — every account of that row is resting or trie
 there is only the one, or every account of it failed this turn — the half walks
 the conversation's ordered model scope, if the host supplies one
 (`host.modelScope(conversationId)`: the person's list, or a helper's own when its
-agent file has `scoped_models`): `policy.ts` `buildModelOrder` at the cursor a fresh session
-has (the list from its first entry, wrapping, the current model skipped, each
-model at most once per turn), with the same pacing. It runs for an error
+agent file has `scoped_models`): `policy.ts` `buildModelOrder` at the CLI's
+cursor (the list from its first entry, and once the chat has switched, from the one
+after the entry it went on with; wrapping, the current model skipped, each
+model at most once per turn; a row's accounts are walked the same way), with the same pacing. It runs for an error
 `classify` names nothing for too — a provider that cannot be reached is exactly
 the case another provider may answer — and it skips any model whose own row has
 no account awake (every one of them resting, or no account of that row in the

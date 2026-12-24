@@ -74,6 +74,7 @@ import {
   buildDelayPolicy,
   buildModelOrder,
   createEpisodeState,
+  indexOfScoped,
   restEntry,
   isResting,
   markResting,
@@ -364,7 +365,25 @@ type CoreState = {
   /** How long to wait between switches: the policy default (the CLI's own 2 s
    * growing to 60 s) unless the host states one (host.delay). */
   delay: FallbackDelayPolicy;
+  /** Where the next walk of a list starts: after the entry the chat last went on
+   * with, as the CLI's cursor (index.ts `fallbackCursor`), and like that one only
+   * in this process. Per chat, one for its model list and one for each row. */
+  cursors: Map<string, number>;
+  /** Per chat, a switch that was made but whose continue could not be placed (a
+   * harness that closes): `recover()` places that continue, and nothing else. */
+  unplaced: Map<string, { readonly taskId: string; readonly model: AccountModel }>;
 };
+
+/** What the extension of a host remembers, for `recover()` in the same process. */
+const states = new WeakMap<AccountsHost, CoreState>();
+
+/** Remembers that a chat went on with entry `index` of a list of `length`. */
+function wentOnWith(state: CoreState, list: string, index: number, length: number): void {
+  if (index >= 0) state.cursors.set(list, (index + 1) % length);
+}
+
+const modelList = (conversationId: ConversationIdLike): string => `${String(conversationId)}:models`;
+const accountList = (conversationId: ConversationIdLike, base: string): string => `${String(conversationId)}:${base}`;
 
 function newState(delay?: FallbackDelayPolicy): CoreState {
   return {
@@ -373,7 +392,32 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     bare: {},
     episode: createEpisodeState(),
     delay: delay ?? buildDelayPolicy({}),
+    cursors: new Map(),
+    unplaced: new Map(),
   };
+}
+
+/** Goes on after a switch to `model`, once per failed run (the request id). */
+async function placeContinue(options: {
+  readonly host: AccountsHost;
+  readonly state: CoreState;
+  readonly conversation: ConversationHost;
+  readonly conversationId: ConversationIdLike;
+  readonly taskId: string;
+  readonly model: AccountModel;
+}): Promise<void> {
+  const { host, state, conversation, taskId, model } = options;
+  const chat = String(options.conversationId);
+  state.unplaced.delete(chat);
+  try {
+    const status = await conversation.continue(`fallback-continue:${taskId}`);
+    if (status === "busy") {
+      log(host, `fallback-accounts: continue for ${chat} was busy; the next run uses ${model.provider}/${model.modelId}`);
+    }
+  } catch (error) {
+    state.unplaced.set(chat, { taskId, model });
+    log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
+  }
 }
 
 function log(host: AccountsHost, message: string): void {
@@ -582,11 +626,9 @@ type ModelCandidate = {
  * The models to go on with, in the person's order, minus every model whose row
  * has no account awake right now.
  *
- * THE WALK IS THE CLI'S OWN FUNCTION (policy.ts `buildModelOrder`) at the cursor a
- * FRESH session has: the person's list from the top, wrapping, the current model
- * skipped. That is the honest stateless reading of an ordered scope — the durable
- * half has no cursor to carry between runs — and it means the person's first
- * choice is always tried first, whatever model the chat happened to be on.
+ * THE WALK IS THE CLI'S OWN FUNCTION (policy.ts `buildModelOrder`) at the CLI's
+ * cursor: the person's list from the top, and once the chat has switched, from the
+ * entry after the one it went on with; wrapping, the current model skipped.
  *
  * A model's row is its provider: when every account of that row is resting (the
  * row is used up) or the person's list carries no account for it at all, the
@@ -602,11 +644,12 @@ function modelCandidates(options: {
   groups: readonly AccountGroup[];
   resting: RestingUntil;
   now: number;
+  cursor: number;
   /** Never a model of `row`: an endpoint that did not answer is not made
    * reachable by moving to another model served behind it. */
   skipRow?: boolean;
 }): ModelCandidate[] {
-  const walk = buildModelOrder(options.scope, options.row, options.model, 0);
+  const walk = buildModelOrder(options.scope, options.row, options.model, options.cursor);
   const awake = (group: AccountGroup): string[] =>
     orderOf(group).filter((id) => !isResting(options.resting, id, options.now));
   const out: ModelCandidate[] = [];
@@ -699,6 +742,7 @@ async function switchModel(options: {
     groups: options.groups,
     resting: options.resting,
     now: options.now,
+    cursor: state.cursors.get(modelList(options.conversationId)) ?? 0,
     ...(options.skipFailedRow === true ? { skipRow: true } : {}),
   });
   if (candidates.length === 0) return "none";
@@ -718,6 +762,7 @@ async function switchModel(options: {
       // An account that refuses the configure does not drop the model: the
       // next awake account of the same row is tried before the walk moves on.
       let account: string | undefined;
+      let model: AccountModel | undefined;
       for (const candidateAccount of candidate.accounts) {
         const target = await modelForAccount(host, candidateAccount, candidate.id);
         // An account the host cannot name a model for is no provider here
@@ -729,12 +774,17 @@ async function switchModel(options: {
         try {
           await conversation.configure({ model: target, ...(candidate.thinking === undefined ? {} : { thinking: candidate.thinking }) });
           account = candidateAccount;
+          model = target;
           break;
         } catch (error) {
           log(host, `fallback-accounts: configure ${candidateAccount} for ${candidate.row}/${candidate.id} failed: ${errorTextOf(error)}`);
         }
       }
-      if (account === undefined) return false;
+      if (account === undefined || model === undefined) return false;
+      const { provider, id } = parseModelEntry(candidate.to);
+      wentOnWith(state, modelList(options.conversationId), indexOfScoped(scope, provider, id), scope.length);
+      const accounts = orderOf(findGroup(options.groups, candidate.row)!);
+      wentOnWith(state, accountList(options.conversationId, candidate.row), accounts.indexOf(account), accounts.length);
       // The same rule as the account line: one plain sentence, the raw answer in `detail`.
       const text = `Switched model from ${fromModel} to ${candidate.to}: ${options.from} ${accountReason(
         options.category,
@@ -761,14 +811,7 @@ async function switchModel(options: {
       } catch (error) {
         log(host, `fallback-accounts: model switch line failed: ${errorTextOf(error)}`);
       }
-      try {
-        const status = await conversation.continue(`fallback-continue:${options.taskId}`);
-        if (status === "busy") {
-          log(host, `fallback-accounts: continue for the model switch was busy; the next run uses ${candidate.to}`);
-        }
-      } catch (error) {
-        log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
-      }
+      await placeContinue({ host, state, conversation, conversationId: options.conversationId, taskId: options.taskId, model });
       return true;
     },
   });
@@ -1138,7 +1181,13 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
   // (`settle.ts`'s walk skips a tried one anyway, so leaving it in the list only
   // invented a pass that could come back with nothing), servable ones first (a
   // stale "not servable" then costs one try, never the only account).
-  const eligible = order.filter((id) => id !== from && !tried.has(id) && !isResting(resting, id, now));
+  const walk = buildModelOrder(
+    order.map((id) => ({ model: { provider: id, id: modelId } })),
+    from,
+    modelId,
+    state.cursors.get(accountList(conversationId, group.base)) ?? 0,
+  ).map(({ provider: id }) => id);
+  const eligible = walk.filter((id) => !tried.has(id) && !isResting(resting, id, now));
   const candidates = [
     ...eligible.filter((id) => servable.includes(id)),
     ...eligible.filter((id) => !servable.includes(id)),
@@ -1308,6 +1357,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
         log(host, `fallback-accounts: configure ${next} failed: ${errorTextOf(error)}`);
         return false;
       }
+      wentOnWith(state, accountList(conversationId, group.base), order.indexOf(next), order.length);
       // ONE PLAIN SENTENCE, AND THE RAW ANSWER KEPT BESIDE IT (2026-12-23). The
       // provider's own error text was appended here, so a person read
       // "because out of credit: 402: {"type":"insufficient_quota",…}" — the
@@ -1327,14 +1377,7 @@ export async function handleRunEnd(host: AccountsHost, signal: RunEndSignal, sta
         // A line that cannot be written never undoes a switch the harness made.
         log(host, `fallback-accounts: switch line failed: ${errorTextOf(error)}`);
       }
-      try {
-        const status = await conversation!.continue(`fallback-continue:${taskId}`);
-        if (status === "busy") {
-          log(host, `fallback-accounts: continue for ${String(conversationId)} was busy; the next run uses ${next}`);
-        }
-      } catch (error) {
-        log(host, `fallback-accounts: continue failed: ${errorTextOf(error)}`);
-      }
+      await placeContinue({ host, state, conversation: conversation!, conversationId, taskId, model: target });
       return true;
     },
   });
@@ -1366,7 +1409,9 @@ function unreachableText(base: string, walked: ModelWalkOutcome): string {
  */
 export async function recover(host: AccountsHost, conversationIds: readonly ConversationIdLike[]): Promise<void> {
   if (!host || !Array.isArray(conversationIds) || conversationIds.length === 0) return;
-  const state = newState(host?.delay);
+  // In the process that made the switch, the extension's own memory: Pi Roam also calls this when a session's settings
+  // change, as they do in the middle of a switch, and a second pass from the top would pick another account.
+  const state = states.get(host) ?? newState(host?.delay);
   for (const conversationId of conversationIds) {
     try {
       if (typeof host.conversation !== "function") return;
@@ -1375,6 +1420,18 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
       const live = await conversation.live();
       if (live?.run !== undefined) continue;
       if (live?.runFailure?.reason !== "model_error") continue;
+      // The switch is made and only its continue is missing. The chat is already
+      // on the next account, so the whole failure again would blame that one.
+      const unplaced = state.unplaced.get(String(conversationId));
+      if (unplaced !== undefined && unplaced.taskId === String(live.runFailure.taskId)) {
+        const { taskId, model } = unplaced;
+        const current = await conversation.model();
+        // Another model by now is the person's pick: it stays, and nothing is sent.
+        if (current?.provider === model.provider && current?.modelId === model.modelId) {
+          await placeContinue({ host, state, conversation, conversationId, taskId, model });
+        } else state.unplaced.delete(String(conversationId));
+        continue;
+      }
       await handleRunEnd(
         host,
         {
@@ -1403,6 +1460,7 @@ export async function recover(host: AccountsHost, conversationIds: readonly Conv
  */
 export default function createAccountsExtension(host: AccountsHost): ExtensionLike {
   const state = newState(host?.delay);
+  if (host) states.set(host, state);
   if (typeof host?.on === "function") {
     try {
       host.on("run_end", (event: RunEndSignal) => handleRunEnd(host, event, state));
