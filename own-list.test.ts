@@ -194,7 +194,8 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     expect(how).toBe("ended");
     expect(tries).toEqual([FIRST, MISTRAL, MISTRAL_2, LUNA]);
     expect(waited).toEqual([]);
-    expect(lines.at(-1)).toMatch(/^No model in your list could answer\. opencode-go failed \(400: Invalid request: bad parameter\); mistral failed \(/);
+    // The chat began outside the list: the sentence names the list's accounts.
+    expect(lines.at(-1)).toMatch(/^No model in your list could answer\. mistral failed \(400: Invalid request: bad parameter\); mistral-2 failed \(/);
     expect(goesOn).toBe(false);
   });
 
