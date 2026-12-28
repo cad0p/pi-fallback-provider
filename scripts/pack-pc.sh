@@ -4,7 +4,7 @@
 #
 # The archive's root (no top directory) is one extension tree: pc.json (naming
 # the durable half), durable/index.ts with every module it imports (accounts.ts,
-# billing.ts, classify.ts, failure-step.ts, policy.ts, rests.ts and settle.ts), shared/pi.ts and shared/providers.ts,
+# billing.ts, classify.ts, failure-step.ts, policy.ts, rests.ts and settle.ts), shared/pi.ts, shared/providers.ts and shared/resting.ts,
 # plugin.json/plugin.ts/worker.ts/contract.ts/web.tsx/retrying.module.css/
 # package.json (the Pi Roam plugin pc.fallback-accounts), README.md and
 # CHANGELOG.md. pc.json, plugin.json and the plugin package.json are stamped
@@ -20,7 +20,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/durable" "$stage/shared"
 cp "$root/pc.json" "$root/plugin.json" "$root/plugin.ts" "$root/worker.ts" "$root/contract.ts" "$root/web.tsx" "$root/retrying.module.css" "$stage/"
 cp "$root/durable/index.ts" "$stage/durable/"
-cp "$root/shared/pi.ts" "$root/shared/providers.ts" "$stage/shared/"
+cp "$root/shared/pi.ts" "$root/shared/providers.ts" "$root/shared/resting.ts" "$stage/shared/"
 cp "$root/accounts.ts" "$root/billing.ts" "$root/classify.ts" "$root/failure-step.ts" "$root/policy.ts" "$root/rests.ts" "$root/settle.ts" "$root/README.md" "$root/CHANGELOG.md" "$stage/"
 node -e '
 const fs = require("fs");

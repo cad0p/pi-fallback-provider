@@ -6,9 +6,16 @@
  * Framework-free: no pi and no Node imports.
  */
 
-import { BARE_RATE_LIMIT_REST_MS, decideFailure, type FailureVerdict } from "./classify.ts";
+import { BARE_RATE_LIMIT_REST_MS, decideFailure, restFor, type FailureVerdict, type RestWhy } from "./classify.ts";
 import { parseAliasId } from "./accounts.ts";
-import { buildModelOrder, isResting, type EpisodeState, type RestingUntil, type ScopedModelLike } from "./policy.ts";
+import {
+  buildModelOrder,
+  isResting,
+  type EpisodeState,
+  type RestingEntry,
+  type RestingUntil,
+  type ScopedModelLike,
+} from "./policy.ts";
 
 /**
  * The rests a bare rate limit leaves, kept in memory and only in this process.
@@ -20,27 +27,30 @@ import { buildModelOrder, isResting, type EpisodeState, type RestingUntil, type 
  */
 export interface BareRests {
   read(now: number): RestingUntil;
-  mark(account: string, until: number, now: number): void;
+  mark(account: string, until: number, now: number, why?: RestWhy, reset?: number): void;
 }
 
 /** A fresh in-memory bare-rest memory (one per process, given to both handlers). */
 export function createBareRests(): BareRests {
-  const held: Record<string, number> = {};
+  // Each entry travels with its reason like a shared rest, so the all-resting
+  // sentence says the same words for a bare 429 as for a stored rest.
+  const held: Record<string, RestingEntry> = {};
   return {
     read(now: number): RestingUntil {
-      const out: Record<string, number> = {};
-      for (const [account, until] of Object.entries(held)) {
-        if (until > now) out[account] = until;
+      const out: Record<string, RestingEntry> = {};
+      for (const [account, entry] of Object.entries(held)) {
+        if (entry.until > now) out[account] = entry;
       }
       return out;
     },
-    mark(account: string, until: number, now: number): void {
+    mark(account: string, until: number, now: number, why?: RestWhy, reset?: number): void {
       if (!Number.isFinite(until) || until <= now) {
         delete held[account];
         return;
       }
       const existing = held[account];
-      held[account] = existing !== undefined && existing > until ? existing : until;
+      if (existing !== undefined && existing.until > until) return;
+      held[account] = { until, ...(why === undefined ? {} : { why }), ...(reset === undefined ? {} : { reset }) };
     },
   };
 }
@@ -193,8 +203,9 @@ export function noteFailure(input: {
   }
   if (verdict.rest?.placement === "process") {
     // A bare rate limit writes no shared rest (owner rule 5), but the process remembers, so two accounts that both
-    // answer 429 cannot switch back and forth.
-    bareRests.mark(verdict.rest.account, verdict.rest.until, now);
+    // answer 429 cannot switch back and forth. The reason travels too, like a shared rest's.
+    const earned = restFor(text, verdict.category, now);
+    bareRests.mark(verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
     debug(`bare rate limit on ${verdict.rest.account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
   }
   return { verdict, offline };
