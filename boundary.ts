@@ -45,6 +45,8 @@ import {
 import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
+import { restFor } from "./classify";
+import { restingCauses, restingSentence } from "./shared/resting";
 
 export {
   DEFAULT_DELAY_MS,
@@ -458,6 +460,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     let registry: BoundaryContextLike["modelRegistry"];
     let scoped: readonly ScopedModel[];
     let previous: string;
+    let failedAccount: string | undefined;
     let restingNow: RestingUntil = {};
     let offline = false;
 
@@ -491,6 +494,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // switch the two differ, and resting the wrong one spares the account
       // that is really spent.
       const account = failed?.provider ?? current?.provider;
+      failedAccount = account;
       // WHAT THE FAILURE MEANS (failure-step.ts): one step, the same one a durable
       // host takes for an agent with a list of its own. What stays in this host is
       // WHERE a rest is written: the machine-wide rest files (rests.ts).
@@ -511,10 +515,17 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // session on this machine: a monthly quota that ends on a date must not be
       // asked again in an hour. Only a reason another account can fix rests it.
       if (rest?.placement === "shared") {
-        deps.rests?.mark(rest.account, rest.until, now);
+        // THE REASON AND THE PROVIDER'S OWN CLOCK TRAVEL WITH THE REST, as in
+        // the durable half: the all-resting sentence says why each account
+        // rests instead of "did not record why".
+        const earned = restFor(text, category, now);
+        deps.rests?.mark(rest.account, rest.until, now, {
+          why: earned.why,
+          ...(earned.reset === undefined ? {} : { reset: earned.reset }),
+        });
         deps.debug(`resting ${rest.account} until ${new Date(rest.until).toISOString()} (${category})`);
       }
-      restingNow = { ...bareRests.read(now), ...(deps.rests?.read(now) ?? {}) };
+      restingNow = { ...bareRests.read(now), ...(deps.rests?.entries(now) ?? {}) };
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
     } catch (err) {
       deps.debug(`host read failed: ${err}`);
@@ -564,7 +575,8 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       clearStatus(ctx, deps.debug);
       // Say what is actually missing (see noCandidateMessage): the old line
       // told a person with a second account that there was no fallback.
-      const base = parseAliasId(previous.split("/")[0] ?? "")?.base ?? (ctx.model?.provider ?? "this provider");
+      const failedProvider = failedAccount ?? previous.split("/")[0] ?? ctx.model?.provider ?? "";
+      const base = parseAliasId(failedProvider)?.base ?? (failedProvider !== "" ? failedProvider : "this provider");
       let siblings: readonly string[] = [];
       try {
         siblings = deps.siblingAccounts?.(base) ?? [];
@@ -572,14 +584,34 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         siblings = [];
       }
       // No candidate because every one is resting is not "no fallback models":
-      // it is a wait, with the time the first one is back.
+      // it is the shared all-resting sentence, the same words Pi Roam and bb
+      // say (shared/resting.ts), naming each account of the row and why.
       const clockNow = deps.now?.() ?? Date.now();
       const back = earliestRestEnd(
         scoped.map((entry) => entry.model.provider),
         restingNow,
         clockNow,
       );
-      warn(ctx, deps.debug, back !== undefined ? restingMessage(back, clockNow) : noCandidateMessage(base, siblings));
+      if (back === undefined) {
+        warn(ctx, deps.debug, noCandidateMessage(base, siblings));
+        return undefined;
+      }
+      const rowAccounts: string[] = [];
+      const addAccount = (id: string | undefined): void => {
+        if (id === undefined || id === "") return;
+        if (id !== base && parseAliasId(id)?.base !== base) return;
+        if (!rowAccounts.includes(id)) rowAccounts.push(id);
+      };
+      for (const entry of scoped) addAccount(entry.model.provider);
+      addAccount(base);
+      addAccount(failedAccount);
+      for (const sibling of siblings) addAccount(sibling);
+      const causes = restingCauses({ order: rowAccounts, resting: restingNow, now: clockNow });
+      warn(
+        ctx,
+        deps.debug,
+        causes.length > 0 ? restingSentence({ base, causes, now: clockNow }) : restingMessage(back, clockNow),
+      );
       return undefined;
     }
 

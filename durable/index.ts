@@ -66,9 +66,7 @@ import {
   decideFailure,
   oneLine,
   restFor,
-  restingWords,
   type AccountErrorCategory,
-  type RestWhy,
 } from "../classify.ts";
 import {
   buildDelayPolicy,
@@ -93,6 +91,7 @@ import {
   type ScopedModelLike,
 } from "../policy.ts";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "../settle.ts";
+import { restingCauses, restingSentence } from "../shared/resting.ts";
 import {
   createBareRests,
   createTransportMemory,
@@ -1090,7 +1089,27 @@ async function goOnWithOwnList(options: {
   }));
   if (candidates.length === 0) {
     const back = earliestRestEnd(scope.map(({ model }) => model.provider), resting, now);
-    if (back !== undefined) await say(RESTING_LINE_KIND, restingMessage(back, now));
+    if (back !== undefined) {
+      // THE SAME ALL-RESTING SENTENCE AS THE MAIN PATH (shared/resting.ts):
+      // this helper-with-its-own-list path used to say the old fallback line.
+      const group = findGroup(groups, from);
+      const causes = restingCauses({
+        order: group === undefined ? [from] : [...orderOf(group), ...group.order],
+        from,
+        resting,
+        now,
+      });
+      const text =
+        causes.length > 0
+          ? restingSentence({
+              base: group?.base ?? baseOf(from),
+              causes,
+              now,
+              labelOf: (account) => labelOf(host, account),
+            })
+          : restingMessage(back, now);
+      await say(RESTING_LINE_KIND, text);
+    }
     return;
   }
 
@@ -1850,52 +1869,19 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   if (candidates.length === 0) {
     const modelWalk = await walkModel();
     if (modelWalk === "switched") return;
-    // EVERY ACCOUNT'S OWN REASON, AND A CLOCK ONLY WHERE THE PROVIDER NAMED ONE
-    // (owner, 2026-12-23; pier's two Claude keys answered "Your credit balance is
-    // too low" and the chat said "Next one is back in 46m" — our own pause,
-    // printed as a promise about the account). One sentence names each account
-    // that rests and why; a time appears only beside an account whose provider
-    // said when; and a reason only the person can end carries the advice instead.
-    // `recorded` is false for a rest an older store wrote as a bare time: that
-    // is said as a reason nobody recorded, never guessed as a limit.
-    const causes: Array<{ account: string; until: number; why: RestWhy; reset?: number; recorded: boolean }> = [];
-    // `from` LAST, ALWAYS: it is the account whose failure ended this run, and a
-    // row whose order was edited (or whose account is only in the file's list) must
-    // not lose the one account the person is looking at (maintainer review,
-    // 2026-12-23). Last, so the sentence keeps the person's own order and the
-    // failed account is APPENDED only when that order does not carry it.
-    for (const account of [...order, ...group.order, from]) {
-      if (causes.some((entry) => entry.account === account)) continue;
-      const entry = restEntry(resting, account);
-      if (entry === undefined || entry.until <= now) continue;
-      causes.push({
-        account,
-        until: entry.until,
-        why: entry.why ?? "error",
-        recorded: entry.why !== undefined,
-        ...(entry.reset === undefined ? {} : { reset: entry.reset }),
-      });
-    }
-    const said = causes
-      .map((entry) =>
-        entry.recorded
-          ? `${labelOf(host, entry.account)} ${restingWords(entry, now)}`
-          : `${labelOf(host, entry.account)} is resting, and this piercloud did not record why`,
-      )
-      .join("; ");
-    // THE ADVICE IS THE ACT THAT ENDS THE CAUSE, and only for the causes a person
-    // can (a top-up, a sign-in): "add credit" over a signed-out account sends them
-    // to a page that will not help (maintainer review, 2026-12-23).
-    const needsCredit = causes.some((entry) => entry.why === "credit");
-    const needsSignIn = causes.some((entry) => entry.why === "signed-out");
-    const advice = [
-      needsCredit ? " Add credit with the provider, or add another account." : "",
-      needsSignIn ? " Sign in again, or add another account." : "",
-    ].join("");
-    // A person who wrote a model list is told when that list could not help
-    // either; a slice with no list keeps the sentence it always had.
-    const spent = modelWalk === "none" ? " Nothing in your model list could be taken either." : "";
-    const text = `Every ${group.base} account is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
+    // THE ALL-RESTING SENTENCE IS SHARED (shared/resting.ts): the durable half
+    // and the pi CLI now say the same words, with each account's own reason and
+    // a clock only where the provider named one. Causes in the person's order,
+    // `from` appended only when it is not there; a slice with no model list
+    // keeps the sentence it always had.
+    const causes = restingCauses({ order: [...order, ...group.order], from, resting, now });
+    const text = restingSentence({
+      base: group.base,
+      causes,
+      now,
+      labelOf: (account) => labelOf(host, account),
+      spent: modelWalk === "none",
+    });
     const accounts = causes.map((entry) => ({
       account: entry.account,
       until: entry.until,

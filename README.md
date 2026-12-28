@@ -671,7 +671,10 @@ this machine does not ask it again. The rests live in the pi agent directory
 ~/.pi/agent/fallback-rests/<account-id>.json
 ```
 
-Each file holds `{ "<account id>": <epoch ms when it is back> }`. **To clear a
+Each file holds `{ "<account id>": <epoch ms when it is back> }` and, when the
+cause is known, `"about": { "why": "limit" | "credit" | "signed-out" | "refused" | "error", "reset": <the provider's own epoch ms when it named one> }`
+— both the CLI and Pi Roam's half write it, so the sentence said when every
+account rests can name each account's reason and what ends it. **To clear a
 rest, delete that account's file** (or the whole `fallback-rests` directory to
 forget them all); nothing else is needed. A missing or unreadable file is simply
 no rest, and a rest ends by itself at its time. A bare rate limit (a 429 or "too

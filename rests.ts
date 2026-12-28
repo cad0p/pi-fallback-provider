@@ -16,8 +16,10 @@
  * writer can overwrite another's rest, and `read()` never writes at all.
  *
  * `<account>.json` holds `{ "<account id>": <epoch ms when it is back> }`, and
- * in Pi Roam also `"about": { "why": "credit", "reset": <the provider's own time> }`,
- * for the line that says why an account rests. The CLI writes none and skips it. A
+ * both halves also write `"about": { "why": "credit", "reset": <the provider's own time> }`
+ * when the cause is known, for the all-resting sentence that says why an account
+ * rests (the CLI wrote none before 2026-12-28). A file without one is a rest whose
+ * reason nobody recorded. A
  * missing directory is no rests; a file that cannot be parsed or that names
  * something else is no rest and one warning, never a crash: a rest is an
  * optimisation, and a failed one must cost a retry, not the session. Every rest
