@@ -498,6 +498,28 @@ describe("durable account switching against real pi-durable and a fake provider"
     }
   }, 30_000);
 
+  it("gives a hiccup after an outage pi's own retries, and no more than those", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: (index) => ({
+          stopReason: "error",
+          errorMessage: index < 3 ? "502 Couldn't reach Anthropic: the connection could not be opened." : "529 overloaded",
+        }),
+      },
+      groups: [{ base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] }],
+      settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.reason).toBe("model_error");
+      // Three tries of the outage, the hiccup, and its one retry.
+      expect(world.calls).toHaveLength(5);
+    } finally {
+      await world.close();
+    }
+  }, 30_000);
+
   it("ends the run when the provider refuses after an outage", async () => {
     const world = await openWorld({
       providers: {

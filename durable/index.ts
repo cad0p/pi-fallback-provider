@@ -386,10 +386,12 @@ export type RunEndSignal = {
   readonly serves?: (model: AccountModel) => boolean;
 };
 
+type RetryLike = { readonly enabled?: boolean; readonly maxRetries?: number; readonly baseDelayMs?: number; readonly maxAgentDelayMs?: number };
+
 export type RunEndApiLike = {
   readonly conversationId?: ConversationIdLike;
   /** pi-durable reads `settings.retry` from this very object right after `afterResponse` (see {@link holdForNetwork}). */
-  readonly settings?: { readonly retry?: { readonly enabled?: boolean; readonly maxRetries?: number } };
+  readonly settings?: { readonly retry?: RetryLike };
   readonly taskId?: unknown;
   readonly models?: { getModel?(provider: string, id: string): unknown };
 };
@@ -1419,7 +1421,8 @@ function accountCandidates(options: {
  * parent, the agent that writes the notes) sees a run that works.
  *
  * Only when nothing else is left: pi's own retries come first, then a model behind another endpoint, if the person's list
- * has one. Any answer of a provider, a refusal too, is judged as ever.
+ * has one. Any answer of a provider, a refusal too, is judged as ever, with all of pi's own retries: the tries of the
+ * outage spent them ({@link retriesAfterOutage}).
  */
 async function holdForNetwork(
   host: AccountsHost,
@@ -1430,24 +1433,22 @@ async function holdForNetwork(
   now: number,
 ): Promise<boolean> {
   const retry = api.settings?.retry;
-  if (retry === undefined || !decideFailure({ text: errorText, now }).transport) return false;
+  if (retry === undefined) return false;
   const conversation = await host.conversation?.(conversationId);
   if (!conversation) return false;
   const attempt = (await conversation.live())?.attempt;
   if (attempt !== undefined && retry.enabled !== false && attempt <= (retry.maxRetries ?? 0)) return false;
+  if (!decideFailure({ text: errorText, now }).transport) {
+    if (attempt !== undefined) await retriesAfterOutage(conversation, api, retry, attempt, now);
+    return false;
+  }
   const { transport } = ownWalkOf(state, conversationId);
   if (!transport.offline()) {
     // A helper's own list starts its walk, and its first wait, at the run's end (goOnWithOwnList).
     if ((await host.modelScope?.(conversationId))?.own === true) return false;
     if ((await nextOf(host, state, conversationId, now, true)) !== undefined) return false;
   }
-  Object.defineProperty(api, "settings", {
-    configurable: true,
-    value: {
-      ...api.settings,
-      retry: { ...retry, enabled: true, maxRetries: Infinity, baseDelayMs: OFFLINE_WAIT_MS, maxAgentDelayMs: OFFLINE_WAIT_MS },
-    },
-  });
+  retryWith(api, { ...retry, enabled: true, maxRetries: Infinity, baseDelayMs: OFFLINE_WAIT_MS, maxAgentDelayMs: OFFLINE_WAIT_MS });
   if (!transport.noticeShown()) {
     transport.noteNoticeShown();
     const taskId = String(api.taskId ?? now);
@@ -1460,6 +1461,37 @@ async function holdForNetwork(
     });
   }
   return true;
+}
+
+/** What pi-durable reads of `settings.retry` for the answer whose hook got `api`. */
+function retryWith(api: RunEndApiLike, retry: RetryLike): void {
+  Object.defineProperty(api, "settings", { configurable: true, value: { ...api.settings, retry } });
+}
+
+/**
+ * pi-durable counts every try of an answer, those of an outage too, so the first hiccup after a long one would end the run
+ * unretried. Try `attempt` failed, and not for the network: when the last failure of the network was one the run waited
+ * for, it gets pi's retries and delays as if the tries since then were all.
+ */
+async function retriesAfterOutage(conversation: ConversationHost, api: RunEndApiLike, retry: RetryLike, attempt: number, now: number): Promise<void> {
+  const { enabled, maxRetries = 0, baseDelayMs = 0, maxAgentDelayMs = Infinity } = retry;
+  if (enabled === false) return;
+  // This failure is not in the journal yet.
+  let since = 1;
+  for (const entry of (await conversation.entries({ order: "descending" }, 50))?.items ?? []) {
+    const message = assistantMessageOf(entry);
+    if (!message) {
+      if (beginsTurn(entry)) return;
+      continue;
+    }
+    if (message.stopReason !== "error" || since > maxRetries) return;
+    if (decideFailure({ text: String(message.errorMessage ?? ""), now }).transport) {
+      if (attempt - since <= maxRetries) return;
+      const delay = Math.min(baseDelayMs * 2 ** (since - 1), maxAgentDelayMs);
+      return retryWith(api, { ...retry, maxRetries: attempt, baseDelayMs: delay, maxAgentDelayMs: delay });
+    }
+    since++;
+  }
 }
 
 const idOf = (id: unknown): string | undefined => (typeof id === "string" || typeof id === "number" ? String(id) : undefined);
