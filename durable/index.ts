@@ -162,8 +162,9 @@ export type ModelScopeLike = {
   /** Model switching on? Absent or false means off (a cross-model move changes
    * who receives the conversation, so it is never on by itself). */
   readonly auto?: boolean;
-  /** The conversation's OWN list (an agent's scoped_models), not the person's: it is walked as the CLI walks it, from
-   * its cursor, account by account, and nothing outside it is tried ({@link goOnWithOwnList}). */
+  /** A list of scoped models as the CLI has them (an agent's scoped_models, or the person's enabledModels): it is walked
+   * as the CLI walks it, from the conversation's cursor, account by account, and nothing outside it is tried
+   * ({@link goOnWithOwnList}). */
   readonly own?: boolean;
 };
 
@@ -1092,21 +1093,10 @@ async function goOnWithOwnList(options: {
     if (back !== undefined) {
       // THE SAME ALL-RESTING SENTENCE AS THE MAIN PATH (shared/resting.ts):
       // this helper-with-its-own-list path used to say the old fallback line.
-      const group = findGroup(groups, from);
-      const causes = restingCauses({
-        order: group === undefined ? [from] : [...orderOf(group), ...group.order],
-        from,
-        resting,
-        now,
-      });
+      const causes = restingCauses({ order: scope.map(({ model }) => model.provider), from, resting, now });
       const text =
         causes.length > 0
-          ? restingSentence({
-              base: group?.base ?? baseOf(from),
-              causes,
-              now,
-              labelOf: (account) => labelOf(host, account),
-            })
+          ? restingSentence({ causes, now, labelOf: (account) => labelOf(host, account) })
           : restingMessage(back, now);
       await say(RESTING_LINE_KIND, text);
     }
@@ -1144,7 +1134,12 @@ async function goOnWithOwnList(options: {
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
       walk.cursor = (index + 1) % scope.length;
-      const text = `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, now)}.`;
+      // The same model on the next account reads as a move inside a row does.
+      const moved =
+        candidate.id === modelId
+          ? `Switched from ${labelOf(host, from)} to ${labelOf(host, candidate.provider)}`
+          : `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}`;
+      const text = `${moved}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, now)}.`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
         requestId: `fallback-model-line:${taskId}`,

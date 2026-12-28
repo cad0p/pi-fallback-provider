@@ -64,6 +64,9 @@ export function restingCauses(input: {
  *    17:00 UTC; fake-2 is out of credit. Add credit with the provider, or add
  *    another account."
  *
+ * Without `base` the accounts are those of a list of models: "Every account in the model list is resting; stopped. …".
+ * An account outside the list can be free, so the row isn't named then.
+ *
  * `labelOf` maps an account id to the host's own name for it (the id when the
  * host has none); `now` is the host clock a reset is stated against; `spent`
  * says a person's model list was walked too and nothing in it could be taken.
@@ -72,7 +75,7 @@ export function restingCauses(input: {
  * to a page that will not help.
  */
 export function restingSentence(input: {
-  readonly base: string;
+  readonly base?: string;
   readonly causes: readonly RestingCause[];
   readonly now: number;
   readonly labelOf?: (account: string) => string;
@@ -93,5 +96,6 @@ export function restingSentence(input: {
     needsSignIn ? " Sign in again, or add another account." : "",
   ].join("");
   const spent = input.spent === true ? " Nothing in your model list could be taken either." : "";
-  return `Every ${input.base} account is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
+  const every = input.base === undefined ? "Every account in the model list" : `Every ${input.base} account`;
+  return `${every} is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
 }

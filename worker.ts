@@ -26,7 +26,7 @@ import { type RetryLine, RetryLines, Retrying } from "./contract.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { hasAnswerPiece } from "./shared/answer.ts";
-import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
+import { accountsFilePath, modelListFilePath, parseAccountsJson, parseModelList, parseModelScope } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
@@ -34,6 +34,18 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
     return parseAccountsJson(readFileSync(accountsFilePath(), "utf8"));
   } catch {
     return [];
+  }
+}
+
+/** The person's own scoped models (the pi CLI's enabledModels, /scoped-models), resolved by whoever set this Pi up. They
+ * are walked with the CLI's own steps, so a chat here goes on where the same chat in the terminal would. Read at each
+ * call, as the accounts are. */
+function readList(): ModelScopeLike | undefined {
+  try {
+    const order = parseModelList(readFileSync(modelListFilePath(), "utf8"), readGroups());
+    return order.length === 0 ? undefined : { order, auto: true, own: true };
+  } catch {
+    return undefined;
   }
 }
 
@@ -63,10 +75,11 @@ function readMarks(): readonly RequestMark[] {
 const HELPER_MODELS = Symbol.for("pi.helper-models");
 type HelperModels = (conversation: string) => Promise<readonly string[] | undefined>;
 
-/** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's. */
+/** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's scoped
+ * models, else the list the accounts document carries. */
 async function modelsOf(conversation: ConversationIdLike): Promise<ModelScopeLike | undefined> {
   const own = await (globalThis as { [HELPER_MODELS]?: HelperModels })[HELPER_MODELS]?.(String(conversation));
-  return own === undefined ? readModels() : { order: own, auto: true, own: true };
+  return own === undefined ? (readList() ?? readModels()) : { order: own, auto: true, own: true };
 }
 
 /** How long one read of the Pi's providers stands: a run end asks once for the

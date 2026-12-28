@@ -136,6 +136,25 @@ export function parseModelScope(text: string): PiModelScope | undefined {
   return { order, auto: models.auto === true };
 }
 
+export const MODEL_LIST_FILE = "/etc/pi/model-list.json";
+
+/** Where the person's resolved scoped models are read from; PC_MODEL_LIST_FILE is a sandbox's seam, as
+ * PC_ACCOUNTS_FILE is for the accounts. */
+export function modelListFilePath(env: { readonly [name: string]: string | undefined } = process.env): string {
+  return env.PC_MODEL_LIST_FILE?.trim() || MODEL_LIST_FILE;
+}
+
+/** The person's scoped models out of one model-list.json document: { "order": ["<account>/<model-id>[:<level>]", ...] },
+ * every entry one account, already resolved by the CLI's own resolver. An entry whose account the accounts document
+ * doesn't know is dropped; a list with none left is no list, so the chat goes on inside its row as without one. */
+export function parseModelList(text: string, groups: readonly PiAccountGroup[]): readonly string[] {
+  const order = parseModelScope(JSON.stringify({ models: { order: asRecord(JSON.parse(text))?.order } }))?.order ?? [];
+  const known = new Set(groups.flatMap((group) => [...group.order, ...group.accounts.map(({ id }) => id)]));
+  // models.json calls a provider that is not built in "pc-relay-<account>".
+  const named = order.map((entry) => (known.has(entry.split("/", 1)[0]!) ? entry : entry.replace(/^pc-relay-/, "")));
+  return named.filter((entry) => known.has(entry.split("/", 1)[0]!));
+}
+
 /** The model list at path; a file that is absent, unreadable or says nothing
  * about models is no list. Read at each run end, so a change needs no restart. */
 export function readModelScope(path: string = accountsFilePath()): PiModelScope | undefined {

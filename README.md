@@ -592,8 +592,13 @@ The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
 or the root object as the row map) and the model scope from the same
 document's
-`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`, and
-translates the document's names to the Pi's own provider ids
+`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`.
+`/etc/pi/model-list.json` (or the file `PC_MODEL_LIST_FILE` names),
+`{ "order": ["<account>/<model-id>:<level>", ...] }`, is the person's
+`enabledModels` already resolved to one account per entry. With it a chat goes
+on by the CLI's own steps through that list, and the accounts document's order
+and `models` don't count; a row's `auto: false` still stops there. The wrapper
+translates the documents' names to the Pi's own provider ids
 (`shared/providers.ts`).
 
 **Why a translation at all (measured 2026-12-23, pinned build 202612210324,

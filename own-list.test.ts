@@ -133,9 +133,12 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
   });
 
   it("ends when the whole list has no credit, and only then is the agent done", async () => {
-    const { how, tries, asked, goesOn } = await play({ "opencode-go": "402", mistral: "402", "mistral-2": "402", openai: "402" });
+    const { how, tries, asked, goesOn, lines } = await play({ "opencode-go": "402", mistral: "402", "mistral-2": "402", openai: "402" });
 
     expect(how).toBe("ended");
+    expect(lines[1]).toMatch(/^Switched from mistral to mistral-2: /);
+    // The row's other account isn't in the list and may be free: the sentence is about the list.
+    expect(lines.at(-1)).toMatch(/^Every account in the model list is resting; stopped\. mistral is /);
     expect(tries).toEqual([FIRST, MISTRAL, MISTRAL_2, LUNA]);
     expect(asked.slice(0, 3)).toEqual([true, true, true]);
     expect(goesOn).toBe(false);
