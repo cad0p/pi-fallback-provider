@@ -599,7 +599,8 @@ document's
 on through that list in the CLI's order, and the accounts document's order and
 `models` don't count. Unlike the CLI, which goes round with growing waits until
 Escape, it tries each entry once between two answers and then says why every one
-failed. A chat on a row with `auto: false` stops when its account fails. The wrapper
+failed. When nothing answers it asks one other endpoint of the list, then waits
+for the network inside the run, where Stop ends it. A chat on a row with `auto: false` stops when its account fails. The wrapper
 translates the documents' names to the Pi's own provider ids
 (`shared/providers.ts`).
 
