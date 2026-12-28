@@ -17,7 +17,10 @@ const ROWS: Record<string, string[]> = {
 };
 
 type Play = {
-  order?: readonly string[];
+  /** The list, or the list as run number `runs` finds it. */
+  order?: readonly string[] | ((runs: number) => readonly string[]);
+  /** A person's list: each entry once between two answers. */
+  once?: boolean;
   lacks?: readonly string[];
   unservable?: readonly string[];
   max?: number;
@@ -29,7 +32,7 @@ type Play = {
 };
 
 /** One agent on opencode-go/deepseek-v4.1-flash with a list of its own; every run ends as `answers` says for its account. */
-async function play(answers: Record<string, string>, { order = LIST, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
+async function play(answers: Record<string, string>, { order = LIST, once = false, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
   let model = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
   let level: string | undefined;
   let runs = 0;
@@ -52,7 +55,7 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
   const host = {
     on: (_event: string, handler: typeof tell) => void (tell = handler),
     accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id, servable: !unservable.includes(id) })) })) },
-    modelScope: () => ({ order, auto: true, own: true }),
+    modelScope: () => ({ order: typeof order === "function" ? order(runs) : order, auto: true, own: true, once }),
     resting: { load: () => ({ ...rests }), save: (now: Record<string, unknown>) => void Object.assign(rests, now) },
     log: () => {},
     conversation: () => ({
@@ -155,6 +158,30 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     const long = waits.filter((ms) => ms >= 1_000);
     expect(waited).toHaveLength(long.length);
     for (const [index, ms] of waited.entries()) expect(Math.abs(ms - long[index]!)).toBeLessThan(100);
+  });
+
+  it("goes on after the entry it was on, by name, when the list changes on the way", async () => {
+    const three = ["mistral/m", "mistral-2/m", "openai/gpt-6-luna"];
+    const { tries } = await play({ "opencode-go": "400", mistral: "400", "mistral-2": "400" }, { order: (runs) => (runs < 2 ? three : ["opencode-go-2/m", ...three]) });
+
+    expect(tries).toEqual([FIRST, "mistral/m", "mistral-2/m", "openai/gpt-6-luna"]);
+  });
+
+  it("names the models when the same model goes on with another provider", async () => {
+    const { lines } = await play({ "opencode-go": "402" }, { order: ["openai/deepseek-v4.1-flash"] });
+
+    expect(lines[0]).toMatch(/^Switched model from opencode-go\/deepseek-v4\.1-flash to openai\/deepseek-v4\.1-flash: /);
+  });
+
+  it("tries each entry of a person's list once, without a wait, and says why every one failed", async () => {
+    const all = { "opencode-go": "400", mistral: "400", "mistral-2": "400", openai: "400" };
+    const { how, tries, waited, lines, goesOn } = await play(all, { once: true });
+
+    expect(how).toBe("ended");
+    expect(tries).toEqual([FIRST, MISTRAL, MISTRAL_2, LUNA]);
+    expect(waited).toEqual([]);
+    expect(lines.at(-1)).toMatch(/^No model in your list could answer\. opencode-go failed \(400: Invalid request: bad parameter\); mistral failed \(/);
+    expect(goesOn).toBe(false);
   });
 
   it("skips an entry whose model this Pi does not have", async () => {

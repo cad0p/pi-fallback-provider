@@ -596,8 +596,10 @@ document's
 `/etc/pi/model-list.json` (or the file `PC_MODEL_LIST_FILE` names),
 `{ "order": ["<account>/<model-id>:<level>", ...] }`, is the person's
 `enabledModels` already resolved to one account per entry. With it a chat goes
-on by the CLI's own steps through that list, and the accounts document's order
-and `models` don't count; a row's `auto: false` still stops there. The wrapper
+on through that list in the CLI's order, and the accounts document's order and
+`models` don't count. Unlike the CLI, which goes round with growing waits until
+Escape, it tries each entry once between two answers and then says why every one
+failed. A chat on a row with `auto: false` stops when its account fails. The wrapper
 translates the documents' names to the Pi's own provider ids
 (`shared/providers.ts`).
 

@@ -38,12 +38,12 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
 }
 
 /** The person's own scoped models (the pi CLI's enabledModels, /scoped-models), resolved by whoever set this Pi up. They
- * are walked with the CLI's own steps, so a chat here goes on where the same chat in the terminal would. Read at each
- * call, as the accounts are. */
+ * are walked in the CLI's order, each entry once, so a chat here goes on where the same chat in the terminal would. Read
+ * at each call, as the accounts are. */
 function readList(): ModelScopeLike | undefined {
   try {
     const order = parseModelList(readFileSync(modelListFilePath(), "utf8"), readGroups());
-    return order.length === 0 ? undefined : { order, auto: true, own: true };
+    return order.length === 0 ? undefined : { order, auto: true, own: true, once: true };
   } catch {
     return undefined;
   }
