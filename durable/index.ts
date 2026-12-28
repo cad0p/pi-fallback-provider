@@ -1467,6 +1467,9 @@ async function holdForNetwork(
     if ((await host.modelScope?.(conversationId))?.own === true) return false;
     if ((await nextOf(host, state, conversationId, now, true)) !== undefined) return false;
   }
+  // From here on the run waits for the network: a later failed try of this stretch is the network's too, and its
+  // status (OFFLINE_STATUS, said again after a resumed answer that broke off) must not go for lack of evidence.
+  transport.markOffline();
   retryWith(api, { ...retry, enabled: true, maxRetries: Infinity, baseDelayMs: OFFLINE_WAIT_MS, maxAgentDelayMs: OFFLINE_WAIT_MS });
   if (!transport.noticeShown()) {
     transport.noteNoticeShown();

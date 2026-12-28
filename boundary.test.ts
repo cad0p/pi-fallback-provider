@@ -570,7 +570,7 @@ describe("createAnswerStartHandler", () => {
     const handler = createAnswerStartHandler({ debug });
 
     ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
-    handler.messageStart({ message: { role: "assistant", content: [] } });
+    handler.messageStart({ message: { role: "assistant", content: [] } }, ctx);
     handler.messageUpdate({ message: { role: "assistant", content: [{ type: "text", text: "" }] } }, ctx);
     expect(ctx.ui.setStatus).not.toHaveBeenCalledWith(STATUS_KEY, undefined);
 
@@ -585,9 +585,17 @@ describe("createAnswerStartHandler", () => {
 
     // The resumed answer broke off again: its failed turn shows the status as before.
     ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
-    handler.messageStart({ message: { role: "assistant", content: [] } });
+    handler.messageStart({ message: { role: "assistant", content: [] } }, ctx);
     handler.messageUpdate(
       { message: { role: "assistant", content: [{ type: "thinking", thinking: "a" }] } },
+      ctx,
+    );
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, undefined);
+
+    // A provider that streams no deltas delivers the whole answer at message_start, with no update after.
+    ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+    handler.messageStart(
+      { message: { role: "assistant", content: [{ type: "text", text: "Back online" }] } },
       ctx,
     );
     expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, undefined);
@@ -2066,6 +2074,12 @@ describe("the network evidence", () => {
 
     memory.noteTransportFailure("d");
     memory.reset();
+    expect(memory.offline()).toBe(false);
+
+    // Once a run waits for the network, the network is out even with one failure recorded in this stretch.
+    memory.markOffline();
+    expect(memory.offline()).toBe(true);
+    memory.noteAnswer();
     expect(memory.offline()).toBe(false);
   });
 });

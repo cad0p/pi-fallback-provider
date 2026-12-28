@@ -414,8 +414,8 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // The status goes at the first piece of the resumed answer, not when the
   // answer ends; a broken answer sets it again from its failed turn.
   const onAnswerStart = createAnswerStartHandler({ debug });
-  pi.on("message_start", (event) => {
-    onAnswerStart.messageStart(event);
+  pi.on("message_start", (event, ctx) => {
+    onAnswerStart.messageStart(event, ctx);
   });
   pi.on("message_update", (event, ctx) => {
     onAnswerStart.messageUpdate(event, ctx);

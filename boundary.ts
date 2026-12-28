@@ -382,13 +382,20 @@ export interface AnswerStartEventLike {
  * again sets that status afresh from its own failed turn, as before.
  */
 export function createAnswerStartHandler(deps: { debug: (...args: unknown[]) => void }): {
-  messageStart(event: AnswerStartEventLike): void;
+  messageStart(event: AnswerStartEventLike, ctx: BoundaryContextLike): void;
   messageUpdate(event: AnswerStartEventLike, ctx: BoundaryContextLike): void;
 } {
   let cleared = true;
   return {
-    messageStart(event) {
-      if (event.message?.role === "assistant") cleared = false;
+    messageStart(event, ctx) {
+      if (event.message?.role !== "assistant") return;
+      if (hasAnswerPiece(event.message)) {
+        // A provider that streams no deltas hands the whole message over at once: its first piece is here.
+        cleared = true;
+        clearStatus(ctx, deps.debug);
+        return;
+      }
+      cleared = false;
     },
     messageUpdate(event, ctx) {
       if (cleared || event.message?.role !== "assistant") return;
