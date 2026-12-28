@@ -253,6 +253,8 @@ export type ChatLineData =
       readonly detail: string;
       /** The list is the agent's own. */
       readonly own?: true;
+      /** The turn waits for the network and goes on by itself: a page may say so for as long as it does. */
+      readonly waiting?: true;
     }
   | {
       /** Automatic switching is off: the account that ran out, why, and that nothing moved. */
@@ -1018,7 +1020,7 @@ async function goOnWithOwnList(options: {
         kind,
         requestId: `fallback-own:${taskId}`,
         text,
-        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140), own: true },
+        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140), own: true, ...(kind === UNREACHABLE_LINE_KIND ? { waiting: true } : {}) },
       });
     } catch (error) {
       debug(`line failed: ${errorTextOf(error)}`);
@@ -1454,7 +1456,7 @@ async function holdForNetwork(
       kind: UNREACHABLE_LINE_KIND,
       requestId: `fallback-offline:${taskId}`,
       text: OFFLINE_MESSAGE,
-      data: { text: OFFLINE_MESSAGE, base, account: base, taskId, detail: oneLine(errorText, 140) },
+      data: { text: OFFLINE_MESSAGE, base, account: base, taskId, detail: oneLine(errorText, 140), waiting: true },
     });
   }
   return true;

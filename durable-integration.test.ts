@@ -489,6 +489,7 @@ describe("durable account switching against real pi-durable and a fake provider"
       const entries = await world.entries();
       expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
       expect(lineEntries(entries, UNREACHABLE_LINE_KIND)).toHaveLength(1);
+      expect(lineEntries(entries, UNREACHABLE_LINE_KIND)[0]!.data).toMatchObject({ waiting: true });
       expect(world.calls.map((call) => call.provider)).toEqual(Array(5).fill("anthropic"));
       expect((await world.agentModel())?.provider).toBe("anthropic");
       expect(world.restingStore).toEqual({});
