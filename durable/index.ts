@@ -66,6 +66,7 @@ import {
   decideFailure,
   oneLine,
   restFor,
+  restingWords,
   type AccountErrorCategory,
 } from "../classify.ts";
 import {
@@ -162,9 +163,14 @@ export type ModelScopeLike = {
   /** Model switching on? Absent or false means off (a cross-model move changes
    * who receives the conversation, so it is never on by itself). */
   readonly auto?: boolean;
-  /** The conversation's OWN list (an agent's scoped_models), not the person's: it is walked as the CLI walks it, from
-   * its cursor, account by account, and nothing outside it is tried ({@link goOnWithOwnList}). */
+  /** A list of scoped models as the CLI has them (an agent's scoped_models, or the person's enabledModels): it is walked
+   * as the CLI walks it, from the conversation's cursor, account by account, and nothing outside it is tried
+   * ({@link goOnWithOwnList}). */
   readonly own?: boolean;
+  /** With `own`: each entry is tried once between two answers, without waits, and then the chat stops. A network that is
+   * out is waited for inside the run. For a chat of a person: the CLI goes round until Escape, and between two runs there
+   * is nothing here a person could press. */
+  readonly once?: boolean;
 };
 
 export type EntryLike = {
@@ -460,18 +466,23 @@ type CoreState = {
   failing: Map<string, EpisodeState>;
 };
 
+/** One answer of a turn: which account and model, and the error it ended with. */
+type Attempt = { readonly account: string; readonly model: string; readonly reason: string };
+
 type Going = { readonly run: string; calls: number; stopped: boolean; wentOn: boolean; serves?: RunEndSignal["serves"] };
 
 /** How long a process that never looks at its failed runs may say that they go on. */
 const STARTING_MS = 30_000;
 
-type OwnWalk = { cursor: number; readonly episode: EpisodeState; readonly bare: BareRests; readonly transport: TransportMemory };
+/** `last`: the entry ("account/model") the chat went on with last. A name and no place: the list is read again after each
+ * failure and may have changed. */
+type OwnWalk = { last?: string; readonly episode: EpisodeState; readonly bare: BareRests; readonly transport: TransportMemory };
 
 function ownWalkOf(state: CoreState, conversationId: ConversationIdLike): OwnWalk {
   const chat = String(conversationId);
   let walk = state.own.get(chat);
   if (walk === undefined) {
-    walk = { cursor: 0, episode: createEpisodeState(), bare: createBareRests(), transport: createTransportMemory() };
+    walk = { episode: createEpisodeState(), bare: createBareRests(), transport: createTransportMemory() };
     state.own.set(chat, walk);
   }
   return walk;
@@ -484,6 +495,15 @@ export type GoesOn = { asks(conversation: string): boolean; stop(conversation: s
 
 /** What the extension of a host remembers, for `recover()` in the same process. */
 const states = new WeakMap<AccountsHost, CoreState>();
+
+/** Where the walk goes on in the list as it is now: after the entry it took last, else from the top. */
+function cursorOf(walk: OwnWalk, scope: readonly ScopeEntry[]): number {
+  return (scope.findIndex(({ model }) => entryOf(model.provider, model.id) === walk.last) + 1) % Math.max(1, scope.length);
+}
+
+const entryOf = (account: string, modelId: string): string => `${account}/${modelId}`;
+
+const reasonOf = (reason: string | undefined): string => oneLine(reason || "no reason was reported", 90);
 
 /** Remembers that a chat went on with entry `index` of a list of `length`. */
 function wentOnWith(state: CoreState, list: string, index: number, length: number): void {
@@ -671,14 +691,24 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
  * which account each earlier one ran on. (Measured in a Pi Roam sandbox,
  * 2026-12-23: anthropic-2 ran out, its message said "anthropic", and the chat
  * stopped with "Every anthropic account failed" with anthropic never asked.)
+ *
+ * `sinceAnswer`: only what failed since the last answer, however far back that is: a long list can fail more often than
+ * one page holds. It is what a list walked `once` doesn't try again.
  */
 async function turnAttempts(
   conversation: ConversationHost,
   failed: string | undefined,
-): Promise<{ attempts: Array<{ account: string; model: string; reason: string }>; closed: boolean }> {
+  sinceAnswer = false,
+): Promise<{ attempts: Attempt[]; closed: boolean }> {
   const page = await conversation.entries({ order: "descending" }, 50);
-  const items = Array.isArray(page?.items) ? page.items : [];
-  const out: Array<{ account: string; model: string; reason: string }> = [];
+  const items = Array.isArray(page?.items) ? [...page.items] : [];
+  const ends = (entry: EntryLike): boolean => beginsTurn(entry) || (assistantMessageOf(entry)?.stopReason ?? "error") !== "error";
+  for (let next = page?.next; sinceAnswer && next !== undefined && !items.some(ends); ) {
+    const more = await conversation.entries({ order: "descending" }, 50, next);
+    items.push(...more.items);
+    next = more.next;
+  }
+  const out: Attempt[] = [];
   let closed = false;
   let named = failed;
   for (const entry of items) {
@@ -698,6 +728,7 @@ async function turnAttempts(
     }
     const message = assistantMessageOf(entry);
     if (!message) continue;
+    if (sinceAnswer && message.stopReason !== "error") break;
     const account = named ?? (typeof message.provider === "string" ? message.provider : "");
     if (account === "") continue;
     out.push({
@@ -1003,6 +1034,8 @@ async function goOnWithOwnList(options: {
   readonly conversation: ConversationHost;
   readonly groups: readonly AccountGroup[];
   readonly order: readonly string[];
+  /** What failed since the last answer, for a list walked once ({@link ModelScopeLike.once}). */
+  readonly failed?: readonly Attempt[] | undefined;
   readonly from: string;
   readonly modelId: string;
   readonly errorText: string;
@@ -1012,7 +1045,7 @@ async function goOnWithOwnList(options: {
   readonly stands: (on: ModelRefLike | undefined) => Promise<boolean>;
   readonly serves?: ((model: AccountModel) => boolean) | undefined;
 }): Promise<void> {
-  const { host, state, conversationId, conversation, groups, from, modelId, errorText, taskId, now, stands } = options;
+  const { host, state, conversationId, conversation, groups, failed, from, modelId, errorText, taskId, now, stands } = options;
   const walk = ownWalkOf(state, conversationId);
   const debug = (message: unknown): void => log(host, `fallback-accounts: ${String(message)}`);
   const say = async (kind: ChatLine["kind"], text: string): Promise<void> => {
@@ -1065,7 +1098,8 @@ async function goOnWithOwnList(options: {
     return;
   }
 
-  if (offline) {
+  // A person's chat waits for the network inside its run, where Stop ends it (holdForNetwork).
+  if (offline && failed === undefined) {
     if (!walk.transport.noticeShown()) {
       walk.transport.noteNoticeShown();
       await say(UNREACHABLE_LINE_KIND, OFFLINE_MESSAGE);
@@ -1082,31 +1116,30 @@ async function goOnWithOwnList(options: {
   const candidates = servableFirst(groups, flatCandidates({
     scoped: scope,
     current: { provider: from, id: modelId },
-    cursor: walk.cursor,
+    cursor: cursorOf(walk, scope),
     available: () => true,
     resting,
     now,
   }));
+  const tried = new Set(failed?.map(({ account, model }) => entryOf(account, model)));
+  const elsewhere = failed !== undefined && verdict.transport;
+  const untried = candidates.filter(({ provider, id }) => !tried.has(entryOf(provider, id)) && !(elsewhere && baseOf(provider) === baseOf(from)));
+  const accounts = scope.map(({ model }) => model.provider);
+  if (failed !== undefined && untried.length === 0 && !accounts.every((account) => isResting(resting, account, now))) {
+    const said = new Map(failed.flatMap(({ account, reason }) => (accounts.includes(account) ? [[account, `failed (${reasonOf(reason)})`]] : [])));
+    for (const cause of restingCauses({ order: accounts, resting, now })) said.set(cause.account, restingWords(cause, now));
+    await say(EXHAUSTED_LINE_KIND, `No model in your list could answer. ${[...said].map(([account, why]) => `${labelOf(host, account)} ${why}`).join("; ")}.`);
+    return;
+  }
   if (candidates.length === 0) {
     const back = earliestRestEnd(scope.map(({ model }) => model.provider), resting, now);
     if (back !== undefined) {
       // THE SAME ALL-RESTING SENTENCE AS THE MAIN PATH (shared/resting.ts):
       // this helper-with-its-own-list path used to say the old fallback line.
-      const group = findGroup(groups, from);
-      const causes = restingCauses({
-        order: group === undefined ? [from] : [...orderOf(group), ...group.order],
-        from,
-        resting,
-        now,
-      });
+      const causes = restingCauses({ order: scope.map(({ model }) => model.provider), resting, now });
       const text =
         causes.length > 0
-          ? restingSentence({
-              base: group?.base ?? baseOf(from),
-              causes,
-              now,
-              labelOf: (account) => labelOf(host, account),
-            })
+          ? restingSentence({ causes, now, labelOf: (account) => labelOf(host, account) })
           : restingMessage(back, now);
       await say(RESTING_LINE_KIND, text);
     }
@@ -1115,10 +1148,10 @@ async function goOnWithOwnList(options: {
 
   let left = false;
   const result = await runSettleSwitch<{ provider: string; id: string }>({
-    candidates,
-    label: ({ provider, id }) => `${provider}/${id}`,
+    candidates: untried,
+    label: ({ provider, id }) => entryOf(provider, id),
     episode: walk.episode,
-    delay: state.delay,
+    delay: failed === undefined ? state.delay : { baseMs: 0, maxMs: 0 },
     cycleLength: scope.length,
     onDelay: sayWait,
     debug,
@@ -1143,8 +1176,13 @@ async function goOnWithOwnList(options: {
         if (Date.now() >= end) return false;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      walk.cursor = (index + 1) % scope.length;
-      const text = `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, now)}.`;
+      walk.last = entryOf(candidate.provider, candidate.id);
+      // The same model on the row's next account reads as a move inside a row does.
+      const moved =
+        candidate.id === modelId && rowOf(groups, candidate.provider) === rowOf(groups, from)
+          ? `Switched from ${labelOf(host, from)} to ${labelOf(host, candidate.provider)}`
+          : `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}`;
+      const text = `${moved}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, now)}.`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
         requestId: `fallback-model-line:${taskId}`,
@@ -1376,14 +1414,19 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const models = await host.modelScope?.(conversationId);
   if (models?.own === true) {
     const walk = ownWalkOf(state, conversationId);
-    const [first] = servableFirst(groups, flatCandidates({
-      scoped: flatScopeOf(models.order, groups),
+    const scope = flatScopeOf(models.order, groups);
+    const failed = models.once === true ? (await turnAttempts(conversation, known?.account, true)).attempts : [];
+    // Two endpoints that don't answer are the network: nothing to learn from a third.
+    const away = ({ account }: { readonly account: string }): boolean => baseOf(account) !== baseOf(from);
+    if (elsewhere && failed.some((attempt) => away(attempt) && decideFailure({ text: attempt.reason, now }).transport)) return undefined;
+    const first = servableFirst(groups, flatCandidates({
+      scoped: scope,
       current: { provider: from, id: modelId },
-      cursor: walk.cursor,
+      cursor: cursorOf(walk, scope),
       available: () => true,
       resting: { ...walk.bare.read(now), ...shared },
       now,
-    }));
+    })).find(({ provider, id }) => !failed.some(({ account, model }) => account === provider && model === id) && (!elsewhere || away({ account: provider })));
     return first === undefined ? undefined : `${first.provider}/${first.id}`;
   }
   const resting: RestingUntil = { ...state.bare, ...shared };
@@ -1464,7 +1507,8 @@ async function holdForNetwork(
   const { transport } = ownWalkOf(state, conversationId);
   if (!transport.offline()) {
     // A helper's own list starts its walk, and its first wait, at the run's end (goOnWithOwnList).
-    if ((await host.modelScope?.(conversationId))?.own === true) return false;
+    const scope = await host.modelScope?.(conversationId);
+    if (scope?.own === true && scope.once !== true) return false;
     if ((await nextOf(host, state, conversationId, now, true)) !== undefined) return false;
   }
   // From here on the run waits for the network: a later failed try of this stretch is the network's too, and its
@@ -1667,8 +1711,11 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   }
   if (own !== undefined) {
     state.handled.add(key);
+    let failed: readonly Attempt[];
     try {
-      if ((await turnAttempts(conversation, known?.account)).closed) return;
+      const turn = await turnAttempts(conversation, known?.account, own.once === true);
+      if (turn.closed) return;
+      failed = turn.attempts;
     } catch (error) {
       log(host, `fallback-accounts: the turn's attempts are unreadable: ${errorTextOf(error)}`);
       return;
@@ -1680,6 +1727,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       conversation,
       groups,
       order: own.order,
+      failed: own.once === true ? failed : undefined,
       from,
       modelId,
       errorText,
@@ -1719,7 +1767,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   if (verdict.transport && !verdict.anotherEndpoint) {
     state.handled.add(key);
     const restingAt = await loadResting(host, state, now);
-    let attempts: Array<{ account: string; model: string; reason: string }> = [];
+    let attempts: Attempt[] = [];
     try {
       attempts = (await turnAttempts(conversation, known?.account)).attempts;
     } catch (error) {
@@ -1793,7 +1841,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // ONE TURN TRIES EACH ACCOUNT ONCE (settle.ts's `tried`, fed from the journal):
   // an error every account repeats — a bad request — ends after one round
   // instead of cycling providers forever.
-  let attempts: Array<{ account: string; model: string; reason: string }> = [];
+  let attempts: Attempt[] = [];
   let closed = false;
   try {
     const turn = await turnAttempts(conversation, known?.account);
@@ -1850,7 +1898,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
     if (!reasons.some((attempt) => attempt.account === from)) reasons.push({ account: from, model: modelId, reason: errorText });
     const named = order.map((id) => ({
       account: id,
-      reason: oneLine(reasons.find((attempt) => attempt.account === id)?.reason || "no reason was reported", 90),
+      reason: reasonOf(reasons.find((attempt) => attempt.account === id)?.reason),
     }));
     const text = `Every ${group.base} account failed this turn: ${named
       .map((entry) => `${labelOf(host, entry.account)} (${entry.reason})`)

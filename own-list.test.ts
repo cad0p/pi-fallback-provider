@@ -7,6 +7,7 @@ const ERRORS: Record<string, string> = {
   "402": '402: {"message":"Insufficient credits. Add more to continue."}',
   "429": '429: {"message":"Rate limit exceeded"}',
   "400": "400: Invalid request: bad parameter",
+  net: "fetch failed",
   missing: "404: The model does not exist or you do not have access to it.",
 };
 const LIST = ["mistral*/deepseek-v4-1-flash-1017:max", "openai*/gpt-6-luna:max"];
@@ -17,7 +18,10 @@ const ROWS: Record<string, string[]> = {
 };
 
 type Play = {
-  order?: readonly string[];
+  /** The list, or the list as run number `runs` finds it. */
+  order?: readonly string[] | ((runs: number) => readonly string[]);
+  /** A person's list: each entry once between two answers. */
+  once?: boolean;
   lacks?: readonly string[];
   unservable?: readonly string[];
   max?: number;
@@ -29,11 +33,13 @@ type Play = {
 };
 
 /** One agent on opencode-go/deepseek-v4.1-flash with a list of its own; every run ends as `answers` says for its account. */
-async function play(answers: Record<string, string>, { order = LIST, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
+async function play(answers: Record<string, string>, { order = LIST, once = false, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
   let model = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
   let level: string | undefined;
   let runs = 0;
   let live: LiveLike = {};
+  /** Pi's hook after an answer runs: the run is still there. */
+  let answering = false;
   const started = Date.now();
   const tries: string[] = [];
   const at: number[] = [];
@@ -52,12 +58,16 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
   const host = {
     on: (_event: string, handler: typeof tell) => void (tell = handler),
     accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id, servable: !unservable.includes(id) })) })) },
-    modelScope: () => ({ order, auto: true, own: true }),
+    modelScope: () => ({ order: typeof order === "function" ? order(runs) : order, auto: true, own: true, once }),
     resting: { load: () => ({ ...rests }), save: (now: Record<string, unknown>) => void Object.assign(rests, now) },
     log: () => {},
     conversation: () => ({
-      entries: async () => ({ items: [...entries].reverse() }),
-      live: async () => live,
+      entries: async (_query: unknown, limit = 50, cursor = 0) => {
+        const all = [...entries].reverse();
+        const end = cursor + limit;
+        return { items: all.slice(cursor, end), next: end < all.length ? end : undefined };
+      },
+      live: async () => (answering ? { run: {}, attempt: 1 } : live),
       model: async () => model,
       configure: async (change: { model: typeof model; thinking?: string }) => {
         model = change.model;
@@ -75,7 +85,7 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
   } as unknown as AccountsHost;
   const hook = (createAccountsExtension(host) as any).hooks[0].handlers;
   const api = { conversationId: "5", models: { getModel: (provider: string) => (lacks.includes(provider) ? undefined : {}) } };
-  function run(): void {
+  async function run(): Promise<void> {
     const taskId = ++runs;
     const now = runs;
     const answer = answers[model.provider] ?? "ok";
@@ -87,6 +97,13 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
       return;
     }
     if (runs >= max) return finish("still going");
+    if (answer === "net" && once) {
+      const ending = { conversationId: "5", taskId, settings: { retry: { enabled: true, maxRetries: 0, baseDelayMs: 1, maxAgentDelayMs: 1 } } };
+      answering = true;
+      await hook.afterResponse({ stopReason: "error", errorMessage: ERRORS.net }, ending);
+      answering = false;
+      if (ending.settings.retry.maxRetries === Infinity) return finish("waits in its run");
+    }
     entries.push({
       id: `e${runs}`,
       kind: "pi.assistant",
@@ -103,7 +120,7 @@ async function play(answers: Record<string, string>, { order = LIST, lacks = [],
     if (stopAt === runs) setTimeout(() => goesOn().stop("5"), 300);
     void ended.then(() => setTimeout(() => runs === now && finish("ended"), 30));
   }
-  run();
+  void run();
   await vi.runAllTimersAsync();
   return { how: await over, tries, at, asked, lines, waited, goesOn: goesOn().asks("5") };
 }
@@ -133,9 +150,12 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
   });
 
   it("ends when the whole list has no credit, and only then is the agent done", async () => {
-    const { how, tries, asked, goesOn } = await play({ "opencode-go": "402", mistral: "402", "mistral-2": "402", openai: "402" });
+    const { how, tries, asked, goesOn, lines } = await play({ "opencode-go": "402", mistral: "402", "mistral-2": "402", openai: "402" });
 
     expect(how).toBe("ended");
+    expect(lines[1]).toMatch(/^Switched from mistral to mistral-2: /);
+    // The row's other account isn't in the list and may be free: the sentence is about the list.
+    expect(lines.at(-1)).toMatch(/^Every account in the model list is resting; stopped\. mistral is /);
     expect(tries).toEqual([FIRST, MISTRAL, MISTRAL_2, LUNA]);
     expect(asked.slice(0, 3)).toEqual([true, true, true]);
     expect(goesOn).toBe(false);
@@ -152,6 +172,59 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     const long = waits.filter((ms) => ms >= 1_000);
     expect(waited).toHaveLength(long.length);
     for (const [index, ms] of waited.entries()) expect(Math.abs(ms - long[index]!)).toBeLessThan(100);
+  });
+
+  it("goes on after the entry it was on, by name, when the list changes on the way", async () => {
+    const three = ["mistral/m", "mistral-2/m", "openai/gpt-6-luna"];
+    const { tries } = await play({ "opencode-go": "400", mistral: "400", "mistral-2": "400" }, { order: (runs) => (runs < 2 ? three : ["opencode-go-2/m", ...three]) });
+
+    expect(tries).toEqual([FIRST, "mistral/m", "mistral-2/m", "openai/gpt-6-luna"]);
+  });
+
+  it("names the models when the same model goes on with another provider", async () => {
+    const { lines } = await play({ "opencode-go": "402" }, { order: ["openai/deepseek-v4.1-flash"] });
+
+    expect(lines[0]).toMatch(/^Switched model from opencode-go\/deepseek-v4\.1-flash to openai\/deepseek-v4\.1-flash: /);
+  });
+
+  it("tries each entry of a person's list once, without a wait, and says why every one failed", async () => {
+    const all = { "opencode-go": "400", mistral: "400", "mistral-2": "400", openai: "400" };
+    const { how, tries, waited, lines, goesOn } = await play(all, { once: true });
+
+    expect(how).toBe("ended");
+    expect(tries).toEqual([FIRST, MISTRAL, MISTRAL_2, LUNA]);
+    expect(waited).toEqual([]);
+    // The chat began outside the list: the sentence names the list's accounts.
+    expect(lines.at(-1)).toMatch(/^No model in your list could answer\. mistral failed \(400: Invalid request: bad parameter\); mistral-2 failed \(/);
+    expect(goesOn).toBe(false);
+  });
+
+  it("says so too when a person's list has one entry, and it fails", async () => {
+    const { how, lines } = await play({ "opencode-go": "400" }, { once: true, order: [FIRST] });
+
+    expect(how).toBe("ended");
+    expect(lines).toEqual(["No model in your list could answer. opencode-go failed (400: Invalid request: bad parameter)."]);
+  });
+
+  it("tries no entry of a long list twice", async () => {
+    const order = Array.from({ length: 40 }, (_, index) => `openai/m${index}`);
+    const { how, tries } = await play({ "opencode-go": "400", openai: "400" }, { once: true, order, max: 60 });
+
+    expect(how).toBe("ended");
+    expect(tries).toEqual([FIRST, ...order]);
+  });
+
+  it("asks one other endpoint of a person's list when nothing answers, then waits inside the run", async () => {
+    const out = { "opencode-go": "net", mistral: "net", "mistral-2": "net", openai: "net" };
+    const { how, tries, waited, lines } = await play(out, { once: true });
+    const one = await play({ ...out, openai: "ok" }, { once: true, order: ["opencode-go-2/m", "openai/m"] });
+
+    expect(how).toBe("waits in its run");
+    expect(tries).toEqual([FIRST, MISTRAL]);
+    expect(waited).toEqual([]);
+    expect(lines.at(-1)).toBe("You're offline. Waiting for the network.");
+    expect(one.tries).toEqual([FIRST, "openai/m"]);
+    expect(one.how).toBe("answered");
   });
 
   it("skips an entry whose model this Pi does not have", async () => {

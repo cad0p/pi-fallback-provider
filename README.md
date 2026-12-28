@@ -592,8 +592,16 @@ The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
 or the root object as the row map) and the model scope from the same
 document's
-`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`, and
-translates the document's names to the Pi's own provider ids
+`"models": { "order": ["<row>/<model-id>", ...], "auto": false }`.
+`/etc/pi/model-list.json` (or the file `PC_MODEL_LIST_FILE` names),
+`{ "order": ["<account>/<model-id>:<level>", ...] }`, is the person's
+`enabledModels` already resolved to one account per entry. With it a chat goes
+on through that list in the CLI's order, and the accounts document's order and
+`models` don't count. Unlike the CLI, which goes round with growing waits until
+Escape, it tries each entry once between two answers and then says why every one
+failed. When nothing answers it asks one other endpoint of the list, then waits
+for the network inside the run, where Stop ends it. A chat on a row with `auto: false` stops when its account fails. The wrapper
+translates the documents' names to the Pi's own provider ids
 (`shared/providers.ts`).
 
 **Why a translation at all (measured 2026-12-23, pinned build 202612210324,

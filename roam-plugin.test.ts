@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { parseAccountsJson, parseModelScope } from "./shared/pi";
+import { parseAccountsJson, parseModelList, parseModelScope } from "./shared/pi";
 
 describe("parseModelScope (the person's ordered model list)", () => {
   it("reads <row>/<model-id> entries and is off unless auto is exactly true", () => {
@@ -51,6 +51,30 @@ describe("parseModelScope (the person's ordered model list)", () => {
         JSON.stringify({ models: { order: ["anthropic/claude-opus-5-6", "bad", "anthropic/claude-opus-5-6", "openrouter/openrouter/fusion"] } }),
       ),
     ).toEqual({ order: ["anthropic/claude-opus-5-6", "openrouter/openrouter/fusion"], auto: false });
+  });
+});
+
+describe("parseModelList (the person's scoped models, resolved)", () => {
+  const groups = parseAccountsJson(
+    JSON.stringify({
+      anthropic: { order: ["anthropic", "anthropic-3"], accounts: ["anthropic", "anthropic-3"] },
+      "custom-lab": { order: ["custom-lab"], accounts: ["custom-lab"] },
+    }),
+  );
+  const read = (order: unknown) => parseModelList(JSON.stringify({ order }), groups);
+
+  it("keeps the person's order and levels, whatever order the accounts have", () => {
+    const order = ["anthropic-3/claude-opus-5-6:high", "anthropic/claude-opus-5-6:high"];
+    expect(read(order)).toEqual(order);
+  });
+
+  it("names an added provider as the accounts do", () => {
+    expect(read(["pc-relay-custom-lab/some-model"])).toEqual(["custom-lab/some-model"]);
+  });
+
+  it("is no list when it names no account here", () => {
+    expect(read(["openai/gpt-6-luna:max"])).toEqual([]);
+    expect(read(undefined)).toEqual([]);
   });
 });
 
