@@ -17,6 +17,7 @@ import {
   buildDelayPolicy,
   OFFLINE_STATUS,
   candidateOrder,
+  createAnswerStartHandler,
   createBoundaryHandler,
   createEpisodeState,
   createPreAnnounceHandler,
@@ -561,6 +562,45 @@ describe("sleepAbortable", () => {
 // ---------------------------------------------------------------------------
 // Pre-announce
 // ---------------------------------------------------------------------------
+
+describe("createAnswerStartHandler", () => {
+  it("clears the offline status at the first piece of the resumed answer, and after a break again", () => {
+    const ctx = readyContext();
+    const debug = vi.fn();
+    const handler = createAnswerStartHandler({ debug });
+
+    ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+    handler.messageStart({ message: { role: "assistant", content: [] } }, ctx);
+    handler.messageUpdate({ message: { role: "assistant", content: [{ type: "text", text: "" }] } }, ctx);
+    expect(ctx.ui.setStatus).not.toHaveBeenCalledWith(STATUS_KEY, undefined);
+
+    handler.messageUpdate({ message: { role: "assistant", content: [{ type: "text", text: "Back" }] } }, ctx);
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, undefined);
+    const calls = (ctx.ui.setStatus as ReturnType<typeof vi.fn>).mock.calls.length;
+    handler.messageUpdate(
+      { message: { role: "assistant", content: [{ type: "text", text: "Back online" }] } },
+      ctx,
+    );
+    expect(ctx.ui.setStatus).toHaveBeenCalledTimes(calls);
+
+    // The resumed answer broke off again: its failed turn shows the status as before.
+    ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+    handler.messageStart({ message: { role: "assistant", content: [] } }, ctx);
+    handler.messageUpdate(
+      { message: { role: "assistant", content: [{ type: "thinking", thinking: "a" }] } },
+      ctx,
+    );
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, undefined);
+
+    // A provider that streams no deltas delivers the whole answer at message_start, with no update after.
+    ctx.ui.setStatus(STATUS_KEY, OFFLINE_STATUS);
+    handler.messageStart(
+      { message: { role: "assistant", content: [{ type: "text", text: "Back online" }] } },
+      ctx,
+    );
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, undefined);
+  });
+});
 
 describe("createPreAnnounceHandler", () => {
   it("pins the status key and the warning literals", () => {
@@ -2034,6 +2074,12 @@ describe("the network evidence", () => {
 
     memory.noteTransportFailure("d");
     memory.reset();
+    expect(memory.offline()).toBe(false);
+
+    // Once a run waits for the network, the network is out even with one failure recorded in this stretch.
+    memory.markOffline();
+    expect(memory.offline()).toBe(true);
+    memory.noteAnswer();
     expect(memory.offline()).toBe(false);
   });
 });

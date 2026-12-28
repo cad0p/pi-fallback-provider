@@ -90,6 +90,8 @@ export interface TransportMemory {
   noteTransportFailure(host: string): { readonly offline: boolean; readonly hosts: readonly string[] };
   /** A provider answered (any failure that is not transport): forget the failures. */
   noteAnswer(): void;
+  /** The run started waiting for the network: the network is out until an answer or a run's end. */
+  markOffline(): void;
   /** Forget everything (the run finished, a fresh prompt, a person's stop). */
   reset(): void;
   /** Whether the evidence says the network is out. */
@@ -115,6 +117,9 @@ export function createTransportMemory(): TransportMemory {
       failures = 0;
       hosts = [];
       shown = false;
+    },
+    markOffline(): void {
+      failures = Math.max(failures, 2);
     },
     reset(): void {
       failures = 0;

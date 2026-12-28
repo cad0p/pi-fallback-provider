@@ -63,6 +63,7 @@ import {
 import type { CloneSourceModel, Phase2KeyDeps, Phase2PresenceDeps, SyncAliasesResult } from "./aliases";
 import {
   buildDelayPolicy,
+  createAnswerStartHandler,
   createBareRests,
   createBoundaryHandler,
   createTransportMemory,
@@ -408,6 +409,16 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
   // once a turn settles without an error.
   pi.on("turn_end", async (event, ctx) => {
     await onTurnEnd(event, ctx);
+  });
+
+  // The status goes at the first piece of the resumed answer, not when the
+  // answer ends; a broken answer sets it again from its failed turn.
+  const onAnswerStart = createAnswerStartHandler({ debug });
+  pi.on("message_start", (event, ctx) => {
+    onAnswerStart.messageStart(event, ctx);
+  });
+  pi.on("message_update", (event, ctx) => {
+    onAnswerStart.messageUpdate(event, ctx);
   });
 
   // Backstop: a run aborted during retry backoff emits no further turn_end,

@@ -46,6 +46,7 @@ import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
 import { restFor } from "./classify";
+import { hasAnswerPiece } from "./shared/answer";
 import { restingCauses, restingSentence } from "./shared/resting";
 
 export {
@@ -367,6 +368,42 @@ export function resetEpisodeStatus(
 ): void {
   resetEpisode(state);
   clearStatus(ctx, debug);
+}
+
+/** Structural view of a message event the answer-start handler reads. */
+export interface AnswerStartEventLike {
+  message?: { role?: string; content?: unknown };
+}
+
+/**
+ * `message_start`/`message_update` handler: the first piece of a streamed
+ * answer clears the status left while waiting for the network (or while pi
+ * retried and a next candidate was promised). A resumed answer that breaks off
+ * again sets that status afresh from its own failed turn, as before.
+ */
+export function createAnswerStartHandler(deps: { debug: (...args: unknown[]) => void }): {
+  messageStart(event: AnswerStartEventLike, ctx: BoundaryContextLike): void;
+  messageUpdate(event: AnswerStartEventLike, ctx: BoundaryContextLike): void;
+} {
+  let cleared = true;
+  return {
+    messageStart(event, ctx) {
+      if (event.message?.role !== "assistant") return;
+      if (hasAnswerPiece(event.message)) {
+        // A provider that streams no deltas hands the whole message over at once: its first piece is here.
+        cleared = true;
+        clearStatus(ctx, deps.debug);
+        return;
+      }
+      cleared = false;
+    },
+    messageUpdate(event, ctx) {
+      if (cleared || event.message?.role !== "assistant") return;
+      if (!hasAnswerPiece(event.message)) return;
+      cleared = true;
+      clearStatus(ctx, deps.debug);
+    },
+  };
 }
 
 /**

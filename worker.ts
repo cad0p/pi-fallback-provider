@@ -25,6 +25,7 @@ import createAccountsExtension, {
 import { type RetryLine, RetryLines, Retrying } from "./contract.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
+import { hasAnswerPiece } from "./shared/answer.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
@@ -105,6 +106,82 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings: 
   // worker is one session, so a rest kept in its memory made every new chat ask
   // the spent account again. They lie in the Pi's own folder, beside the store.
   let opened: RestStore | undefined;
+  // THE STATUS COMES DOWN AT THE FIRST PIECE OF THE ANSWER (issue #104), not
+  // when the run ends: while a line is shown, watch the chat's live partial;
+  // the first text, thinking or tool call clears the line. A later failure
+  // sets the line again through the durable half, which starts a fresh watch.
+  const watching = new Map<string, { armed: boolean; detach?: () => void }>();
+  const stopWatching = (conversation: string): void => {
+    const watch = watching.get(conversation);
+    if (watch === undefined) return;
+    watching.delete(conversation);
+    try {
+      watch.detach?.();
+    } catch {
+      // A closing worker is no failure.
+    }
+  };
+  const watchAnswer = (conversation: string): void => {
+    if (watching.has(conversation)) return;
+    const open = harness.value;
+    if (open === undefined || open === null || open.closing) return;
+    const id = Number(conversation);
+    if (!Number.isFinite(id)) return;
+    const watch: { armed: boolean; detach?: () => void } = { armed: false };
+    watching.set(conversation, watch);
+    const clear = (): void => {
+      if (watching.get(conversation) !== watch) return;
+      stopWatching(conversation);
+      tell({ conversation, text: "" }).catch((error: unknown) =>
+        reportError("pc.fallback-accounts: the status is not cleared", error as Error, context),
+      );
+    };
+    Promise.resolve(
+      open.durable.observeDoc(
+        LiveDoc,
+        id,
+        {
+          advance(call: any) {
+            if (call?.kind !== "value") return;
+            const live = call.value as { generation?: { message?: unknown } } | undefined;
+            if (!hasAnswerPiece(live?.generation?.message)) {
+              watch.armed = true;
+              return;
+            }
+            if (!watch.armed) return;
+            watch.armed = false;
+            queueMicrotask(clear);
+          },
+          end() {
+            if (watching.get(conversation) === watch) watching.delete(conversation);
+            watch.detach = undefined;
+          },
+        },
+        context,
+      ) as Promise<{ value?: unknown; detach?: () => void } | undefined>,
+    )
+      .then((observed) => {
+        if (observed === undefined) {
+          if (watching.get(conversation) === watch) watching.delete(conversation);
+          return;
+        }
+        if (watching.get(conversation) !== watch) {
+          observed.detach?.();
+          return;
+        }
+        watch.detach = () => observed.detach?.();
+        const live = observed.value as { generation?: { message?: unknown } } | undefined;
+        if (!hasAnswerPiece(live?.generation?.message)) watch.armed = true;
+      })
+      .catch((error: unknown) => {
+        if (watching.get(conversation) === watch) watching.delete(conversation);
+        try {
+          reportError("pc.fallback-accounts: the answer start is not watched", error as Error, context);
+        } catch {
+          // A log line never stops a switch.
+        }
+      });
+  };
   const rests = (): RestStore => {
     if (opened === undefined) {
       opened = createRestStore(restsDir(join(workerDir(), "..", "..")), (message) => {
@@ -220,7 +297,10 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings: 
       };
     },
     retrying: (id, line) => {
-      tell({ conversation: String(id), text: line ?? "" }).catch((error) =>
+      const conversation = String(id);
+      if (line === undefined || line === "") stopWatching(conversation);
+      else watchAnswer(conversation);
+      tell({ conversation, text: line ?? "" }).catch((error) =>
         reportError("pc.fallback-accounts: the status is not shown", error, context),
       );
     },
