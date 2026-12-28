@@ -696,6 +696,10 @@ one failed request every 5 seconds — not seven laps around your accounts. Esca
 or `/fallback-cancel` stops the wait like any other, and a turn that ends any
 other way forgets the outage, so the next endpoint is judged on its own answer.
 
+In Pi Roam and bb the turn waits the same way, inside its own run: the wait is
+pi-durable's own retry, so it goes on after a restart, ends at Stop, and holds
+for a helper and for whatever else waits for the answer.
+
 The pacing delay (`PI_FALLBACK_DELAY_MS`) is for repeated failures that nothing
 explains. A hop the account itself caused — a 402, a limit with a reset time, a
 sign-in — is immediate, and so is the hop after an outage once the network

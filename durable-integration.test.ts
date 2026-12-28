@@ -211,7 +211,7 @@ async function openWorld(options: WorldOptions): Promise<World> {
           conversation.entries(query ?? { order: "descending" }, limit, cursor, chord.BACKGROUND_CONTEXT),
         live: async () => {
           const live = await harness.snapshot(piDurable.LiveDoc, conversation.id, chord.BACKGROUND_CONTEXT);
-          return live ? { run: live.run, runFailure: live.runFailure } : undefined;
+          return live ? { run: live.run, runFailure: live.runFailure, attempt: live.generation?.attempt } : undefined;
         },
         model: async () => {
           const agent = await harness.snapshot(piDurable.AgentDoc, conversation.id, chord.BACKGROUND_CONTEXT);
@@ -463,34 +463,60 @@ describe("durable account switching against real pi-durable and a fake provider"
     }
   });
 
-  it("does not switch, does not rest and says so when the provider cannot be reached", async () => {
+  it("waits inside the same run when the provider cannot be reached, says so once, and goes on by itself", async () => {
     // The relay's own reachability sentence (pc-tenant #5118), behind pi's status
     // prefix. A dead endpoint is nobody's account: no rest, no switch, one line.
     const world = await openWorld({
       providers: {
-        anthropic: () => ({
-          stopReason: "error",
-          errorMessage: "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
-        }),
+        anthropic: (index) =>
+          index < 4
+            ? {
+                stopReason: "error",
+                errorMessage: "502 Couldn't reach Anthropic: no answer after 5 seconds. Pick another model, or try again later.",
+              }
+            : { stopReason: "stop", text: "back" },
         "anthropic-2": () => ({ stopReason: "stop", text: "should never be asked" }),
       },
-      settings: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } },
+      settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
     });
     try {
       const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      // pi's own retry is spent: the run still lives, asleep in pi-durable's retry.
+      await world.waitFor(async () => lineEntries(await world.entries(), UNREACHABLE_LINE_KIND).length === 1);
+      expect((await world.live())?.run).toBeDefined();
       const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
-      expect(settled.reason).toBe("model_error");
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(settled.status).toBe("done");
       const entries = await world.entries();
       expect(lineEntries(entries, SWITCH_LINE_KIND)).toHaveLength(0);
       expect(lineEntries(entries, UNREACHABLE_LINE_KIND)).toHaveLength(1);
-      expect(world.calls.map((call) => call.provider)).toEqual(["anthropic"]);
+      expect(world.calls.map((call) => call.provider)).toEqual(Array(5).fill("anthropic"));
       expect((await world.agentModel())?.provider).toBe("anthropic");
       expect(world.restingStore).toEqual({});
     } finally {
       await world.close();
     }
-  });
+  }, 30_000);
+
+  it("ends the run when the provider refuses after an outage", async () => {
+    const world = await openWorld({
+      providers: {
+        anthropic: (index) => ({
+          stopReason: "error",
+          errorMessage: index === 0 ? "502 Couldn't reach Anthropic: the connection could not be opened." : "401 invalid x-api-key",
+        }),
+      },
+      groups: [{ base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] }],
+      settings: { retry: { enabled: true, maxRetries: 0, baseDelayMs: 1 } },
+    });
+    try {
+      const submission = await world.root.submit({ type: "input", content: "hi" }, chord.BACKGROUND_CONTEXT);
+      const settled = await submission.wait(chord.BACKGROUND_CONTEXT);
+      expect(settled.reason).toBe("model_error");
+      expect(world.calls).toHaveLength(2);
+    } finally {
+      await world.close();
+    }
+  }, 30_000);
 
   it("stops with a clear line when every account is resting and does not loop", async () => {
     const world = await openWorld({
