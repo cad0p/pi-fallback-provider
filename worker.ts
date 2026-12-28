@@ -155,7 +155,7 @@ function roamHost(harness: { value: any }, workerDir: () => string, heldThings: 
           conversation.entries(query ?? { order: "descending" }, limit, cursor, context),
         live: async () => {
           const live = await open.durable.snapshot(LiveDoc, conversation.id, context);
-          return live === undefined ? undefined : { run: live.run, runFailure: live.runFailure };
+          return live === undefined ? undefined : { run: live.run, runFailure: live.runFailure, attempt: live.generation?.attempt };
         },
         model: async () => {
           const agent = await open.durable.snapshot(AgentDoc, conversation.id, context);

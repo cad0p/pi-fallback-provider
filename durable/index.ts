@@ -185,6 +185,8 @@ export type LiveFailureLike = {
 export type LiveLike = {
   readonly run?: unknown;
   readonly runFailure?: LiveFailureLike;
+  /** Which request of the running answer this is (pi-durable's `generation.attempt`), where the host can say. */
+  readonly attempt?: number;
 };
 
 export type ModelRefLike = { readonly provider: string; readonly modelId: string };
@@ -251,6 +253,8 @@ export type ChatLineData =
       readonly detail: string;
       /** The list is the agent's own. */
       readonly own?: true;
+      /** The turn waits for the network and goes on by itself: a page may say so for as long as it does. */
+      readonly waiting?: true;
     }
   | {
       /** Automatic switching is off: the account that ran out, why, and that nothing moved. */
@@ -382,8 +386,13 @@ export type RunEndSignal = {
   readonly serves?: (model: AccountModel) => boolean;
 };
 
+type RetryLike = { readonly enabled?: boolean; readonly maxRetries?: number; readonly baseDelayMs?: number; readonly maxAgentDelayMs?: number };
+
 export type RunEndApiLike = {
   readonly conversationId?: ConversationIdLike;
+  /** pi-durable reads `settings.retry` from this very object right after `afterResponse` (see {@link holdForNetwork}). */
+  readonly settings?: { readonly retry?: RetryLike };
+  readonly taskId?: unknown;
   readonly models?: { getModel?(provider: string, id: string): unknown };
 };
 
@@ -1013,7 +1022,7 @@ async function goOnWithOwnList(options: {
         kind,
         requestId: `fallback-own:${taskId}`,
         text,
-        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140), own: true },
+        data: { text, base: baseOf(from), account: from, taskId, detail: oneLine(errorText, 140), own: true, ...(kind === UNREACHABLE_LINE_KIND ? { waiting: true } : {}) },
       });
     } catch (error) {
       debug(`line failed: ${errorTextOf(error)}`);
@@ -1332,8 +1341,8 @@ function showRetrying(
 }
 
 /** What a chat goes on with if its model keeps failing, as "<account>/<model>": the first entry the walk after the run's
- * end would take, by what is known now. */
-async function nextOf(host: AccountsHost, state: CoreState, conversationId: ConversationIdLike, now: number): Promise<string | undefined> {
+ * end would take, by what is known now. With `elsewhere`, only one behind another endpoint than the model it has. */
+async function nextOf(host: AccountsHost, state: CoreState, conversationId: ConversationIdLike, now: number, elsewhere = false): Promise<string | undefined> {
   const conversation = await host.conversation?.(conversationId);
   if (!conversation) return undefined;
   const known = await currentAccount(host, conversation);
@@ -1361,7 +1370,7 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const resting: RestingUntil = { ...state.bare, ...shared };
   const { attempts } = await turnAttempts(conversation, known?.account);
   const tried = new Set([from, ...attempts.map(({ account }) => account)]);
-  const [account] = accountCandidates({ state, conversationId, group, from, modelId, tried, resting, now });
+  const [account] = elsewhere ? [] : accountCandidates({ state, conversationId, group, from, modelId, tried, resting, now });
   if (account !== undefined) return `${account}/${modelId}`;
   if (models?.auto !== true) return undefined;
   const triedModels = modelsTriedOf(attempts, groups);
@@ -1373,6 +1382,7 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
     resting,
     now,
     cursor: state.cursors.get(modelList(conversationId)) ?? 0,
+    skipRow: elsewhere,
   }).find(({ row, id }) => !triedModels.has(`${row}/${id}`))?.to;
 }
 
@@ -1399,6 +1409,89 @@ function accountCandidates(options: {
     .map(({ provider: id }) => id)
     .filter((id) => !tried.has(id) && !isResting(resting, id, now));
   return [...eligible.filter((id) => servable.includes(id)), ...eligible.filter((id) => !servable.includes(id))];
+}
+
+/**
+ * THE NETWORK IS OUT, SO THE TURN WAITS (as the CLI's offline wait, boundary.ts: the same model every 5 seconds until one
+ * answers, for hours if need be). True when it does.
+ *
+ * It waits INSIDE the run, in pi-durable's own retry: after this hook pi-durable reads `settings.retry` from the object
+ * the hook gets, so that object gets a policy without an end for this one answer. The wait is then a durable backoff: it
+ * stands in the store, goes on after a restart, ends at a person's stop, and whoever waits for this answer (a helper's
+ * parent, the agent that writes the notes) sees a run that works.
+ *
+ * Only when nothing else is left: pi's own retries come first, then a model behind another endpoint, if the person's list
+ * has one. Any answer of a provider, a refusal too, is judged as ever, with all of pi's own retries: the tries of the
+ * outage spent them ({@link retriesAfterOutage}).
+ */
+async function holdForNetwork(
+  host: AccountsHost,
+  state: CoreState,
+  conversationId: ConversationIdLike,
+  api: RunEndApiLike,
+  errorText: string,
+  now: number,
+): Promise<boolean> {
+  const retry = api.settings?.retry;
+  if (retry === undefined) return false;
+  const conversation = await host.conversation?.(conversationId);
+  if (!conversation) return false;
+  const attempt = (await conversation.live())?.attempt;
+  if (attempt !== undefined && retry.enabled !== false && attempt <= (retry.maxRetries ?? 0)) return false;
+  if (!decideFailure({ text: errorText, now }).transport) {
+    if (attempt !== undefined) await retriesAfterOutage(conversation, api, retry, attempt, now);
+    return false;
+  }
+  const { transport } = ownWalkOf(state, conversationId);
+  if (!transport.offline()) {
+    // A helper's own list starts its walk, and its first wait, at the run's end (goOnWithOwnList).
+    if ((await host.modelScope?.(conversationId))?.own === true) return false;
+    if ((await nextOf(host, state, conversationId, now, true)) !== undefined) return false;
+  }
+  retryWith(api, { ...retry, enabled: true, maxRetries: Infinity, baseDelayMs: OFFLINE_WAIT_MS, maxAgentDelayMs: OFFLINE_WAIT_MS });
+  if (!transport.noticeShown()) {
+    transport.noteNoticeShown();
+    const taskId = String(api.taskId ?? now);
+    const base = baseOf((await currentAccount(host, conversation))?.account ?? (await conversation.model())?.provider ?? "");
+    await conversation.line({
+      kind: UNREACHABLE_LINE_KIND,
+      requestId: `fallback-offline:${taskId}`,
+      text: OFFLINE_MESSAGE,
+      data: { text: OFFLINE_MESSAGE, base, account: base, taskId, detail: oneLine(errorText, 140), waiting: true },
+    });
+  }
+  return true;
+}
+
+/** What pi-durable reads of `settings.retry` for the answer whose hook got `api`. */
+function retryWith(api: RunEndApiLike, retry: RetryLike): void {
+  Object.defineProperty(api, "settings", { configurable: true, value: { ...api.settings, retry } });
+}
+
+/**
+ * pi-durable counts every try of an answer, those of an outage too, so the first hiccup after a long one would end the run
+ * unretried. Try `attempt` failed, and not for the network: when the last failure of the network was one the run waited
+ * for, it gets pi's retries and delays as if the tries since then were all.
+ */
+async function retriesAfterOutage(conversation: ConversationHost, api: RunEndApiLike, retry: RetryLike, attempt: number, now: number): Promise<void> {
+  const { enabled, maxRetries = 0, baseDelayMs = 0, maxAgentDelayMs = Infinity } = retry;
+  if (enabled === false) return;
+  // This failure is not in the journal yet.
+  let since = 1;
+  for (const entry of (await conversation.entries({ order: "descending" }, 50))?.items ?? []) {
+    const message = assistantMessageOf(entry);
+    if (!message) {
+      if (beginsTurn(entry)) return;
+      continue;
+    }
+    if (message.stopReason !== "error" || since > maxRetries) return;
+    if (decideFailure({ text: String(message.errorMessage ?? ""), now }).transport) {
+      if (attempt - since <= maxRetries) return;
+      const delay = Math.min(baseDelayMs * 2 ** (since - 1), maxAgentDelayMs);
+      return retryWith(api, { ...retry, maxRetries: attempt, baseDelayMs: delay, maxAgentDelayMs: delay });
+    }
+    since++;
+  }
 }
 
 const idOf = (id: unknown): string | undefined => (typeof id === "string" || typeof id === "number" ? String(id) : undefined);
@@ -1594,8 +1687,9 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // account of this row is behind the endpoint that did not answer — a slice's
   // siblings all go through the one relay — so switching to one of them would
   // land on the same dead host. Nothing rests, nothing is configured, nothing is
-  // continued, and the person is told once; the failed attempt is the whole story
-  // of the turn.
+  // continued, and the person is told once. A run gets here only when it could not
+  // wait inside itself (holdForNetwork): pi-durable doesn't retry these words, or
+  // the chat could not be read.
   //
   // THE PERSON'S MODEL LIST IS THE ONE MOVE LEFT (#68): another model of another
   // ROW is another endpoint, so it may answer where this row cannot. Never a
@@ -2044,12 +2138,21 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
           // As the CLI's status (boundary.ts), which counts every failed try and goes at the first answer.
           async afterResponse(message: unknown, api: RunEndApiLike): Promise<void> {
             const conversationId = api?.conversationId;
-            if (typeof host?.retrying !== "function" || conversationId === undefined || conversationId === null) return;
+            if (conversationId === undefined || conversationId === null) return;
+            const { stopReason, errorMessage } = (message ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
+            const now = host?.now?.() ?? Date.now();
+            let held = false;
             try {
-              if ((message as { stopReason?: unknown } | undefined)?.stopReason !== "error")
-                return showRetrying(host, state, conversationId, undefined);
-              const now = host.now?.() ?? Date.now();
-              const offline = state.own.get(String(conversationId))?.transport.offline() === true;
+              if (stopReason === "error") held = await holdForNetwork(host, state, conversationId, api, String(errorMessage ?? ""), now);
+              // It answered: the next failure is a new outage, and is said again.
+              else state.own.get(String(conversationId))?.transport.reset();
+            } catch (error) {
+              log(host, `fallback-accounts: the wait for the network is unreadable: ${errorTextOf(error)}`);
+            }
+            if (typeof host?.retrying !== "function") return;
+            try {
+              if (stopReason !== "error") return showRetrying(host, state, conversationId, undefined);
+              const offline = held || state.own.get(String(conversationId))?.transport.offline() === true;
               const label = offline ? undefined : await nextOf(host, state, conversationId, now);
               showRetrying(host, state, conversationId, { label, offline, now });
             } catch (error) {
