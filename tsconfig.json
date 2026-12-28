@@ -17,6 +17,7 @@
     "accounts.ts",
     "classify.ts",
     "durable/index.ts",
+    "shared/answer.ts",
     "shared/pi.ts",
     "shared/providers.ts",
     "shared/resting.ts",
