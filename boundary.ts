@@ -575,7 +575,8 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       clearStatus(ctx, deps.debug);
       // Say what is actually missing (see noCandidateMessage): the old line
       // told a person with a second account that there was no fallback.
-      const base = parseAliasId(previous.split("/")[0] ?? "")?.base ?? (ctx.model?.provider ?? "this provider");
+      const failedProvider = failedAccount ?? previous.split("/")[0] ?? ctx.model?.provider ?? "";
+      const base = parseAliasId(failedProvider)?.base ?? (failedProvider !== "" ? failedProvider : "this provider");
       let siblings: readonly string[] = [];
       try {
         siblings = deps.siblingAccounts?.(base) ?? [];

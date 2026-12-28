@@ -1978,17 +1978,18 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
   });
 
-  it("when every candidate rests, the shared sentence is worded on the host's clock", async () => {
+  it("when every candidate rests, the shared sentence names the failed account's row on the host's clock", async () => {
     // The rest is ahead of deps.now and behind the wall clock: a sentence worded
     // on Date.now() would print today's stamp instead of the provider's reset.
+    // The erroring message names b while the host reports model a/m1: the
+    // sentence belongs to b's row (the account whose failure ended the run).
     const clock = Date.UTC(2020, 0, 1);
     const d = dir();
     // Inside the 90-day cap, ahead of the host clock and behind the wall clock.
-    writeRest(d, "a", Date.UTC(2020, 2, 1), () => {}, clock, { why: "limit", reset: Date.UTC(2020, 2, 1) });
-    writeRest(d, "b", Date.UTC(2020, 2, 2), () => {}, clock);
+    writeRest(d, "b", Date.UTC(2020, 2, 1), () => {}, clock, { why: "limit", reset: Date.UTC(2020, 2, 1) });
     const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
     const ctx = makeContext({
-      branch: [errored("quota exceeded")],
+      branch: [errored("quota exceeded", "b")],
       scopedModels: scoped(["a/m1", "b/m2"]),
       available: ["a/m1", "b/m2"],
     });
@@ -1997,7 +1998,7 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
     expect(result).toBeUndefined();
     expect(deps.setModel).not.toHaveBeenCalled();
-    expect(said(ctx)).toBe("Every a account is resting; stopped. a is at its limit until 2020-03-01 00:00 UTC.");
+    expect(said(ctx)).toBe("Every b account is resting; stopped. b is at its limit until 2020-03-01 00:00 UTC.");
   });
 });
 

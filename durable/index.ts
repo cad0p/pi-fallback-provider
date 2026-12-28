@@ -1089,7 +1089,27 @@ async function goOnWithOwnList(options: {
   }));
   if (candidates.length === 0) {
     const back = earliestRestEnd(scope.map(({ model }) => model.provider), resting, now);
-    if (back !== undefined) await say(RESTING_LINE_KIND, restingMessage(back, now));
+    if (back !== undefined) {
+      // THE SAME ALL-RESTING SENTENCE AS THE MAIN PATH (shared/resting.ts):
+      // this helper-with-its-own-list path used to say the old fallback line.
+      const group = findGroup(groups, from);
+      const causes = restingCauses({
+        order: group === undefined ? [from] : [...orderOf(group), ...group.order],
+        from,
+        resting,
+        now,
+      });
+      const text =
+        causes.length > 0
+          ? restingSentence({
+              base: group?.base ?? baseOf(from),
+              causes,
+              now,
+              labelOf: (account) => labelOf(host, account),
+            })
+          : restingMessage(back, now);
+      await say(RESTING_LINE_KIND, text);
+    }
     return;
   }
 
