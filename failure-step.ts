@@ -166,16 +166,19 @@ export function noteFailure(input: {
   readonly transport: TransportMemory;
   readonly bareRests: BareRests;
   readonly now: number;
+  /** When it failed, where that can be long ago: a rest runs from then. */
+  readonly failedAt?: number | undefined;
   readonly debug: (message: string) => void;
 }): FailureStep {
   const { text, account, episode, transport, bareRests, now, debug } = input;
+  const failedAt = input.failedAt ?? now;
   const host = transportHost(account ?? input.provider);
   // THE ROUTES, so the shared rule can tell a move that teaches something from one that does not: every account id
   // collapses to the provider host it reaches (a sibling account is the SAME endpoint).
   const verdict = decideFailure({
     text,
     account,
-    now,
+    now: failedAt,
     endpoints: { failed: host, candidates: input.scoped.map((entry) => transportHost(entry.model.provider)) },
   });
   // PACING IS FOR FAILURES NOTHING EXPLAINS (owner report, 2026-12-22): a hop the account's own answer explains, or one
@@ -200,10 +203,10 @@ export function noteFailure(input: {
     // trouble again.
     transport.noteAnswer();
   }
-  if (verdict.rest?.placement === "process") {
+  if (verdict.rest?.placement === "process" && verdict.rest.until > now) {
     // A bare rate limit writes no shared rest (owner rule 5), but the process remembers, so two accounts that both
     // answer 429 cannot switch back and forth. The reason travels too, like a shared rest's.
-    const earned = restFor(text, verdict.category, now);
+    const earned = restFor(text, verdict.category, failedAt);
     bareRests.mark(verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
     debug(`bare rate limit on ${verdict.rest.account}: resting it here for ${String(BARE_RATE_LIMIT_REST_MS)}ms`);
   }

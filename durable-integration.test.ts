@@ -598,6 +598,8 @@ describe("durable account switching against real pi-durable and a fake provider"
     // Second process: same storage, extension installed; recover finds the committed model_error.
     const second = await openWorld({
       storage,
+      // The clock the failed message was written by: a failure dated days from now is an old one.
+      now: () => Date.now(),
       providers: {
         anthropic: () => ({ stopReason: "error", errorMessage: "quota exceeded" }),
         "anthropic-2": () => ({ stopReason: "stop", text: "hello from account 2" }),

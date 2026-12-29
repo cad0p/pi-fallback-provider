@@ -475,6 +475,8 @@ type CoreState = {
   begun: Set<string>;
   /** Per chat, the failed answers in a row its status counts: every try, where `episode` counts runs. */
   failing: Map<string, EpisodeState>;
+  /** Per chat, the last answer this process saw fail: the time the message carries, and when it failed ({@link failedAtOf}). */
+  failedNow: Map<string, { readonly began: unknown; readonly at: number }>;
 };
 
 /** One answer of a turn: which account and model, and the error it ended with. */
@@ -531,8 +533,8 @@ function beginsTurn(entry: EntryLike): boolean {
   return (entry.data as { harness?: unknown } | null | undefined)?.harness === "drawn";
 }
 
-/** How old a failed answer may be for `recover()` to go on with it. A chat that
- * failed longer ago is not sent again because somebody opens it. */
+/** How old a failure may be for a chat to go on after it. One that failed longer ago is not moved or sent again because
+ * somebody opens it, or because the host starts and hands every failed chat over once more. */
 const RECOVER_MAX_AGE_MS = 10 * 60_000;
 
 function newState(delay?: FallbackDelayPolicy): CoreState {
@@ -551,6 +553,7 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     ended: new Set(),
     begun: new Set(),
     failing: new Map(),
+    failedNow: new Map(),
   };
 }
 
@@ -688,6 +691,24 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
   if (message === null || typeof message !== "object") return undefined;
   const record = message as Record<string, unknown>;
   return record.role === "assistant" ? record : undefined;
+}
+
+/**
+ * When the failure happened, and whether that is too long ago for the chat to go on. A rest runs from then, however much
+ * later this half reads it: a host hands every failed chat over again at its start, and a rest counted from that moment
+ * made an account that ran out days ago rest anew at each one.
+ *
+ * A message carries the time its request BEGAN, and a request can run for many minutes before it fails. So the time is
+ * the one this process saw it fail at. Of a failure before this process only the beginning is known: its rest can end
+ * early, never late. Never later than `now`, so a clock that went back gives no more than the full rest. A failure this
+ * process didn't see and that has no time is an old one, and so is one dated long after now: nobody can say when it was.
+ */
+function failedAtOf(state: CoreState, conversationId: ConversationIdLike, message: Record<string, unknown>, now: number): { at: number; old: boolean } {
+  const began = message.timestamp;
+  const seen = state.failedNow.get(String(conversationId));
+  const at = seen !== undefined && seen.began === began ? seen.at : began;
+  if (typeof at !== "number" || !Number.isFinite(at)) return { at: 0, old: true };
+  return { at: Math.min(at, now), old: Math.abs(now - at) > RECOVER_MAX_AGE_MS };
 }
 
 /**
@@ -904,6 +925,8 @@ async function switchModel(options: {
   detail: string;
   taskId: string;
   now: number;
+  /** When it failed ({@link failedAtOf}): a reset the provider named as "in 5h" counts from then. */
+  failedAt: number;
   /** A delay to use instead of the episode's (an account pass that already
    * waited this run end gives the model walk no second wait). */
   delay?: FallbackDelayPolicy;
@@ -979,7 +1002,7 @@ async function switchModel(options: {
       const text = `Switched model from ${fromModel} to ${candidate.to}: ${labelOf(host, options.from)} ${accountReason(
         options.category,
         options.detail,
-        options.now,
+        options.failedAt,
       )}.`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
@@ -1053,11 +1076,13 @@ async function goOnWithOwnList(options: {
   readonly errorText: string;
   readonly taskId: string;
   readonly now: number;
+  /** When it failed ({@link failedAtOf}): a rest runs from then. */
+  readonly failedAt: number;
   /** Whether the failed run is still where the conversation is, on this model: nobody wrote to it, moved it or stopped it. */
   readonly stands: (on: ModelRefLike | undefined) => Promise<boolean>;
   readonly serves?: ((model: AccountModel) => boolean) | undefined;
 }): Promise<void> {
-  const { host, state, conversationId, conversation, groups, failed, from, modelId, errorText, taskId, now, stands } = options;
+  const { host, state, conversationId, conversation, groups, failed, from, modelId, errorText, taskId, now, failedAt, stands } = options;
   const walk = ownWalkOf(state, conversationId);
   const debug = (message: unknown): void => log(host, `fallback-accounts: ${String(message)}`);
   const say = async (kind: ChatLine["kind"], text: string): Promise<void> => {
@@ -1097,11 +1122,12 @@ async function goOnWithOwnList(options: {
     transport: walk.transport,
     bareRests: walk.bare,
     now,
+    failedAt,
     debug,
   });
   const shared = await loadResting(host, state, now);
-  if (verdict.rest?.placement === "shared") {
-    const earned = restFor(errorText, verdict.category, now);
+  if (verdict.rest?.placement === "shared" && verdict.rest.until > now) {
+    const earned = restFor(errorText, verdict.category, failedAt);
     markResting(shared, from, verdict.rest.until, now, earned.why, earned.reset);
     await saveResting(host, state, shared, from, now);
   }
@@ -1181,7 +1207,7 @@ async function goOnWithOwnList(options: {
         candidate.id === modelId && rowOf(groups, candidate.provider) === rowOf(groups, from)
           ? `Switched from ${labelOf(host, from)} to ${labelOf(host, candidate.provider)}`
           : `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}`;
-      const text = `${moved}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, now)}.`;
+      const text = `${moved}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, failedAt)}.`;
       const line: ChatLine = {
         kind: MODEL_SWITCH_LINE_KIND,
         requestId: `fallback-model-line:${taskId}`,
@@ -1642,6 +1668,15 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   const key = `${String(conversationId)}:${taskId}`;
   if (state.handled.has(key)) return;
 
+  // AN OLD FAILURE CHANGES NOTHING. A chat somebody left days ago would go on by itself at the host's next start. And its
+  // account may have answered since, in another chat: a rest written now would take it away again.
+  const { at: failedAt, old } = failedAtOf(state, conversationId, message, now);
+  if (old) {
+    state.handled.add(key);
+    if (failedAt === 0) log(host, "fallback-accounts: the failed answer has no time, so it counts as an old one");
+    return;
+  }
+
   const provider = typeof message.provider === "string" && message.provider !== "" ? message.provider : undefined;
   let modelRef: ModelRefLike | undefined;
   if (!provider || typeof message.model !== "string" || message.model === "") {
@@ -1698,7 +1733,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   const verdict = decideFailure({
     text: errorText,
     account: from,
-    now,
+    now: failedAt,
     endpoints: { failed: baseOf(from), candidates: orderOf(group).map(baseOf) },
   });
   const category = verdict.category;
@@ -1716,7 +1751,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // every host draws, and never a word in the model's context.
   if (group.auto === false) {
     state.handled.add(key);
-    const text = `Stopped: ${labelOf(host, from)} ${accountReason(category, errorText, now)}. Automatic switching is off.`;
+    const text = `Stopped: ${labelOf(host, from)} ${accountReason(category, errorText, failedAt)}. Automatic switching is off.`;
     const line: ChatLine = {
       kind: AUTO_OFF_LINE_KIND,
       requestId: `fallback-auto-off:${taskId}`,
@@ -1777,6 +1812,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       errorText,
       taskId,
       now,
+      failedAt,
       serves: (model) => state.going.get(String(conversationId))?.serves?.(model) ?? true,
       stands: async (on) => {
         const going = state.going.get(String(conversationId));
@@ -1831,6 +1867,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       detail,
       taskId,
       now,
+      failedAt,
       skipFailedRow: true,
     });
     if (walked === "switched") return;
@@ -1868,8 +1905,8 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // say WHICH reason and WHEN without the error text in hand. until is our
   // pause; reset exists only when the provider named a time.
   const shared = await loadResting(host, state, now);
-  if (verdict.rest !== null) {
-    const earned = restFor(errorText, category, now);
+  if (verdict.rest !== null && verdict.rest.until > now) {
+    const earned = restFor(errorText, category, failedAt);
     if (verdict.rest.placement === "process") {
       pruneResting(state.bare, now);
       markResting(state.bare, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
@@ -1924,6 +1961,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       detail,
       taskId,
       now,
+      failedAt,
       ...(skipDelay ? { delay: { baseMs: 0, maxMs: 0 } } : {}),
     });
 
@@ -2040,7 +2078,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       // `data.detail` (a host may show it, the failed answer above already
       // carries it); the sentence a person reads is the sentence.
       const left = labelOf(host, from);
-      const text = `Switched from ${left} to ${labelOf(host, next)}: ${left} ${accountReason(category, errorText, now)}.`;
+      const text = `Switched from ${left} to ${labelOf(host, next)}: ${left} ${accountReason(category, errorText, failedAt)}.`;
       const line: ChatLine = {
         kind: SWITCH_LINE_KIND,
         requestId: `fallback-line:${taskId}`,
@@ -2101,9 +2139,9 @@ export async function recover(
       const live = await conversation.live();
       if (live?.run !== undefined) return undefined;
       if (live?.runFailure?.reason !== "model_error") return undefined;
-      const failedAt = assistantMessageOf(await latestAssistantEntry(conversation))?.timestamp;
+      const failed = assistantMessageOf(await latestAssistantEntry(conversation));
       const now = typeof host.now === "function" ? host.now() : Date.now();
-      if (typeof failedAt === "number" && now - failedAt > RECOVER_MAX_AGE_MS) return undefined;
+      if (failed !== undefined && failedAtOf(state, conversationId, failed, now).old) return undefined;
       // The switch is made and only its continue is missing. The chat is already
       // on the next account, so the whole failure again would blame that one.
       const unplaced = state.unplaced.get(String(conversationId));
@@ -2225,8 +2263,10 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
           async afterResponse(message: unknown, api: RunEndApiLike): Promise<void> {
             const conversationId = api?.conversationId;
             if (conversationId === undefined || conversationId === null) return;
-            const { stopReason, errorMessage } = (message ?? {}) as { stopReason?: unknown; errorMessage?: unknown };
+            const { stopReason, errorMessage, timestamp } = (message ?? {}) as { stopReason?: unknown; errorMessage?: unknown; timestamp?: unknown };
             const now = host?.now?.() ?? Date.now();
+            if (stopReason === "error") state.failedNow.set(String(conversationId), { began: timestamp, at: now });
+            else state.failedNow.delete(String(conversationId));
             let held = false;
             try {
               if (stopReason === "error") held = await holdForNetwork(host, state, conversationId, api, String(errorMessage ?? ""), now);
