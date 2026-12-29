@@ -676,6 +676,19 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
 }
 
 /**
+ * When the failure happened. A rest runs from then, however much later this half reads it: a host hands every failed
+ * chat over again at its start, and a rest counted from that moment made an account that ran out days ago rest anew at
+ * each one. Never later than `now`, so a clock that went back gives no more than the full rest. A failure without a
+ * time counts as an old one.
+ */
+function failedAtOf(host: AccountsHost, message: Record<string, unknown>, now: number): number {
+  const at = message.timestamp;
+  if (typeof at === "number" && Number.isFinite(at)) return Math.min(at, now);
+  log(host, "fallback-accounts: the failed answer has no time, so it starts no rest");
+  return 0;
+}
+
+/**
  * The accounts this turn has already tried, and why each failed: every assistant
  * message after the person's own last message, in order. The journal is the
  * record, so a restart, a recovery scan or a second event reads the same list —
@@ -1037,11 +1050,13 @@ async function goOnWithOwnList(options: {
   readonly errorText: string;
   readonly taskId: string;
   readonly now: number;
+  /** When it failed ({@link failedAtOf}): a rest runs from then. */
+  readonly failedAt: number;
   /** Whether the failed run is still where the conversation is, on this model: nobody wrote to it, moved it or stopped it. */
   readonly stands: (on: ModelRefLike | undefined) => Promise<boolean>;
   readonly serves?: ((model: AccountModel) => boolean) | undefined;
 }): Promise<void> {
-  const { host, state, conversationId, conversation, groups, failed, from, modelId, errorText, taskId, now, stands } = options;
+  const { host, state, conversationId, conversation, groups, failed, from, modelId, errorText, taskId, now, failedAt, stands } = options;
   const walk = ownWalkOf(state, conversationId);
   const debug = (message: unknown): void => log(host, `fallback-accounts: ${String(message)}`);
   const say = async (kind: ChatLine["kind"], text: string): Promise<void> => {
@@ -1081,11 +1096,12 @@ async function goOnWithOwnList(options: {
     transport: walk.transport,
     bareRests: walk.bare,
     now,
+    failedAt,
     debug,
   });
   const shared = await loadResting(host, state, now);
-  if (verdict.rest?.placement === "shared") {
-    const earned = restFor(errorText, verdict.category, now);
+  if (verdict.rest?.placement === "shared" && verdict.rest.until > now) {
+    const earned = restFor(errorText, verdict.category, failedAt);
     markResting(shared, from, verdict.rest.until, now, earned.why, earned.reset);
     await saveResting(host, state, shared, from, now);
   }
@@ -1648,10 +1664,11 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // network is to blame, the rest it earns, and whether moving could teach
   // anything — is the CLI's decision (classify.ts's decideFailure), given this
   // host's routes, so no surface can drift.
+  const failedAt = failedAtOf(host, message, now);
   const verdict = decideFailure({
     text: errorText,
     account: from,
-    now,
+    now: failedAt,
     endpoints: { failed: baseOf(from), candidates: orderOf(group).map(baseOf) },
   });
   const category = verdict.category;
@@ -1715,6 +1732,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       errorText,
       taskId,
       now,
+      failedAt,
       serves: (model) => state.going.get(String(conversationId))?.serves?.(model) ?? true,
       stands: async (on) => {
         const going = state.going.get(String(conversationId));
@@ -1806,8 +1824,8 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // say WHICH reason and WHEN without the error text in hand. until is our
   // pause; reset exists only when the provider named a time.
   const shared = await loadResting(host, state, now);
-  if (verdict.rest !== null) {
-    const earned = restFor(errorText, category, now);
+  if (verdict.rest !== null && verdict.rest.until > now) {
+    const earned = restFor(errorText, category, failedAt);
     if (verdict.rest.placement === "process") {
       pruneResting(state.bare, now);
       markResting(state.bare, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);

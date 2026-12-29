@@ -38,6 +38,7 @@ type AssistantLike = {
   model: string;
   stopReason: string;
   errorMessage?: string;
+  timestamp?: number;
   content: Array<{ type: "text"; text: string }>;
 };
 
@@ -47,6 +48,7 @@ function assistantMessage(provider: string, model: string, stopReason: string, e
     provider,
     model,
     stopReason,
+    timestamp: NOW,
     content: stopReason === "stop" ? [{ type: "text", text: "done" }] : [],
   };
   if (errorMessage !== undefined) message.errorMessage = errorMessage;
@@ -1071,6 +1073,25 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     failed.timestamp = host.now();
     await recover(host, ["c1"]);
     expect(conv.continues).toHaveLength(1);
+  });
+
+  // pc-agentd hands every failed chat over at its start, however old the failure is.
+  it.each([
+    { was: "days ago", at: NOW - 6 * 86_400_000, left: undefined },
+    { was: "two minutes ago", at: NOW - 120_000, left: 180_000 },
+    { was: "at an unknown time", at: undefined, left: undefined },
+    { was: "later than now, on a clock that went back", at: NOW + 3 * 3_600_000, left: 300_000 },
+  ])("a rest runs from the failure, not from when it is read: failed $was", async ({ at, left }) => {
+    for (const list of [undefined, { order: ["anthropic/" + MODEL_ID, "anthropic-2/" + MODEL_ID], own: true }]) {
+      const { host, conv, ext } = setup(undefined, list);
+      const signal = conv.failRun("anthropic", "Your credit balance is too low to access the API.", "t1");
+      const failed = conv.entriesList.at(-1)!.model![0] as { timestamp?: number };
+      if (at === undefined) delete failed.timestamp;
+      else failed.timestamp = at;
+      await fire(host, ext, signal);
+      expect(restAt(host, "anthropic")).toBe(left === undefined ? undefined : NOW + left);
+      expect(host.logs.some((line) => line.includes("has no time"))).toBe(at === undefined);
+    }
   });
 
   it("does not place a late continue over the person's own pick", async () => {
