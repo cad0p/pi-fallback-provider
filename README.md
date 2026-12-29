@@ -11,7 +11,13 @@ It works in two places, and a little differently in each:
 
 ## Pi Roam
 
-Needs Pi Roam 1.12 or newer. Install `@cad0p/pi-fallback-provider` from the plugin list in Pi Roam's settings. Then:
+Needs Pi Roam 1.12 or newer. Install it with:
+
+```bash
+pi-roam plugin install npm:@cad0p/pi-fallback-provider
+```
+
+Then:
 
 1. Sign in twice to the same provider under Model providers, for example with two Anthropic accounts.
 2. Open **Fallback accounts** in Settings, switch on the accounts a chat may use, and put them in your order (the dots
