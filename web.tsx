@@ -8,7 +8,7 @@ import styles from "./retrying.module.css";
 
 const TEXT = ["text"] as const;
 
-function RetryingPart({ where: { session, conversation } }: ComposerButtonProps) {
+export function RetryingPart({ where: { session, conversation } }: ComposerButtonProps) {
   if (session === undefined || conversation === undefined) return null;
   return <Line conversation={conversation} session={session} />;
 }
