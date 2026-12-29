@@ -146,12 +146,6 @@ export function transportHost(account: string): string {
   return parseAliasId(account)?.base ?? account;
 }
 
-/** The line for a walk with nowhere to go because every candidate rests until `at` at the earliest. */
-export function restingMessage(at: number, now: number): string {
-  const when = new Date(Math.max(at, now)).toISOString().slice(0, 16).replace("T", " ");
-  return `Every fallback account is resting after a provider limit. The first one is back at ${when} UTC.`;
-}
-
 /** What a failed turn meant: the verdict, and whether the run waits for the network on the model it has. */
 export type FailureStep = { readonly verdict: FailureVerdict; readonly offline: boolean };
 

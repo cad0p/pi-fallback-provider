@@ -57,6 +57,10 @@ export function restingCauses(input: {
   return causes;
 }
 
+/** What a sentence says after a resting account's name. */
+const causeWords = (cause: RestingCause, now: number): string =>
+  cause.recorded ? restingWords(cause, now) : "is resting, and this piercloud did not record why";
+
 /**
  * The sentence every surface says when every account of a row is resting:
  *
@@ -83,11 +87,7 @@ export function restingSentence(input: {
 }): string {
   const label = input.labelOf ?? ((account: string) => account);
   const said = input.causes
-    .map((entry) =>
-      entry.recorded
-        ? `${label(entry.account)} ${restingWords(entry, input.now)}`
-        : `${label(entry.account)} is resting, and this piercloud did not record why`,
-    )
+    .map((entry) => `${label(entry.account)} ${causeWords(entry, input.now)}`)
     .join("; ");
   const needsCredit = input.causes.some((entry) => entry.why === "credit");
   const needsSignIn = input.causes.some((entry) => entry.why === "signed-out");
@@ -126,6 +126,6 @@ export function listStopped(input: {
   const label = input.labelOf ?? ((account: string) => account);
   const said = new Map<string, string>();
   for (const { account, reason } of input.failed) if (accounts.includes(account)) said.set(account, `failed (${reasonOf(reason)})`);
-  for (const cause of causes) said.set(cause.account, restingWords(cause, now));
+  for (const cause of causes) said.set(cause.account, causeWords(cause, now));
   return { text: `No model in your list could answer. ${[...said].map(([account, why]) => `${label(account)} ${why}`).join("; ")}.`, allResting: false };
 }
