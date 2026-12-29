@@ -5,6 +5,7 @@ import { KeyIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { composerPart, entryRenderer, type EntryRendererProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { Entry } from "@earendil-works/pi-durable";
 import { RetryingPart } from "../../web.tsx";
+import { localTimes } from "./clock.ts";
 import { FallbackOrder } from "./contract.ts";
 import styles from "./line.module.css";
 import { messages } from "./messages.ts";
@@ -23,10 +24,10 @@ export const LINE_KINDS = [
 
 type LineData = { readonly text: string };
 
-/** The sentence as it was written. The model never sees it. */
+/** The sentence as it was written, its times in the reader's own zone. The model never sees it. */
 function Line({ entry }: EntryRendererProps<LineData>) {
   const text = typeof entry.data?.text === "string" ? entry.data.text : "";
-  return text === "" ? null : <p className={styles.line}>{text}</p>;
+  return text === "" ? null : <p className={styles.line}>{localTimes(text)}</p>;
 }
 
 export default defineFacet((_host, self) => {

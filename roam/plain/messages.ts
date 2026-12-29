@@ -14,7 +14,8 @@ export const messages = fallbackAccountsPlugin.messages({
     subscription: "Signed in with a subscription or an account",
     apiKey: "API key: the provider bills you for what a chat uses",
     signInAgain: "Its sign-in no longer works: sign in again",
-    resting: (words: string, until: string) => `This account ${words}. Tried again from ${until}.`,
+    resting: (words: string) => `This account ${words}.`,
+    triedAgain: (until: string) => `Tried again from ${until}.`,
     none: "You need two sign-ins of the same provider for this. Add the second one under Model providers.",
     notListed:
       "The sign-ins of a project aren't listed here, and a chat that uses one stays on it. Endpoints you added by their address aren't listed either.",

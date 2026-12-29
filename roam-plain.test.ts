@@ -16,6 +16,7 @@ import createAccountsExtension, {
   MODEL_STOP_LINE_KIND,
   MODEL_WAIT_LINE_KIND,
 } from "./durable/index";
+import { localTimes } from "./roam/plain/clock";
 import { accountIdOf, type AccountRow, arranged, awake, groupsOf, inOrder, labelsOf, rested, type RestRow, switched } from "./roam/plain/order";
 import { type HeldSignIn, plainSource } from "./roam/plain/source";
 
@@ -179,7 +180,7 @@ describe("a chat in a Pi Roam from npm", () => {
     await fail(LIMIT);
     await fail(LIMIT, "same");
     expect([chat.ref.provider, chat.continues]).toEqual([B, 1]);
-    expect(chat.lines.at(-1)!.text).toContain("resting; stopped");
+    expect(chat.lines.at(-1)!.text).toContain("Every Anthropic account is resting; stopped");
     pi.now = Date.UTC(2026, 11, 29, 17, 1);
     await fail("429: usage limit reached");
     expect([chat.ref.provider, chat.continues]).toEqual([A, 2]);
@@ -259,6 +260,21 @@ describe("a chat in a Pi Roam from npm", () => {
     const { source, pi } = roam(new Chat(A));
     pi.rows = on(A, B);
     expect(source.accounts!.statusOf!(accountIdOf(signIn(B)), "opus")).toBe("Anthropic (2)/opus");
+  });
+});
+
+describe("the times in a sentence", () => {
+  const local = (text: string) => localTimes(text, NOW, "Europe/Dublin").replace(/\u202f/g, " ");
+  const summer = Date.UTC(2026, 5, 29, 12, 0, 0);
+
+  it("are the reader's own", () => {
+    expect(local("resets 17:00 UTC")).not.toContain("UTC");
+    expect(localTimes("(resets 17:00 UTC)", summer, "Europe/Dublin")).toBe(`(resets ${new Date(Date.UTC(2026, 5, 29, 17)).toLocaleTimeString(undefined, { timeStyle: "short", timeZone: "Europe/Dublin" })})`);
+    expect(local("a until 2027-03-22 23:30 UTC; b until 13:05 UTC")).toMatch(/^a until .*2027.*; b until 0?1:05 PM$|^a until .*2027.*; b until 13:05$/);
+  });
+
+  it("leaves what isn't one of them", () => {
+    for (const text of ["17:00", "2027-03-22 12:00:05 UTC", "99:10 UTC", "2027-99-99 12:00 UTC", "resets 5pm (UTC)"]) expect(local(text)).toBe(text);
   });
 });
 

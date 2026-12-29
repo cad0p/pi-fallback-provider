@@ -36,7 +36,7 @@ none is left, the chat stops and says so, with the time the first one is back if
 
 Good to know:
 
-- **Only the account changes, never the model.** Unlike in the pi CLI, a chat doesn't go on with another model.
+- **Only the account changes, never the model.** Going on with another model, as in the pi CLI, comes later.
 - **The chat stays on the account it moved to.** It doesn't go back by itself. The first time, it takes the top one of your
   order; after that, the one below the account it moved to, and after the last one the top again (after a restart it
   begins at the top). So a chat can reach an

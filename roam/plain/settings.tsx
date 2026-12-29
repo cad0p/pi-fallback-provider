@@ -24,11 +24,16 @@ import {
   useThings,
 } from "@earendil-works/pi-roam/v1/web";
 import { useState } from "react";
-import { restingWords } from "../../classify.ts";
+import { type Rest, restingWords } from "../../classify.ts";
+import { localTimes } from "./clock.ts";
 import type { FallbackOrder } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { inOrder, labelsOf, type RestRow } from "./order.ts";
 import { providerOf } from "./providers.ts";
+
+/** Whether what a resting account says names the time it is tried again: the provider's own, unless that is too far off. */
+const saysWhen = (rest: Rest, now: number): boolean =>
+  rest.reset === rest.until && restingWords(rest, now) !== restingWords({ until: rest.until, why: rest.why }, now);
 
 export const FALLBACK_READ = ["accounts", "rests"] as const;
 
@@ -129,13 +134,14 @@ function SignInRow({ id, providerType, label, on, pending, rest, acts }: SignInR
   const info = hold.kind === "ready" ? hold.held.data.info : undefined;
   const [open, setOpen] = useState(false);
   const now = Date.now();
-  const resting = rest !== undefined && rest.until > now ? rest : undefined;
+  const resting: Rest | undefined = rest !== undefined && rest.until > now ? { ...rest, why: rest.why ?? "error" } : undefined;
   const description = [
     info === undefined ? undefined : t(info.method === "oauth" ? "subscription" : "apiKey"),
     info?.status === "signInAgain" ? t("signInAgain") : undefined,
-    resting === undefined
+    resting === undefined ? undefined : t("resting", localTimes(restingWords(resting, now), now)),
+    resting === undefined || saysWhen(resting, now)
       ? undefined
-      : t("resting", restingWords({ ...resting, why: resting.why ?? "error" }, now), new Date(resting.until).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })),
+      : t("triedAgain", new Date(resting.until).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })),
   ].filter((line) => line !== undefined);
   const lines = description.map((line) => <div key={line}>{line}</div>);
   const act = (run: () => void, close: () => void) => () => {

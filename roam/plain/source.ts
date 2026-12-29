@@ -120,6 +120,7 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
         return thing !== undefined && row?.models.some(({ model }) => model === modelId) ? { provider: thing, modelId } : undefined;
       },
       labelOf,
+      providerLabelOf: (base) => host.signIns().find(({ provider }) => provider?.providerType === base)?.provider?.name,
       statusOf: (account, modelId) => `${labelOf(account) ?? account}/${modelId}`,
     },
     resting: {
