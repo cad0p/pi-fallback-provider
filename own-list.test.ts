@@ -287,7 +287,15 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     const { how, lines } = await play({ "opencode-go": "402" }, { order: ["anthropic/claude-*", "gpt-6-luna"] });
 
     expect(how).toBe("ended");
-    expect(lines).toEqual(["No model to go on with: anthropic/claude-*, gpt-6-luna names none of your accounts."]);
+    expect(lines).toEqual(["No model to go on with: anthropic/claude-*, gpt-6-luna names no account that can be used now."]);
+  });
+
+  it("keeps a person's chat off every account outside the list, also when the list names none here", async () => {
+    const { how, tries, lines } = await play({ "opencode-go": "402" }, { once: true, order: ["anthropic*/claude-opus-5-6"] });
+
+    expect(how).toBe("ended");
+    expect(tries).toEqual([FIRST]);
+    expect(lines).toEqual(["No model to go on with: anthropic*/claude-opus-5-6 names no account that can be used now."]);
   });
 
   it("reads a dot in a provider's name as a dot", async () => {

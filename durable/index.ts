@@ -1090,7 +1090,7 @@ async function goOnWithOwnList(options: {
     await saveResting(host, state, shared, from, now);
   }
   if (scope.length === 0) {
-    if (options.order.length > 0) await say(EXHAUSTED_LINE_KIND, `No model to go on with: ${options.order.join(", ")} names none of your accounts.`);
+    if (options.order.length > 0) await say(EXHAUSTED_LINE_KIND, `No model to go on with: ${options.order.join(", ")} names no account that can be used now.`);
     return;
   }
 

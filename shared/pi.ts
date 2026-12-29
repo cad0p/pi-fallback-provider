@@ -146,13 +146,17 @@ export function modelListFilePath(env: { readonly [name: string]: string | undef
 
 /** The person's scoped models out of one model-list.json document: { "order": ["<account>/<model-id>[:<level>]", ...] },
  * every entry one account, already resolved by the CLI's own resolver. An entry whose account the accounts document
- * doesn't know is dropped; a list with none left is no list, so the chat goes on inside its row as without one. */
+ * doesn't know is dropped. With none left, the entries as the person wrote them ("patterns") are the list: a chat never
+ * goes on with an account outside it, also while none of its accounts can be used. Without those either there is no list. */
 export function parseModelList(text: string, groups: readonly PiAccountGroup[]): readonly string[] {
-  const order = parseModelScope(JSON.stringify({ models: { order: asRecord(JSON.parse(text))?.order } }))?.order ?? [];
+  const document = asRecord(JSON.parse(text));
+  const order = parseModelScope(JSON.stringify({ models: { order: document?.order } }))?.order ?? [];
   const known = new Set(groups.flatMap((group) => [...group.order, ...group.accounts.map(({ id }) => id)]));
   // models.json calls a provider that is not built in "pc-relay-<account>".
   const named = order.map((entry) => (known.has(entry.split("/", 1)[0]!) ? entry : entry.replace(/^pc-relay-/, "")));
-  return named.filter((entry) => known.has(entry.split("/", 1)[0]!));
+  const usable = named.filter((entry) => known.has(entry.split("/", 1)[0]!));
+  if (usable.length > 0 || !Array.isArray(document?.patterns)) return usable;
+  return document.patterns.filter((entry): entry is string => typeof entry === "string");
 }
 
 /** The model list at path; a file that is absent, unreadable or says nothing

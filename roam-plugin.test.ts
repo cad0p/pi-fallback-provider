@@ -76,6 +76,14 @@ describe("parseModelList (the person's scoped models, resolved)", () => {
     expect(read(["openai/gpt-6-luna:max"])).toEqual([]);
     expect(read(undefined)).toEqual([]);
   });
+
+  it("stays the person's list when none of it can be used now", () => {
+    const of = (order: unknown) => parseModelList(JSON.stringify({ order, patterns: ["openai*/gpt-6-luna:max"] }), groups);
+    expect(of([])).toEqual(["openai*/gpt-6-luna:max"]);
+    expect(of(["openai/gpt-6-luna:max"])).toEqual(["openai*/gpt-6-luna:max"]);
+    expect(of(["anthropic/claude-opus-5-6"])).toEqual(["anthropic/claude-opus-5-6"]);
+    expect(parseModelList(JSON.stringify({ order: [], patterns: [] }), groups)).toEqual([]);
+  });
 });
 
 describe("parseAccountsJson", () => {

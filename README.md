@@ -597,7 +597,9 @@ document's
 `{ "order": ["<account>/<model-id>:<level>", ...] }`, is the person's
 `enabledModels` already resolved to one account per entry. With it a chat goes
 on through that list in the CLI's order, and the accounts document's order and
-`models` don't count. Unlike the CLI, which goes round with growing waits until
+`models` don't count. `"patterns"` beside it are the entries as the person wrote
+them: when none of them can be used now, the chat says so and stops, and never
+goes on with an account outside the list. Unlike the CLI, which goes round with growing waits until
 Escape, it tries each entry once between two answers and then says why every one
 failed. When nothing answers it asks one other endpoint of the list, then waits
 for the network inside the run, where Stop ends it. A chat on a row with `auto: false` stops when its account fails. The wrapper
