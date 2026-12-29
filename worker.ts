@@ -10,9 +10,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/p4/v1";
-import { admitBySessionAccess, AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/p4/v1/worker";
-import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/p4/v1/worker/harness";
+import { BACKGROUND_CONTEXT, contribute, defineFacet, reportError } from "@earendil-works/pi-roam/v1";
+import { admitBySessionAccess, AgentDoc, ConversationBusy, LiveDoc, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
+import { HarnessPlugins, HeldThings, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
 import { parseMarks, type RequestMark } from "./billing.ts";
 import createAccountsExtension, {
   recover,

@@ -1,8 +1,8 @@
 // The line under the message box while a chat's model keeps failing, as in the CLI's footer: which model is next.
-import { defineFacet, type SessionId } from "@earendil-works/p4/v1";
-import type { ConversationKey } from "@earendil-works/p4/v1/harness";
-import { useHeld } from "@earendil-works/p4/v1/web";
-import { type ComposerButtonProps, composerPart } from "@earendil-works/p4/v1/web/transcript";
+import { defineFacet, type SessionId } from "@earendil-works/pi-roam/v1";
+import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { useHeld } from "@earendil-works/pi-roam/v1/web";
+import { type ComposerButtonProps, composerPart } from "@earendil-works/pi-roam/v1/web/transcript";
 import { Retrying } from "./contract.ts";
 import styles from "./retrying.module.css";
 

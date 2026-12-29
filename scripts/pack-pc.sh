@@ -35,7 +35,7 @@ const plugin = {
   type: "module",
   description: repo.description,
   files: ["durable", "shared", "accounts.ts", "billing.ts", "classify.ts", "failure-step.ts", "policy.ts", "rests.ts", "settle.ts", "pc.json", "plugin.json", "plugin.ts", "worker.ts", "contract.ts", "web.tsx", "retrying.module.css", "README.md", "CHANGELOG.md"],
-  peerDependencies: { "@earendil-works/p4": "^1.11.0" },
+  peerDependencies: { "@earendil-works/pi-roam": "^1.11.0" },
   license: repo.license,
 };
 fs.writeFileSync(dir + "/package.json", JSON.stringify(plugin, null, 2) + "\n");
