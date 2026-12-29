@@ -575,8 +575,8 @@ one whose network was down.
 provider has nowhere left to go — every account of that row is resting or tried,
 there is only the one, or every account of it failed this turn — the half walks
 the conversation's ordered model scope, if the host supplies one
-(`host.modelScope(conversationId)`: the person's list, or a helper's own when its
-agent file has `scoped_models`): `policy.ts` `buildModelOrder` at the CLI's
+(`host.modelScope(conversationId)`: the person's list, or the agent file's own
+`scoped_models` for a helper and for a chat that runs as that agent): `policy.ts` `buildModelOrder` at the CLI's
 cursor (the list from its first entry, and once the chat has switched, from the one
 after the entry it went on with; wrapping, the current model skipped, each
 model at most once per turn; a row's accounts are walked the same way), with the same pacing. It runs for an error
