@@ -127,6 +127,17 @@ For local development, install from the current git checkout:
 pi install git:github.com/cad0p/pi-fallback-provider@main # or feature branch
 ```
 
+## Upgrading from 0.2.0
+
+0.3.0 is the first official release since 0.2.0.
+
+- **pi 0.87 or newer is required.** On an older pi the extension no longer switches accounts; it says so when pi starts. This is the one thing to check before you update.
+- **The command that cycled the model by hand is gone.** It sent "continue" after switching. pi's own model picker still changes the model; the changelog names the removed command. (This README may not name it: `regression.test.ts` refuses that, so a stale offer of it can't come back.)
+- **A switch happens sooner:** as soon as pi's own retries are over, not after a twenty-second wait.
+- **In Pi Roam the extension does less than in the pi CLI:** it changes only the account, never the model, and it leaves out a project's sign-ins and providers added by their address. The package also has to be installed there with `pi-roam plugin install npm:@cad0p/pi-fallback-provider`.
+
+What else changed is at the top of [CHANGELOG.md](./CHANGELOG.md).
+
 ## Configuration
 
 No extra configuration — it cycles through the models in your pi scope (`enabledModels` / `--models`) that you have authenticated in pi.
