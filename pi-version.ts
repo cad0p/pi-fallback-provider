@@ -10,6 +10,7 @@ const NEEDS = "0.87";
 /** The line for a person whose pi is too old, undefined where it isn't (or where the version can't be read). */
 export function tooOldPi(version: string | undefined): string | undefined {
   const parts = /^(\d+)\.(\d+)\./.exec(version ?? "");
-  if (parts === null || Number(parts[1]) > 0 || Number(parts[2]) >= 87) return undefined;
+  // pi says 0.0.0 where it can't read its own version.
+  if (parts === null || version === "0.0.0" || Number(parts[1]) > 0 || Number(parts[2]) >= 87) return undefined;
   return `pi-fallback-provider needs pi ${NEEDS} or newer: run pi update. On this pi (${version}) it doesn't switch models after an error.`;
 }

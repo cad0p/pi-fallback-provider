@@ -8,6 +8,6 @@ describe("tooOldPi", () => {
   });
 
   it("says nothing on 0.87 and later, or without a version", () => {
-    for (const version of ["0.87.0", "0.100.0", "1.0.0", "1.12.0", "", undefined]) expect(tooOldPi(version)).toBeUndefined();
+    for (const version of ["0.87.0", "0.100.0", "1.0.0", "1.12.0", "0.0.0", "", undefined]) expect(tooOldPi(version)).toBeUndefined();
   });
 });
