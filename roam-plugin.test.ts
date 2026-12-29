@@ -1,9 +1,10 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { parseAccountsJson, parseModelList, parseModelScope } from "./shared/pi";
+import { parseAccountsJson, parseModelList, parseModelScope, readModelList } from "./shared/pi";
 
 describe("parseModelScope (the person's ordered model list)", () => {
   it("reads <row>/<model-id> entries and is off unless auto is exactly true", () => {
@@ -61,20 +62,47 @@ describe("parseModelList (the person's scoped models, resolved)", () => {
       "custom-lab": { order: ["custom-lab"], accounts: ["custom-lab"] },
     }),
   );
-  const read = (order: unknown) => parseModelList(JSON.stringify({ order }), groups);
+  const read = (order: unknown, patterns?: unknown) => parseModelList(JSON.stringify({ order, patterns }), groups);
 
   it("keeps the person's order and levels, whatever order the accounts have", () => {
     const order = ["anthropic-3/claude-opus-5-6:high", "anthropic/claude-opus-5-6:high"];
-    expect(read(order)).toEqual(order);
+    expect(read(order)).toEqual({ order });
   });
 
   it("names an added provider as the accounts do", () => {
-    expect(read(["pc-relay-custom-lab/some-model"])).toEqual(["custom-lab/some-model"]);
+    expect(read(["pc-relay-custom-lab/some-model"])).toEqual({ order: ["custom-lab/some-model"] });
   });
 
   it("is no list when it names no account here", () => {
-    expect(read(["openai/gpt-6-luna:max"])).toEqual([]);
-    expect(read(undefined)).toEqual([]);
+    expect(read(["openai/gpt-6-luna:max"])).toBeUndefined();
+    expect(read(undefined)).toBeUndefined();
+    expect(read([], [])).toBeUndefined();
+  });
+
+  it("stays the person's list when none of it can be used now", () => {
+    const written = ["openai*/gpt-6-luna:max"];
+    expect(read([], written)).toEqual({ order: [], unusable: written });
+    expect(read(["openai/gpt-6-luna:max"], written)).toEqual({ order: [], unusable: written });
+    expect(read(["anthropic/claude-opus-5-6"], written)).toEqual({ order: ["anthropic/claude-opus-5-6"] });
+  });
+
+  it("is no list only without the file: one that can't be read is an error, as are accounts that can't", () => {
+    const folder = mkdtempSync(join(tmpdir(), "model-list-"));
+    try {
+      const [list, accounts] = [join(folder, "model-list.json"), join(folder, "accounts.json")];
+      const order = ["anthropic/claude-opus-5-6"];
+      expect(readModelList(list, accounts)).toBeUndefined();
+      writeFileSync(list, JSON.stringify({ order, patterns: order }));
+      expect(() => readModelList(list, accounts)).toThrow();
+      writeFileSync(accounts, "{");
+      expect(() => readModelList(list, accounts)).toThrow();
+      writeFileSync(accounts, JSON.stringify({ rows: { anthropic: { order: ["anthropic"], accounts: ["anthropic"] } } }));
+      expect(readModelList(list, accounts)).toEqual({ order });
+      writeFileSync(list, "{");
+      expect(() => readModelList(list, accounts)).toThrow();
+    } finally {
+      rmSync(folder, { recursive: true });
+    }
   });
 });
 
