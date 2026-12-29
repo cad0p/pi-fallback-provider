@@ -9,7 +9,7 @@ It works in two places, and a little differently in each:
 | **the pi CLI** | the next **model** of your own list, which may be the same model on another account |
 | **Pi Roam** | the next **account of the same provider**; the chat keeps its model |
 
-**bb:** on a piercloud, the turn waits and falls back through the durable half. A plain bb cannot switch models and leave the failed attempt out.
+**[bb](https://getbb.app):** not supported.
 
 ## Pi Roam
 
@@ -769,7 +769,7 @@ one failed request every 5 seconds — not seven laps around your accounts. Esca
 or `/fallback-cancel` stops the wait like any other, and a turn that ends any
 other way forgets the outage, so the next endpoint is judged on its own answer.
 
-In Pi Roam and bb the turn waits the same way, inside its own run: the wait is
+In Pi Roam the turn waits the same way, inside its own run: the wait is
 pi-durable's own retry, so it goes on after a restart, ends at Stop, and holds
 for a helper and for whatever else waits for the answer.
 
