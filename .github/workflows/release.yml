@@ -21,6 +21,8 @@ jobs:
           fetch-depth: 0
       # An official version (package.json's own, not tagged yet) is not the action's to look at: with
       # skip_release it reads the changes since that version's tag, which only the `package` job makes.
+      # If `package` failed after it pushed the tag: delete the tag and the draft release, then re-run all jobs.
+      # With the tag there, a re-run is green and publishes nothing.
       - id: official
         if: github.ref == 'refs/heads/main'
         run: |
