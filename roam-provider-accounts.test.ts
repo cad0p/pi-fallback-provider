@@ -83,6 +83,7 @@ class RoamConversation implements ConversationHost {
           api: "openai-completions",
           model: modelId,
           stopReason: "error",
+          timestamp: NOW,
           errorMessage,
           content: [],
         },
