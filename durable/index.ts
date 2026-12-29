@@ -126,6 +126,8 @@ export const EXHAUSTED_LINE_KIND = "fallback.accounts-exhausted";
  * account ran out or that a switch exists.
  */
 export const AUTO_OFF_LINE_KIND = "fallback.accounts-auto-off";
+/** A new chat begins with a model outside the person's list, because nothing in the list can be used now. */
+export const OUTSIDE_LIST_LINE_KIND = "fallback.outside-list";
 
 export type ConversationIdLike = string | number;
 
@@ -168,6 +170,8 @@ export type ModelScopeLike = {
    * out is waited for inside the run. For a chat of a person: the CLI goes round until Escape, and between two runs there
    * is nothing here a person could press. */
   readonly once?: boolean;
+  /** The list as the person wrote it, when nothing in it can be used now. `order` is empty then, and still the list. */
+  readonly unusable?: readonly string[];
 };
 
 export type EntryLike = {
@@ -266,6 +270,12 @@ export type ChatLineData =
       readonly why: AccountErrorCategory | "error";
       readonly detail: string;
       readonly taskId: string;
+    }
+  | {
+      /** A new chat's start outside the list: the model it begins with, and its account where the host knows that. */
+      readonly text: string;
+      readonly account?: string;
+      readonly model: string;
     };
 
 export type ChatLine = {
@@ -277,7 +287,8 @@ export type ChatLine = {
     | typeof RESTING_LINE_KIND
     | typeof EXHAUSTED_LINE_KIND
     | typeof UNREACHABLE_LINE_KIND
-    | typeof AUTO_OFF_LINE_KIND;
+    | typeof AUTO_OFF_LINE_KIND
+    | typeof OUTSIDE_LIST_LINE_KIND;
   readonly requestId: string;
   readonly text: string;
   readonly data: ChatLineData;
@@ -356,7 +367,8 @@ export type AccountsHost = {
   };
   /** The ordered model scope of one conversation (see {@link ModelScopeLike}): a
    * helper's own when its agent file has one, else the person's. Read at each
-   * call, so a change needs no restart. Absent is no model fallback.
+   * call, so a change needs no restart. Absent is no model fallback; one that
+   * throws can't say which models are allowed, and the chat goes on with none.
    *
    * Named modelScope, not models: a durable host already has a `models` of its
    * own (pc-agentd's classifier catalog), and one object cannot be two things. */
@@ -459,6 +471,8 @@ type CoreState = {
   /** The conversations stopped in that time, and those whose run ended in this process. */
   stoppedEarly: Set<string>;
   ended: Set<string>;
+  /** The conversations whose first request this process has seen ({@link sayOutsideList}). */
+  begun: Set<string>;
   /** Per chat, the failed answers in a row its status counts: every try, where `episode` counts runs. */
   failing: Map<string, EpisodeState>;
 };
@@ -535,6 +549,7 @@ function newState(delay?: FallbackDelayPolicy): CoreState {
     startingUntil: 0,
     stoppedEarly: new Set(),
     ended: new Set(),
+    begun: new Set(),
     failing: new Map(),
   };
 }
@@ -1043,6 +1058,7 @@ async function goOnWithOwnList(options: {
   readonly conversation: ConversationHost;
   readonly groups: readonly AccountGroup[];
   readonly order: readonly string[];
+  readonly unusable?: readonly string[] | undefined;
   /** What failed since the last answer, for a list walked once ({@link ModelScopeLike.once}). */
   readonly failed?: readonly Attempt[] | undefined;
   readonly from: string;
@@ -1106,7 +1122,8 @@ async function goOnWithOwnList(options: {
     await saveResting(host, state, shared, from, now);
   }
   if (scope.length === 0) {
-    if (options.order.length > 0) await say(EXHAUSTED_LINE_KIND, `No model to go on with: ${options.order.join(", ")} names none of your accounts.`);
+    const names = options.unusable ?? options.order;
+    if (names.length > 0) await say(EXHAUSTED_LINE_KIND, `No model to go on with: ${names.join(", ")} can't be used now.`);
     return;
   }
 
@@ -1558,6 +1575,36 @@ async function retriesAfterOutage(conversation: ConversationHost, api: RunEndApi
   }
 }
 
+/**
+ * With nothing usable in the person's list a new chat begins with the host's default, as the CLI does. That can be an
+ * account they left out on purpose, so the chat says it, once, before its first answer.
+ */
+async function sayOutsideList(host: AccountsHost, state: CoreState, conversationId: ConversationIdLike): Promise<void> {
+  const chat = String(conversationId);
+  if (state.begun.has(chat)) return;
+  state.begun.add(chat);
+  const conversation = await host.conversation?.(conversationId);
+  if (!conversation) return;
+  // Asked first: this request's own failure must not count as an earlier answer. From the chat's start, where a fork has
+  // its answers too.
+  const { items } = await conversation.entries({ order: "ascending" }, 50);
+  if (items.some((entry) => assistantMessageOf(entry) !== undefined)) return;
+  const list = await host.modelScope?.(conversationId);
+  if (list?.unusable === undefined) return;
+  const model = await conversation.model();
+  if (model === undefined) return;
+  // A host with names of its own that has none for this model: its id for it would tell a person nothing.
+  const account = typeof host.accounts?.accountOf === "function" ? (await currentAccount(host, conversation))?.account : model.provider;
+  const start = account === undefined ? model.modelId : `${labelOf(host, account)} (${model.modelId})`;
+  const text = `None of your scoped models can be used now, so this chat begins with ${start}.`;
+  await conversation.line({
+    kind: OUTSIDE_LIST_LINE_KIND,
+    requestId: `fallback-outside-list:${chat}`,
+    text,
+    data: { text, model: model.modelId, ...(account === undefined ? {} : { account }) },
+  });
+}
+
 const idOf = (id: unknown): string | undefined => (typeof id === "string" || typeof id === "number" ? String(id) : undefined);
 
 async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: CoreState): Promise<void> {
@@ -1706,7 +1753,21 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
     const list = await host.modelScope?.(conversationId);
     if (list?.own === true) own = list;
   } catch (error) {
+    // Nobody can say which accounts the list allows, so the chat goes to none of them.
     log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
+    state.handled.add(key);
+    const text = "No model to go on with: the list of models can't be read now.";
+    try {
+      await conversation.line({
+        kind: EXHAUSTED_LINE_KIND,
+        requestId: `fallback-own:${taskId}`,
+        text,
+        data: { text, base: group.base, account: from, taskId, detail },
+      });
+    } catch (failure) {
+      log(host, `fallback-accounts: line failed: ${errorTextOf(failure)}`);
+    }
+    return;
   }
   if (own !== undefined) {
     state.handled.add(key);
@@ -1726,6 +1787,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       conversation,
       groups,
       order: own.order,
+      unusable: own.unusable,
       failed: own.once === true ? failed : undefined,
       from,
       modelId,
@@ -2149,7 +2211,12 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
           // THE ACCOUNT IS READ FROM THE REQUEST, never from the conversation: the
           // two differ while a switch is under way (measured, 2026-12-23), and the
           // body has to match the account the request is really sent to.
-          async beforeProviderRequest(request: ProviderRequestLike): Promise<{ readonly payload: unknown } | undefined> {
+          async beforeProviderRequest(request: ProviderRequestLike, api?: RunEndApiLike): Promise<{ readonly payload: unknown } | undefined> {
+            // Not waited for: a line never holds a request.
+            if (api?.conversationId !== undefined)
+              void sayOutsideList(host, state, api.conversationId).catch((error: unknown) =>
+                log(host, `fallback-accounts: the start outside the list is not said: ${errorTextOf(error)}`),
+              );
             const provider = request?.model?.provider;
             if (typeof provider !== "string" || provider === "") return undefined;
             const name = host?.accounts?.accountOf;
