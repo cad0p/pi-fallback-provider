@@ -191,11 +191,13 @@ describe("Pi Roam plugin wrapper", () => {
   });
 
   it("the worker contributes the durable extension through HarnessPlugins", () => {
+    const shared = read("roam-host.ts");
+    expect(shared).toContain("HarnessPlugins");
+    expect(shared).toContain("createAccountsExtension");
+    expect(shared).toContain("./durable/index.ts");
+    expect(shared).toContain("recover(");
     const worker = read("worker.ts");
-    expect(worker).toContain("HarnessPlugins");
-    expect(worker).toContain("createAccountsExtension");
-    expect(worker).toContain("./durable/index.ts");
-    expect(worker).toContain("recover(");
+    expect(worker).toContain("accountsWorker(host");
     expect(worker).toContain("accountsFilePath");
     // The store is the serving Pi's, found from its worker, never from the home.
     expect(worker).toContain("() => runtime.value.dir");
@@ -213,7 +215,7 @@ describe("Pi Roam plugin wrapper", () => {
     // name its release happens to install under.
     expect(pc.provides).toEqual(["accounts"]);
     const pack = read("scripts/pack-pc.sh");
-    for (const file of ["durable/index.ts", "shared/pi.ts", "accounts.ts", "classify.ts", "policy.ts", "plugin.json", "plugin.ts", "worker.ts"]) {
+    for (const file of ["durable/index.ts", "shared/pi.ts", "accounts.ts", "classify.ts", "policy.ts", "plugin.json", "plugin.ts", "worker.ts", "roam-host.ts"]) {
       expect(pack, file).toContain(file.split("/").pop() as string);
     }
   });

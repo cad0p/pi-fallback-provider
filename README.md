@@ -1,6 +1,56 @@
 # pi-fallback-provider
 
-Automatic model cycling when the pi agent gets stuck on errors.
+When a model or an account is used up, your chat goes on with the next one, by itself.
+
+It works in two places, and a little differently in each:
+
+| Where | What comes next |
+|---|---|
+| **the pi CLI** | the next **model** of your own list, which may be the same model on another account |
+| **Pi Roam** | the next **account of the same provider**; the chat keeps its model |
+
+**[bb](https://getbb.app):** not supported.
+
+## Pi Roam
+
+Needs Pi Roam 1.12 or newer. Install it with:
+
+```bash
+pi-roam plugin install npm:@cad0p/pi-fallback-provider
+```
+
+Then:
+
+1. Sign in twice to the same provider under Model providers, for example with two Anthropic accounts.
+2. Open **Fallback accounts** in Settings, switch on the accounts a chat may use, and put them in your order (the dots
+   beside each one).
+
+Until you switch accounts on, nothing changes. After that, when a request fails for good on one account, the chat goes on
+with the next one that is on. Mostly that is because the account reached its limit, ran out of credit or was signed out,
+but any other error that is left after Pi Roam's own retries moves the chat too, each account at most once per message.
+When the network is down, the chat stays on its account: it waits, or stops and says so. A line in the chat says which account it left, which one it
+took and why.
+
+An account that is used up is left alone until the provider's reset time, or for a while if the provider named none. When
+none is left, the chat stops and says so, with the time the first one is back if the provider named it.
+
+Good to know:
+
+- **Only the account changes, never the model.** Going on with another model, as in the pi CLI, comes later.
+- **The chat stays on the account it moved to.** It doesn't go back by itself. The first time, it takes the top one of your
+  order; after that, the one below the account it moved to, and after the last one the top again (after a restart it
+  begins at the top). So a chat can reach an
+  account further down while one above it is free again.
+- **An API key costs money for each use.** The page says beside each sign-in whether it is an API key or a sign-in with
+  a subscription or an account. Switch on only those you want used without being asked.
+- **A chat on a sign-in that is off moves too**: when a request fails for good on it, the chat goes on with the first
+  one that is on.
+- **The sign-ins of a project aren't listed**, and a chat that uses one stays on it. Endpoints you added by their address
+  aren't listed either, because Pi Roam doesn't say which provider is behind one.
+- **Your keys stay in Pi Roam.** The plugin never asks for them. It knows your sign-ins by name and stores only their
+  order and which of them are used up.
+
+The rest of this page is about the pi CLI, and, further down, about how other hosts use the same code.
 
 ## The problem
 
@@ -590,8 +640,11 @@ host knows it, `account` for a new chat's start outside the list). The host writ
 line as a passive entry (no model messages) and never calls a relay: the relay
 only stores and serves accounts; the harness switches.
 
-The Pi Roam wrapper is `pc.fallback-accounts` (`plugin.json`, `plugin.ts`,
-`worker.ts`, `shared/pi.ts`): it contributes the extension through
+The Pi Roam plugin is `pc.fallback-accounts`, laid in two ways around the same
+`roam-host.ts`. `roam/plain/` is what npm gives any Pi Roam: its accounts are Pi
+Roam's own sign-ins, in the order set on the plugin's page. The release's archive
+(`plugin.json`, `plugin.ts`, `worker.ts`, `shared/pi.ts`) is for a host that has
+its accounts in files: it contributes the extension through
 `HarnessPlugins`, reads account groups from `/etc/pi/accounts.json`
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
 or the root object as the row map) and the model scope from the same
@@ -716,7 +769,7 @@ one failed request every 5 seconds — not seven laps around your accounts. Esca
 or `/fallback-cancel` stops the wait like any other, and a turn that ends any
 other way forgets the outage, so the next endpoint is judged on its own answer.
 
-In Pi Roam and bb the turn waits the same way, inside its own run: the wait is
+In Pi Roam the turn waits the same way, inside its own run: the wait is
 pi-durable's own retry, so it goes on after a restart, ends at Stop, and holds
 for a helper and for whatever else waits for the answer.
 

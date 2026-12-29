@@ -350,6 +350,13 @@ export type AccountsHost = {
      * the sentences use it; `data` keeps the ids. Absent or undefined: the id.
      */
     labelOf?(account: string): string | undefined;
+    /** What this host calls a provider to a person ("DeepSeek"), for the sentences only. Absent or undefined: its id. */
+    providerLabelOf?(base: string): string | undefined;
+    /**
+     * What the status under a failing chat calls this account's model, where the account's id says nothing to a person
+     * (a Pi Roam from npm, whose ids are its sign-ins'). Absent: "<account>/<model>".
+     */
+    statusOf?(account: string, modelId: string): string;
   };
   readonly conversation?: (
     conversationId: ConversationIdLike,
@@ -596,6 +603,15 @@ function labelOf(host: AccountsHost, account: string): string {
     return host.accounts?.labelOf?.(account) ?? account;
   } catch {
     return account;
+  }
+}
+
+/** A provider as a person reads it: the host's name for it, or its id. */
+function providerLabelOf(host: AccountsHost, base: string): string {
+  try {
+    return host.accounts?.providerLabelOf?.(base) ?? base;
+  } catch {
+    return base;
   }
 }
 
@@ -1458,7 +1474,7 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const { attempts } = await turnAttempts(conversation, known?.account);
   const tried = new Set([from, ...attempts.map(({ account }) => account)]);
   const [account] = elsewhere ? [] : accountCandidates({ state, conversationId, group, from, modelId, tried, resting, now });
-  if (account !== undefined) return `${account}/${modelId}`;
+  if (account !== undefined) return host.accounts?.statusOf?.(account, modelId) ?? `${account}/${modelId}`;
   if (models?.auto !== true) return undefined;
   const triedModels = modelsTriedOf(attempts, groups);
   return modelCandidates({
@@ -1871,7 +1887,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       skipFailedRow: true,
     });
     if (walked === "switched") return;
-    const unreachable = unreachableText(group.base, walked);
+    const unreachable = unreachableText(providerLabelOf(host, group.base), walked);
     const line: ChatLine = {
       kind: UNREACHABLE_LINE_KIND,
       requestId: `fallback-unreachable:${taskId}`,
@@ -1982,7 +1998,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       account: id,
       reason: reasonOf(reasons.find((attempt) => attempt.account === id)?.reason),
     }));
-    const text = `Every ${group.base} account failed this turn: ${named
+    const text = `Every ${providerLabelOf(host, group.base)} account failed this turn: ${named
       .map((entry) => `${labelOf(host, entry.account)} (${entry.reason})`)
       .join("; ")}.`;
     const line: ChatLine = {
@@ -2009,7 +2025,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
     // keeps the sentence it always had.
     const causes = restingCauses({ order: [...order, ...group.order], from, resting, now });
     const text = restingSentence({
-      base: group.base,
+      base: providerLabelOf(host, group.base),
       causes,
       now,
       labelOf: (account) => labelOf(host, account),

@@ -1,0 +1,8 @@
+{
+  "name": "pi-fallback-provider-roam",
+  "private": true,
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "^1.12.0"
+  }
+}

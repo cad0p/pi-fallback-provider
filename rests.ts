@@ -34,7 +34,7 @@
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { MAX_REST_MS } from "./classify.ts";
+import { clampedUntil } from "./classify.ts";
 import type { RestWhy } from "./classify.ts";
 import { markResting as markIn, restEntry } from "./policy.ts";
 import type { RestingEntry, RestingStored } from "./policy.ts";
@@ -221,12 +221,6 @@ function readAbout(dir: string, account: string): About {
     ...(WHYS.has(why) ? { why: why as RestWhy } : {}),
     ...(typeof reset === "number" && Number.isSafeInteger(reset) ? { reset } : {}),
   };
-}
-
-/** The future time a rest may name: never past `until`, never past the 90-day cap. */
-export function clampedUntil(until: number, now: number): number | undefined {
-  if (!Number.isFinite(until) || until <= now) return undefined;
-  return Math.min(until, now + MAX_REST_MS);
 }
 
 /**

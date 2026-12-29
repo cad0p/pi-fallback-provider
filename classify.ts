@@ -397,6 +397,12 @@ export function parseResetAt(text: string | null | undefined, now: number): numb
  * every session on the machine — beyond a quarter. */
 export const MAX_REST_MS = 90 * 24 * 60 * 60 * 1000;
 
+/** The future time a rest may name: never past `until`, never past the 90-day cap. */
+export function clampedUntil(until: number, now: number): number | undefined {
+  if (!Number.isFinite(until) || until <= now) return undefined;
+  return Math.min(until, now + MAX_REST_MS);
+}
+
 /** Why an account rests: the categories, plus the plain "error" of a failure
  * nothing names (which still rests, so a repeated error cannot pull the run
  * back to the same account on the next turn). */
