@@ -9,8 +9,8 @@
  * Framework-free: no pi and no Node imports.
  */
 
-import { restingWords, type RestWhy } from "../classify.ts";
-import { restEntry, type RestingUntil } from "../policy.ts";
+import { oneLine, restingWords, type RestWhy } from "../classify.ts";
+import { isResting, restEntry, type RestingUntil } from "../policy.ts";
 
 /**
  * One account that rests, as the sentence says it: the account id, when our
@@ -57,6 +57,10 @@ export function restingCauses(input: {
   return causes;
 }
 
+/** What a sentence says after a resting account's name. */
+const causeWords = (cause: RestingCause, now: number): string =>
+  cause.recorded ? restingWords(cause, now) : "is resting, and this piercloud did not record why";
+
 /**
  * The sentence every surface says when every account of a row is resting:
  *
@@ -83,11 +87,7 @@ export function restingSentence(input: {
 }): string {
   const label = input.labelOf ?? ((account: string) => account);
   const said = input.causes
-    .map((entry) =>
-      entry.recorded
-        ? `${label(entry.account)} ${restingWords(entry, input.now)}`
-        : `${label(entry.account)} is resting, and this piercloud did not record why`,
-    )
+    .map((entry) => `${label(entry.account)} ${causeWords(entry, input.now)}`)
     .join("; ");
   const needsCredit = input.causes.some((entry) => entry.why === "credit");
   const needsSignIn = input.causes.some((entry) => entry.why === "signed-out");
@@ -98,4 +98,34 @@ export function restingSentence(input: {
   const spent = input.spent === true ? " Nothing in your model list could be taken either." : "";
   const every = input.base === undefined ? "Every account in the model list" : `Every ${input.base} account`;
   return `${every} is resting; stopped.${said === "" ? "" : ` ${said}.`}${advice}${spent}`;
+}
+
+/** Why an account failed, short enough for a sentence. */
+export const reasonOf = (reason: string | undefined): string => oneLine(reason || "no reason was reported", 90);
+
+/**
+ * What a chat that goes through a person's list of models says when nothing in it is left to take. When every account
+ * of the list rests, that is {@link restingSentence}. Else it isn't true, and each account says what it did:
+ *
+ *   "No model in your list could answer. fake failed (400: bad request); fake-2 is at its limit until 17:00 UTC."
+ *
+ * `accounts` is the list, one per entry. What failed outside it isn't named.
+ */
+export function listStopped(input: {
+  readonly accounts: readonly string[];
+  readonly resting: RestingUntil | undefined;
+  readonly failed: readonly { readonly account: string; readonly reason?: string | undefined }[];
+  readonly now: number;
+  readonly labelOf?: (account: string) => string;
+}): { readonly text: string; readonly allResting: boolean } {
+  const { accounts, resting, now } = input;
+  const causes = restingCauses({ order: accounts, resting, now });
+  if (accounts.every((account) => isResting(resting, account, now))) {
+    return { text: restingSentence({ causes, now, ...(input.labelOf === undefined ? {} : { labelOf: input.labelOf }) }), allResting: true };
+  }
+  const label = input.labelOf ?? ((account: string) => account);
+  const said = new Map<string, string>();
+  for (const { account, reason } of input.failed) if (accounts.includes(account)) said.set(account, `failed (${reasonOf(reason)})`);
+  for (const cause of causes) said.set(cause.account, causeWords(cause, now));
+  return { text: `No model in your list could answer. ${[...said].map(([account, why]) => `${label(account)} ${why}`).join("; ")}.`, allResting: false };
 }

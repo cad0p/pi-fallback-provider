@@ -20,11 +20,11 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ScopedModel } from "@earendil-works/pi-coding-agent";
 
 import {
-  earliestRestEnd,
   episodeElapsedMs,
   fallbackDelayMs,
   formatPreAnnounceBanner,
   indexOfScoped,
+  isResting,
   noteError,
   resetEpisode,
   sleepAbortable,
@@ -38,7 +38,6 @@ import {
   OFFLINE_MESSAGE,
   OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
-  restingMessage,
   type BareRests,
   type TransportMemory,
 } from "./failure-step";
@@ -47,7 +46,7 @@ import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
 import { restFor } from "./classify";
 import { hasAnswerPiece } from "./shared/answer";
-import { restingCauses, restingSentence } from "./shared/resting";
+import { listStopped } from "./shared/resting";
 
 export {
   DEFAULT_DELAY_MS,
@@ -73,7 +72,6 @@ export {
   OFFLINE_MESSAGE,
   OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
-  restingMessage,
   transportHost,
 } from "./failure-step";
 export type { BareRests, TransportMemory } from "./failure-step";
@@ -498,6 +496,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     let scoped: readonly ScopedModel[];
     let previous: string;
     let failedAccount: string | undefined;
+    let failedText = "";
     let restingNow: RestingUntil = {};
     let offline = false;
 
@@ -532,6 +531,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       // that is really spent.
       const account = failed?.provider ?? current?.provider;
       failedAccount = account;
+      failedText = text;
       // WHAT THE FAILURE MEANS (failure-step.ts): one step, the same one a durable
       // host takes for an agent with a list of its own. What stays in this host is
       // WHERE a rest is written: the machine-wide rest files (rests.ts).
@@ -620,34 +620,18 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
       } catch {
         siblings = [];
       }
-      // No candidate because every one is resting is not "no fallback models":
-      // it is the shared all-resting sentence, the same words Pi Roam and bb
-      // say (shared/resting.ts), naming each account of the row and why.
+      // No candidate because the others rest is not "no fallback models": it is
+      // what Pi Roam says of the same list (shared/resting.ts). The failed
+      // provider isn't named as a whole: an account of it outside the list can
+      // be free.
       const clockNow = deps.now?.() ?? Date.now();
-      const back = earliestRestEnd(
-        scoped.map((entry) => entry.model.provider),
-        restingNow,
-        clockNow,
-      );
-      if (back === undefined) {
-        warn(ctx, deps.debug, noCandidateMessage(base, siblings));
-        return undefined;
-      }
-      const rowAccounts: string[] = [];
-      const addAccount = (id: string | undefined): void => {
-        if (id === undefined || id === "") return;
-        if (id !== base && parseAliasId(id)?.base !== base) return;
-        if (!rowAccounts.includes(id)) rowAccounts.push(id);
-      };
-      for (const entry of scoped) addAccount(entry.model.provider);
-      addAccount(base);
-      addAccount(failedAccount);
-      for (const sibling of siblings) addAccount(sibling);
-      const causes = restingCauses({ order: rowAccounts, resting: restingNow, now: clockNow });
+      const accounts = scoped.map((entry) => entry.model.provider);
       warn(
         ctx,
         deps.debug,
-        causes.length > 0 ? restingSentence({ base, causes, now: clockNow }) : restingMessage(back, clockNow),
+        accounts.some((account) => isResting(restingNow, account, clockNow))
+          ? listStopped({ accounts, resting: restingNow, failed: [{ account: failedProvider, reason: failedText }], now: clockNow }).text
+          : noCandidateMessage(base, siblings),
       );
       return undefined;
     }

@@ -2018,11 +2018,11 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
   });
 
-  it("when every candidate rests, the shared sentence names the failed account's row on the host's clock", async () => {
+  it("when the others rest, the sentence is about the list, on the host's clock", async () => {
     // The rest is ahead of deps.now and behind the wall clock: a sentence worded
     // on Date.now() would print today's stamp instead of the provider's reset.
-    // The erroring message names b while the host reports model a/m1: the
-    // sentence belongs to b's row (the account whose failure ended the run).
+    // The erroring message names b while the host reports model a/m1, and a
+    // doesn't rest: "every account is resting" wouldn't be true.
     const clock = Date.UTC(2020, 0, 1);
     const d = dir();
     // Inside the 90-day cap, ahead of the host clock and behind the wall clock.
@@ -2038,7 +2038,44 @@ describe("createBoundaryHandler — the rest every session reads", () => {
 
     expect(result).toBeUndefined();
     expect(deps.setModel).not.toHaveBeenCalled();
-    expect(said(ctx)).toBe("Every b account is resting; stopped. b is at its limit until 2020-03-01 00:00 UTC.");
+    expect(said(ctx)).toBe("No model in your list could answer. b is at its limit until 2020-03-01 00:00 UTC.");
+  });
+
+  it.each([
+    ["402: Insufficient credits.", "Every account in the model list is resting; stopped. b is out of credit; b-2 is at its limit until 2020-03-01 00:00 UTC. Add credit with the provider, or add another account."],
+    ["400: Invalid request: bad parameter", "No model in your list could answer. b failed (400: Invalid request: bad parameter); b-2 is at its limit until 2020-03-01 00:00 UTC."],
+  ])("%s: says what the list's accounts did, not the provider's others", async (error, sentence) => {
+    const clock = Date.UTC(2020, 0, 1);
+    const d = dir();
+    writeRest(d, "b-2", Date.UTC(2020, 2, 1), () => {}, clock, { why: "limit", reset: Date.UTC(2020, 2, 1) });
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock, siblingAccounts: () => ["b-2", "b-3"] });
+    const ctx = makeContext({
+      model: { provider: "b", id: "m" },
+      branch: [errored(error, "b")],
+      scopedModels: scoped(["b/m", "b-2/m"]),
+      available: ["b/m", "b-2/m", "b-3/m"],
+    });
+
+    expect(await createBoundaryHandler(deps)(event(), ctx)).toBeUndefined();
+    expect(said(ctx)).toBe(sentence);
+  });
+
+  it("guesses no reason for a rest an older version wrote without one", async () => {
+    const clock = Date.UTC(2020, 0, 1);
+    const d = dir();
+    writeRest(d, "b-2", Date.UTC(2020, 2, 1), () => {}, clock);
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
+    const ctx = makeContext({
+      model: { provider: "b", id: "m" },
+      branch: [errored("400: Invalid request: bad parameter", "b")],
+      scopedModels: scoped(["b/m", "b-2/m"]),
+      available: ["b/m", "b-2/m"],
+    });
+
+    expect(await createBoundaryHandler(deps)(event(), ctx)).toBeUndefined();
+    expect(said(ctx)).toBe(
+      "No model in your list could answer. b failed (400: Invalid request: bad parameter); b-2 is resting, and this piercloud did not record why.",
+    );
   });
 });
 

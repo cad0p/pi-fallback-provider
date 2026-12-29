@@ -66,14 +66,12 @@ import {
   decideFailure,
   oneLine,
   restFor,
-  restingWords,
   type AccountErrorCategory,
 } from "../classify.ts";
 import {
   buildDelayPolicy,
   buildModelOrder,
   createEpisodeState,
-  earliestRestEnd,
   episodeElapsedMs,
   formatPreAnnounceBanner,
   indexOfScoped,
@@ -92,7 +90,7 @@ import {
   type ScopedModelLike,
 } from "../policy.ts";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "../settle.ts";
-import { restingCauses, restingSentence } from "../shared/resting.ts";
+import { listStopped, reasonOf, restingCauses, restingSentence } from "../shared/resting.ts";
 import {
   createBareRests,
   createTransportMemory,
@@ -101,7 +99,6 @@ import {
   OFFLINE_MESSAGE,
   OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
-  restingMessage,
   type BareRests,
   type TransportMemory,
 } from "../failure-step.ts";
@@ -503,7 +500,6 @@ function cursorOf(walk: OwnWalk, scope: readonly ScopeEntry[]): number {
 
 const entryOf = (account: string, modelId: string): string => `${account}/${modelId}`;
 
-const reasonOf = (reason: string | undefined): string => oneLine(reason || "no reason was reported", 90);
 
 /** Remembers that a chat went on with entry `index` of a list of `length`. */
 function wentOnWith(state: CoreState, list: string, index: number, length: number): void {
@@ -1125,24 +1121,10 @@ async function goOnWithOwnList(options: {
   const elsewhere = failed !== undefined && verdict.transport;
   const untried = candidates.filter(({ provider, id }) => !tried.has(entryOf(provider, id)) && !(elsewhere && baseOf(provider) === baseOf(from)));
   const accounts = scope.map(({ model }) => model.provider);
-  if (failed !== undefined && untried.length === 0 && !accounts.every((account) => isResting(resting, account, now))) {
-    const said = new Map(failed.flatMap(({ account, reason }) => (accounts.includes(account) ? [[account, `failed (${reasonOf(reason)})`]] : [])));
-    for (const cause of restingCauses({ order: accounts, resting, now })) said.set(cause.account, restingWords(cause, now));
-    await say(EXHAUSTED_LINE_KIND, `No model in your list could answer. ${[...said].map(([account, why]) => `${labelOf(host, account)} ${why}`).join("; ")}.`);
-    return;
-  }
-  if (candidates.length === 0) {
-    const back = earliestRestEnd(scope.map(({ model }) => model.provider), resting, now);
-    if (back !== undefined) {
-      // THE SAME ALL-RESTING SENTENCE AS THE MAIN PATH (shared/resting.ts):
-      // this helper-with-its-own-list path used to say the old fallback line.
-      const causes = restingCauses({ order: scope.map(({ model }) => model.provider), resting, now });
-      const text =
-        causes.length > 0
-          ? restingSentence({ causes, now, labelOf: (account) => labelOf(host, account) })
-          : restingMessage(back, now);
-      await say(RESTING_LINE_KIND, text);
-    }
+  if (untried.length === 0) {
+    if (failed === undefined && !accounts.some((account) => isResting(resting, account, now))) return;
+    const { text, allResting } = listStopped({ accounts, resting, failed: failed ?? [{ account: from, reason: errorText }], now, labelOf: (account) => labelOf(host, account) });
+    await say(allResting ? RESTING_LINE_KIND : EXHAUSTED_LINE_KIND, text);
     return;
   }
 
