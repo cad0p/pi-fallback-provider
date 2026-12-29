@@ -1,0 +1,8 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "pc.fallback-accounts",
+  "version": "0.2.0",
+  "title": "Fallback accounts",
+  "description": "When one account of a model provider is used up, the chat goes on with your next account of the same provider. You choose the accounts and their order in Settings.",
+  "icon": "key"
+}

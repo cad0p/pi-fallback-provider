@@ -350,6 +350,11 @@ export type AccountsHost = {
      * the sentences use it; `data` keeps the ids. Absent or undefined: the id.
      */
     labelOf?(account: string): string | undefined;
+    /**
+     * What the status under a failing chat calls this account's model, where the account's id says nothing to a person
+     * (a Pi Roam from npm, whose ids are its sign-ins'). Absent: "<account>/<model>".
+     */
+    statusOf?(account: string, modelId: string): string;
   };
   readonly conversation?: (
     conversationId: ConversationIdLike,
@@ -1458,7 +1463,7 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const { attempts } = await turnAttempts(conversation, known?.account);
   const tried = new Set([from, ...attempts.map(({ account }) => account)]);
   const [account] = elsewhere ? [] : accountCandidates({ state, conversationId, group, from, modelId, tried, resting, now });
-  if (account !== undefined) return `${account}/${modelId}`;
+  if (account !== undefined) return host.accounts?.statusOf?.(account, modelId) ?? `${account}/${modelId}`;
   if (models?.auto !== true) return undefined;
   const triedModels = modelsTriedOf(attempts, groups);
   return modelCandidates({
