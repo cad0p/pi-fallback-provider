@@ -50,6 +50,10 @@ All notable changes to this project will be documented in this file.
 - *(line)* The switch and auto-off sentences name the reason and the clock the provider gave (closes #71)
 - *(rest)* A rest carries its reason, and the clock is the provider's own (closes #73)
 
+### 💼 Other
+
+- What you must change when you come from 0.2.0 (closes #128)
+
 ### 🚜 Refactor
 
 - Typecheck index.ts against pi's types (closes #29)
