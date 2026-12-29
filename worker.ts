@@ -55,13 +55,18 @@ function readMarks(): readonly RequestMark[] {
 /** Where a plugin that starts helpers says which models one of them may go on with: the `scoped_models` of its agent
  * file (pc.subagents). Undefined for a chat, and for a helper whose file has no list. */
 const HELPER_MODELS = Symbol.for("pi.helper-models");
-type HelperModels = (conversation: string) => Promise<readonly string[] | undefined>;
+/** The same for a person's chat that runs as an agent profile with a list. */
+const CHAT_MODELS = Symbol.for("pi.chat-models");
+type OwnModels = (conversation: string) => Promise<readonly string[] | undefined>;
 
-/** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else the person's scoped
- * models, else the list the accounts document carries. */
+/** The list one conversation goes on with: a helper's own (its file wrote it, so it is on), else its profile's, else the
+ * person's scoped models, else the list the accounts document carries. A chat walks each entry once, a helper goes round. */
 async function modelsOf(conversation: ConversationIdLike): Promise<ModelScopeLike | undefined> {
-  const own = await (globalThis as { [HELPER_MODELS]?: HelperModels })[HELPER_MODELS]?.(String(conversation));
-  return own === undefined ? (readList() ?? readModels()) : { order: own, auto: true, own: true };
+  const ask = (whose: symbol) => (globalThis as { [whose: symbol]: OwnModels | undefined })[whose]?.(String(conversation));
+  const helper = await ask(HELPER_MODELS);
+  if (helper !== undefined) return { order: helper, auto: true, own: true };
+  const chat = await ask(CHAT_MODELS);
+  return chat === undefined ? (readList() ?? readModels()) : { order: chat, auto: true, own: true, once: true };
 }
 
 /** How long one read of the Pi's providers stands: a run end asks once for the
