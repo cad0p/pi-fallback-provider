@@ -25,13 +25,15 @@ export type PlainHost = {
   signIns(): readonly HeldSignIn[];
   rows(): readonly AccountRow[];
   rests(): readonly RestRow[];
+  /** Settles once the list of models is whole: a crashed run's recovery asks before it is. */
+  readonly offered: Promise<unknown>;
   models(): Promise<readonly ModelRows[]>;
   rest(rest: RestRow): Promise<unknown>;
   wake(account: string): Promise<unknown>;
   log(message: string, error: unknown): void;
 };
 
-/** How long the first question waits for {@link PlainHost.given}: a crashed run's recovery asks at the session's start. */
+/** How long the first question waits for {@link PlainHost.given}, and the first about models for `offered`. */
 const GIVEN_MS = 10_000;
 
 /** How long one answer of the list of models stands: a run's end asks once per account. */
@@ -41,23 +43,28 @@ const MODELS_MS = 2_000;
 const WRITTEN_MS = 5_000;
 
 export function plainSource(host: PlainHost, now: () => number = Date.now): Pick<AccountsHost, "accounts" | "resting"> {
-  let started: Promise<unknown> | undefined;
-  const start = (): Promise<unknown> => {
-    if (started === undefined) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = new Promise((resolve) => {
-        timer = setTimeout(resolve, GIVEN_MS);
-      });
-      started = Promise.race([host.given, late]).finally(() => clearTimeout(timer));
-    }
-    return started;
+  /** Waits for `thing` once, and no longer than GIVEN_MS. */
+  const waitFor = (thing: Promise<unknown>) => {
+    let waited: Promise<unknown> | undefined;
+    return (): Promise<unknown> => {
+      if (waited === undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise((resolve) => {
+          timer = setTimeout(resolve, GIVEN_MS);
+        });
+        waited = Promise.race([thing, late]).finally(() => clearTimeout(timer));
+      }
+      return waited;
+    };
   };
+  const start = waitFor(host.given);
+  const offered = waitFor(host.offered);
 
   let names: ReadonlyMap<string, string> = new Map();
   let asked: { readonly at: number; readonly rows: Promise<readonly ModelRows[]> } | undefined;
   const models = (): Promise<readonly ModelRows[]> => {
     if (asked === undefined || now() - asked.at >= MODELS_MS) {
-      const rows = host.models().then((found) => {
+      const rows = offered().then(() => host.models()).then((found) => {
         names = new Map(found.map(({ provider, name }) => [provider, name]));
         return found;
       });
@@ -81,13 +88,18 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
     return signIn === undefined ? undefined : labelsOf(known()).get(signIn.thing);
   };
 
-  // What this session wrote and the server's list may not show yet: undefined is a rest it ended.
-  const written = new Map<string, { readonly at: number; readonly entry: RestingEntry | undefined }>();
+  // What this session wrote and the server's list may not show yet. `entry` undefined is a rest it ended, the one until
+  // `ended`: a later one is another chat's. `refused`: the server didn't take the rest, so only this session keeps it.
+  type Written = { readonly at: number; readonly entry: RestingEntry | undefined; readonly ended: number; refused: boolean };
+  const written = new Map<string, Written>();
+  const untilOf = (stored: RestingStored | undefined): number => (typeof stored === "number" ? stored : (stored?.until ?? 0));
 
   return {
     accounts: {
       groups: async () => {
         await start();
+        // Nothing is on: nothing to wait for either.
+        if (groupsOf(known(), host.rows()).length === 0) return [];
         // The names are for the sentences; without them a sign-in is called by its provider.
         await models().catch((error: unknown) => host.log("the sign-ins' names are unreadable", error));
         return groupsOf(known(), host.rows());
@@ -115,10 +127,10 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
           const id = things.get(account);
           if (id !== undefined) resting[id] = entry;
         }
-        for (const [account, { at, entry }] of written) {
-          if (now() - at >= WRITTEN_MS) written.delete(account);
-          else if (entry === undefined) delete resting[account];
-          else resting[account] ??= entry;
+        for (const [account, { at, entry, ended, refused }] of written) {
+          if (now() >= (refused ? untilOf(entry) : at + WRITTEN_MS)) written.delete(account);
+          else if (entry !== undefined) resting[account] ??= entry;
+          else if (untilOf(resting[account]) <= ended) delete resting[account];
         }
         return resting;
       },
@@ -127,13 +139,20 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
       mark: async (account, entry) => {
         const thing = byAccount(account)?.thing;
         if (thing === undefined) return;
-        written.set(account, { at: now(), entry });
-        await host.rest({ account: thing, ...entry });
+        const mine: Written = { at: now(), entry, ended: 0, refused: false };
+        written.set(account, mine);
+        try {
+          await host.rest({ account: thing, ...entry });
+        } catch (error) {
+          mine.refused = true;
+          throw error;
+        }
       },
       clear: async (account) => {
         const thing = byAccount(account)?.thing;
         if (thing === undefined) return;
-        written.set(account, { at: now(), entry: undefined });
+        const ended = host.rests().find((rest) => rest.account === thing)?.until ?? 0;
+        written.set(account, { at: now(), entry: undefined, ended: Math.max(ended, untilOf(written.get(account)?.entry)), refused: false });
         await host.wake(thing);
       },
     },

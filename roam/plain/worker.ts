@@ -1,7 +1,7 @@
 // The plugin's half in a session's worker, in a Pi Roam from npm: roam-host.ts with Pi Roam's own model providers as the
 // accounts. Everything comes from Pi Roam's public interfaces: the sign-ins the session's agents may use (what they are,
 // never their keys: `authorize` isn't called), the list of models, and the person's order (contract.ts).
-import { BACKGROUND_CONTEXT, type Context, defineFacet, type EpochMs, type Reference, reportError, withTicks } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT, type Context, defineFacet, type EpochMs, type Reference, reportError, until, withTicks } from "@earendil-works/pi-roam/v1";
 import { ModelProvider, type ProviderId, SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import { hold } from "@earendil-works/pi-roam/v1/worker";
 import { type HeldThing, type InterfaceHeld, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -19,6 +19,10 @@ export default defineFacet((host, self) => {
 
   let signInsGiven = (): void => {};
   let orderGiven = (): void => {};
+  let modelsGiven = (): void => {};
+  const offered = new Promise<void>((resolve) => {
+    modelsGiven = resolve;
+  });
   const given = Promise.all([
     new Promise<void>((resolve) => {
       signInsGiven = resolve;
@@ -34,13 +38,19 @@ export default defineFacet((host, self) => {
     return {
       // Pi Roam runs this once per session, and ends `context` when it gives the session's objects anew.
       effect: async (_harness, context) => {
-        models = { ref: hold(SessionModels, { workspace: objects.here.info.value.workspace, agents: "own" }, context), context };
+        const ref = hold(SessionModels, { workspace: objects.here.info.value.workspace, agents: "own" }, context);
+        models = { ref, context };
+        // Not awaited: the session's start doesn't wait for this plugin. It ends with `context`, then the next one gives it.
+        void until(ref.state, ({ kind }) => kind === "live", context)
+          .then(() => until(ref.complete, (complete) => complete, context))
+          .then(modelsGiven, () => {});
       },
     };
   });
   thingHarness(self, FallbackOrder, (things) => {
     order = things.at(-1);
-    if (order !== undefined) orderGiven();
+    // Also without one: where the list is hidden there is nothing to wait for.
+    orderGiven();
     return {};
   });
 
@@ -50,6 +60,7 @@ export default defineFacet((host, self) => {
   accountsWorker(host, () =>
     plainSource({
       given,
+      offered,
       signIns: () =>
         signIns.map(({ thing, kind, depth, granted, ref }) => ({
           thing,

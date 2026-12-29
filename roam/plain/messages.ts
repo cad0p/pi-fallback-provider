@@ -9,8 +9,8 @@ export const messages = fallbackAccountsPlugin.messages({
     tickUse: "Use",
     tickEdit: "Edit",
     intro:
-      "When an account is used up, a chat goes on with the next account of the same provider that is switched on, from the top. Nothing is switched on until you do it.",
-    onlyAccount: "Only the account changes. The chat keeps its model, and it stops when no account of that provider is left.",
+      "When an account can't answer, for example because its limit is reached, a chat goes on with the next account of the same provider that is switched on. Nothing is switched on until you do it.",
+    onlyAccount: "Only the account changes. The chat keeps its model and stays on the new account. It stops when no account of that provider is left.",
     subscription: "Signed in with a subscription or an account",
     apiKey: "API key: the provider bills you for what a chat uses",
     signInAgain: "Its sign-in no longer works: sign in again",

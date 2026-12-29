@@ -106,22 +106,28 @@ class Chat implements ConversationHost {
   }
 }
 
-function roam(chat: Chat) {
+function roam(chat: Chat, offered: Promise<unknown> = Promise.resolve()) {
   const pi = {
     now: NOW,
     signIns: [A, B, C].map((thing): HeldSignIn => ({ thing, provider: ANTHROPIC, listed: true, ready: true })),
     rows: [] as AccountRow[],
     rests: [] as RestRow[],
+    offered,
+    refuse: false,
     offers: new Map([A, B, C, P].map((thing) => [thing, ["opus"]])),
   };
   const source = plainSource(
     {
       given: Promise.resolve(),
+      offered: pi.offered,
       signIns: () => pi.signIns,
       rows: () => pi.rows,
       rests: () => pi.rests,
       models: async () => [...pi.offers].map(([provider, models]) => ({ provider, name: provider === B ? "Work" : "Anthropic", models: models.map((model) => ({ model })) })),
-      rest: async (rest) => void (pi.rests = rested(pi.rests, rest, pi.now)),
+      rest: async (rest) => {
+        if (pi.refuse) throw new Error("refused");
+        pi.rests = rested(pi.rests, rest, pi.now);
+      },
       wake: async (account) => void (pi.rests = awake(pi.rests, account, pi.now)),
       log: () => {},
     },
@@ -212,6 +218,38 @@ describe("a chat in a Pi Roam from npm", () => {
       await fail(LIMIT);
       expect([chat.ref.provider, chat.lines]).toEqual([P, []]);
     }
+  });
+
+  it("waits for the whole list of models, and not at all when nothing is on", async () => {
+    let whole = (): void => {};
+    const { source, pi } = roam(new Chat(A), new Promise<void>((resolve) => (whole = resolve)));
+    expect(await source.accounts!.groups()).toEqual([]);
+    const target = source.accounts!.modelFor!(accountIdOf(signIn(A)), "opus");
+    expect(await Promise.race([target, new Promise((resolve) => setTimeout(resolve, 20, "waits"))])).toBe("waits");
+    pi.rows = on(A);
+    whole();
+    expect(await target).toEqual({ provider: A, modelId: "opus" });
+  });
+
+  it("shows another chat's new rest after it ended one, and keeps a rest the server refused", async () => {
+    const { source, pi } = roam(new Chat(A));
+    const [a, b] = [accountIdOf(signIn(A)), accountIdOf(signIn(B))];
+    const resting = source.resting!;
+    pi.rests = [{ account: A, until: NOW + HOUR, why: "limit" }];
+    const before = pi.rests;
+    await resting.clear!(a);
+    pi.rests = before;
+    expect(resting.load()).toEqual({});
+    pi.rests = [{ account: A, until: NOW + 2 * HOUR, why: "limit" }];
+    expect(Object.keys(resting.load())).toEqual([a]);
+
+    pi.rests = [];
+    pi.refuse = true;
+    await expect(resting.mark!(b, { until: NOW + HOUR, why: "limit" }, NOW)).rejects.toThrow("refused");
+    pi.now = NOW + HOUR / 2;
+    expect(Object.keys(resting.load())).toEqual([b]);
+    pi.now = NOW + HOUR;
+    expect(resting.load()).toEqual({});
   });
 
   it("names the next account in the status under a failing chat", () => {

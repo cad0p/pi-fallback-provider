@@ -23,18 +23,25 @@ Then:
 2. Open **Fallback accounts** in Settings, switch on the accounts a chat may use, and put them in your order (the dots
    beside each one).
 
-Until you switch accounts on, nothing changes. After that, when an account reaches its limit, runs out of credit or is
-signed out, the chat goes on with the next one that is on, from the top. A line in the chat says which account it left,
-which one it took and why. The account that is used up is left alone until the provider's reset time, or for a while if
-the provider named none. When none is left, the chat stops and says when the first one is back.
+Until you switch accounts on, nothing changes. After that, when a request fails for good on one account, the chat goes on
+with the next one that is on. Mostly that is because the account reached its limit, ran out of credit or was signed out,
+but any other error that is left after Pi Roam's own retries moves the chat too, each account at most once per message.
+Only when the network is down does the chat wait where it is. A line in the chat says which account it left, which one it
+took and why.
+
+An account that is used up is left alone until the provider's reset time, or for a while if the provider named none. When
+none is left, the chat stops and says so, with the time the first one is back if the provider named it.
 
 Good to know:
 
 - **Only the account changes, never the model.** Unlike in the pi CLI, a chat doesn't go on with another model.
+- **The chat stays on the account it moved to.** It doesn't go back by itself. The first time, it takes the top one of your
+  order; after that, the one below the account it moved to, and after the last one the top again. So a chat can reach an
+  account further down while one above it is free again.
 - **An API key costs money for each use.** The page says beside each sign-in whether it is an API key or a sign-in with
   a subscription or an account. Switch on only those you want used without being asked.
-- **A chat on a sign-in that is off moves too**: when that sign-in is used up, the chat goes on with the first one
-  that is on.
+- **A chat on a sign-in that is off moves too**: when a request fails for good on it, the chat goes on with the first
+  one that is on.
 - **The sign-ins of a project aren't listed**, and a chat that uses one stays on it. Endpoints you added by their address
   aren't listed either, because Pi Roam doesn't say which provider is behind one.
 - **Your keys stay in Pi Roam.** The plugin never asks for them. It knows your sign-ins by name and stores only their
