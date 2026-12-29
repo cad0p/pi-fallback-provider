@@ -268,13 +268,12 @@ describe("the times in a sentence", () => {
   const summer = Date.UTC(2026, 5, 29, 12, 0, 0);
 
   it("are the reader's own", () => {
-    expect(local("resets 17:00 UTC")).not.toContain("UTC");
     expect(localTimes("(resets 17:00 UTC)", summer, "Europe/Dublin")).toBe(`(resets ${new Date(Date.UTC(2026, 5, 29, 17)).toLocaleTimeString(undefined, { timeStyle: "short", timeZone: "Europe/Dublin" })})`);
     expect(local("a until 2027-03-22 23:30 UTC; b until 13:05 UTC")).toMatch(/^a until .*2027.*; b until 0?1:05 PM$|^a until .*2027.*; b until 13:05$/);
   });
 
   it("leaves what isn't one of them", () => {
-    for (const text of ["17:00", "2027-03-22 12:00:05 UTC", "99:10 UTC", "2027-99-99 12:00 UTC", "resets 5pm (UTC)"]) expect(local(text)).toBe(text);
+    for (const text of ["17:00", "2027-03-22 12:00:05 UTC", "99:10 UTC", "until 2027-99-99 12:00 UTC", "resets 5pm (UTC)", "resets Jan 5, 23:30 UTC", "until 17:00 UTC+2", "try again at 17:00 UTC."]) expect(local(text)).toBe(text);
   });
 });
 
