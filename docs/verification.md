@@ -57,10 +57,10 @@ review their own work):
    single-character drift, added/removed punctuation must fail), probe
    boundary cases and off-by-one ranges, `null`/`undefined` returns, throw
    paths, `hasUI` gating, and copy drift against pinned strings/constants.
-3. **Pi-API lens** — for changes touching pi APIs: structural types and
-   runtime semantics must match the installed pi version's `dist` sources
-   (this package carries no pi dev-dependency, so local types can lag the
-   host `pi`).
+3. **Pi-API lens** — for changes touching pi APIs: runtime semantics must
+   match the installed pi version's `dist` sources, and the pinned
+   `@earendil-works/*` devDependency must be bumped in the same PR when a
+   type it declares changes shape (see § Offline gates).
 
 Rules:
 
@@ -90,10 +90,15 @@ Notes:
 
 - Node ≥22.19.0 (`package.json` `engines`); CI uses Node 22.19 with pnpm 11
   and `--frozen-lockfile`.
-- `tsconfig.json` intentionally excludes `index.ts`: its `@earendil-works/*`
-  imports resolve at runtime through pi's extension loader and this package
-  carries no pi dev-dependency by design. The framework-free modules
-  (`aliases.ts`, `boundary.ts`) and all `*.test.ts` are typechecked.
+- `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` are
+  **dev-only** dependencies, pinned exactly to the pi release the extension is
+  written against: they supply the types every source file is typechecked
+  against (`index.ts` included — it is no longer excluded) and are resolved by
+  pi's extension loader at runtime, so they never ship. Bump both in the same
+  PR as any code that depends on the new type shape.
+- `pnpm-workspace.yaml` sets `allowBuilds: false` for `@google/genai` and
+  `protobufjs`: pi's transitive tree ships install scripts this package never
+  runs, and the pnpm build gate would otherwise fail CI (`ERR_PNPM_IGNORED_BUILDS`).
 - Scope discipline: a feature PR must not edit `CHANGELOG.md` or the
   `package.json` `version` (release policy); release PRs own them.
 
@@ -107,7 +112,9 @@ the evidence (commands, output, session JSONL path) in the PR.
 |---|---|
 | Core fallback switch (`boundary.ts`, `index.ts` wiring) | Real pi session with `enabledModels` = [alias whose auth is a deliberately bogus key, a good model] and the bogus alias as the current model. Force a terminal error on the bogus alias; assert: exactly one model switch; the session JSONL contains exactly one `context_edit` entry with `replacement: null` targeting the final failed assistant entry (beyond pi's own retry omissions); **zero** appended user messages containing `continue`. |
 | TUI pre-announce banner | tmux session: capture `tmux capture-pane -p -J` during the retry window (banner present, byte-exact against the constant) and after the switch (banner cleared). |
+| Inter-attempt delay + episode banner (`boundary.ts` pacing) | Temp `PI_CODING_AGENT_DIR` with two `opencode-go` sibling slots holding deliberately bogus keys and `enabledModels` limited to those aliases; launch twice (the first launch writes the alias cache, the second resolves the alias in `enabledModels`), then run pi in tmux on the base alias. Assert: the captured pane shows the byte-exact `⚠ error #N · retrying for …` banner (from the second consecutive errored turn); the first full cursor cycle over the scoped models is immediate (with two aliases the first three errored entries are back-to-back) and the first policy gap (2s) precedes the fourth; `PI_FALLBACK_DELAY_MS=0` removes the spacing. Also run headless: `PI_FALLBACK_DELAY_MS=3000 pi -e … -p …` must stay alive past the first paced wait and log a second-pass switch — an `unref`'d delay timer lets Node exit mid-wait (exit 0, no further attempts), which TUI runs hide. **ESC/cancel check** (the wait is cancelled by the extension's own Escape watcher; pi still exposes no abort signal at this boundary, earendil-works/pi#10928): press ESC during a paced wait and capture the pane before/after settle — assert the run settles at once with no further attempt, **no** model switch after the ESC, the banner clears on settle, and a message typed right after the ESC starts its own run instead of sitting in the steering queue. In an RPC session, `/fallback-cancel` must produce the same outcome. Print mode (`pi -p`) takes one prompt and exits, so a wait there is not cancellable — state that explicitly when a change touches the cancel path. |
 | Alias registration (`aliases.ts`) | Temp `PI_CODING_AGENT_DIR` with a fixture `auth.json`: assert the alias providers register with the expected model catalogs and the cache file is written/pruned. |
+| Diagnostic log output (`index.ts` logger, `aliases.ts` messages) | Fresh temp `PI_CODING_AGENT_DIR` holding only `auth.json` with one sibling slot (e.g. `{"opencode":{"type":"api_key","key":"sk-test"},"opencode-2":{"type":"api_key","key":"sk-test-2"}}`; test-only keys) and no `pi-fallback-alias-models.json`, then from the worktree: `PI_CODING_AGENT_DIR="$TMP" pi -e "$PWD/index.ts" -p "say ok" 2> "$TMP/stderr.log"`. Assert stderr shows the first-startup line `No cached alias models; aliases will register on session_start` prefixed exactly once (`[pi-fallback-provider]`) with no doubled `[pi-fallback] [pi-fallback`. Only the startup line is asserted: a test key may 401, so a successful model call is not claimed. |
 | Docs-only | CI green on the head SHA; links and commands in the change actually exist (spot-check anything command-like). No live run required — state so explicitly in the PR. |
 
 Live-run hygiene: back up and restore any global config touched

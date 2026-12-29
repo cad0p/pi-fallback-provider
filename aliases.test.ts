@@ -1,21 +1,47 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync as mkdtempSyncRaw, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+
+// Every temp dir a test creates is removed after the file runs, so repeated
+// runs do not pile fixture auth.json files up under $TMPDIR.
+const createdTempDirs: string[] = [];
+function mkdtempSync(prefix: string): string {
+  const dir = mkdtempSyncRaw(prefix);
+  createdTempDirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of createdTempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+
+import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 
 import {
   applyInheritance,
   buildAliasConfig,
+  aliasAuthFor,
+  buildNativeAliasProvider,
+  buildPhase1OAuthStub,
+  forgetNativeAlias,
   groupSiblings,
+  isNativeAlias,
+  markNativeAlias,
   parseAliasId,
   readAliasCache,
+  readAuthEntryTypes,
   readModelsJsonSection,
   registerCachedAliases,
+  shouldSkipNativePhase1,
   syncAliases,
+  trackSessionRuntime,
+  untrackSessionRuntime,
   writeAliasCache,
 } from "./aliases";
 import type { Phase1Deps, SyncAliasesDeps } from "./aliases";
-import type { AliasProviderConfig, CloneSourceModel } from "./aliases";
+import type { AliasCacheEntry, AliasModelDef, AliasProviderConfig, CloneSourceModel } from "./aliases";
+import { fakeModel, fakeNativeProvider } from "./test-fakes";
 
 describe("parseAliasId", () => {
   it("splits at the first -<digits> boundary, keeping the rest as account", () => {
@@ -80,15 +106,23 @@ function fauxCatalog(): CloneSourceModel[] {
       name: "Model A",
       api: "anthropic-messages",
       baseUrl: "https://api.example.com",
+      provider: "opencode",
       reasoning: true,
-      thinkingLevelMap: { low: "low", high: { nested: true } },
+      thinkingLevelMap: { low: "low", high: "high" },
       input: ["text", "image"],
-      cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1, tiers: [{ ghi: 1 }] },
+      cost: {
+        input: 1,
+        output: 2,
+        cacheRead: 0.5,
+        cacheWrite: 1,
+        tiers: [{ inputTokensAbove: 1_000_000, input: 2, output: 3, cacheRead: 0.5, cacheWrite: 1 }],
+      },
       contextWindow: 200000,
       maxTokens: 16384,
       samplingParams: { temperature: 0.7 },
-      compat: { foo: "bar" },
-      provider: "opencode",
+      compat: { supportsStrictTools: true },
+      promptCache: { short: 300, long: 3600 },
+      inputLimits: { maxRequestBytes: 33554432, images: { maxPerRequest: 600, resize: { maxWidth: 2000 } } },
       headers: { "x-secret": "drop-me" },
     },
     {
@@ -96,6 +130,7 @@ function fauxCatalog(): CloneSourceModel[] {
       name: "Model B",
       api: "anthropic-messages",
       baseUrl: "https://api.example.com",
+      provider: "opencode",
       reasoning: false,
       input: ["text"],
       cost: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 },
@@ -118,13 +153,21 @@ describe("buildAliasConfig", () => {
       api: "anthropic-messages",
       baseUrl: "https://api.example.com",
       reasoning: true,
-      thinkingLevelMap: { low: "low", high: { nested: true } },
+      thinkingLevelMap: { low: "low", high: "high" },
       input: ["text", "image"],
-      cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1, tiers: [{ ghi: 1 }] },
+      cost: {
+        input: 1,
+        output: 2,
+        cacheRead: 0.5,
+        cacheWrite: 1,
+        tiers: [{ inputTokensAbove: 1_000_000, input: 2, output: 3, cacheRead: 0.5, cacheWrite: 1 }],
+      },
       contextWindow: 200000,
       maxTokens: 16384,
       samplingParams: { temperature: 0.7 },
-      compat: { foo: "bar" },
+      compat: { supportsStrictTools: true },
+      promptCache: { short: 300, long: 3600 },
+      inputLimits: { maxRequestBytes: 33554432, images: { maxPerRequest: 600, resize: { maxWidth: 2000 } } },
     });
     expect(config.models![1]).toEqual({
       id: "model-b",
@@ -139,38 +182,73 @@ describe("buildAliasConfig", () => {
     });
   });
 
-  it("never sets apiKey (or streamSimple/oauth), and drops provider/headers extras", () => {
-    const config = buildAliasConfig("opencode-2", "opencode", fauxCatalog());
+  it("drops the whole deny set from a source that carries it (incl. apiKey/oauth)", () => {
+    // The source normally never carries these; inject them so the test is not
+    // vacuous. It pins buildAliasConfig's deny set (the Phase-2 registration
+    // path); sanitizeModel's is pinned separately by the cache-file tests,
+    // which read the raw JSON.
+    const base = fauxCatalog();
+    for (const m of base) {
+      (m as unknown as Record<string, unknown>).apiKey = "sk-should-never-register";
+      (m as unknown as Record<string, unknown>).oauth = { token: "should-never-register" };
+      (m as unknown as Record<string, unknown>).streamSimple = () => {};
+    }
+    const config = buildAliasConfig("opencode-2", "opencode", base);
     expect("apiKey" in config).toBe(false);
     expect("streamSimple" in config).toBe(false);
     expect("oauth" in config).toBe(false);
     for (const m of config.models!) {
-      expect("apiKey" in m).toBe(false);
-      expect("provider" in m).toBe(false);
-      expect("headers" in m).toBe(false);
+      const rec = m as unknown as Record<string, unknown>;
+      expect("apiKey" in rec).toBe(false);
+      expect("oauth" in rec).toBe(false);
+      expect("streamSimple" in rec).toBe(false);
+      expect("provider" in rec).toBe(false);
+      expect("headers" in rec).toBe(false);
     }
-    expect(JSON.stringify(config)).not.toContain("apiKey");
+    expect(JSON.stringify(config)).not.toContain("sk-should-never-register");
+    expect(JSON.stringify(config)).not.toContain("should-never-register");
   });
 
-  it("deep-copies input/cost/samplingParams/compat (mutating the clone spares the base)", () => {
+  it("deep-copies input/cost/samplingParams/compat/promptCache/inputLimits (mutating the clone spares the base)", () => {
     const base = fauxCatalog();
     const config = buildAliasConfig("opencode-2", "opencode", base);
     const clone = config.models![0];
     (clone.input as string[]).push("video");
     (clone.cost as Record<string, unknown>).input = 999;
     (clone.samplingParams as Record<string, unknown>).temperature = 0;
-    (clone.compat as Record<string, unknown>).foo = "mutated";
+    (clone.compat as Record<string, unknown>).supportsStrictTools = false;
+    (clone.promptCache as Record<string, number>).short = 1;
+    ((clone.inputLimits as Record<string, unknown>).images as Record<string, unknown>).maxPerRequest = 1;
     expect(base[0].input).toEqual(["text", "image"]);
     expect(base[0].cost.input).toBe(1);
     expect(base[0].samplingParams).toEqual({ temperature: 0.7 });
-    expect(base[0].compat).toEqual({ foo: "bar" });
+    expect(base[0].compat).toEqual({ supportsStrictTools: true });
+    expect(base[0].promptCache).toEqual({ short: 300, long: 3600 });
+    expect(base[0].inputLimits).toEqual({
+      maxRequestBytes: 33554432,
+      images: { maxPerRequest: 600, resize: { maxWidth: 2000 } },
+    });
   });
 
-  it("shallow-copies thinkingLevelMap (top level decoupled)", () => {
+  it("deep-copies thinkingLevelMap (spread clone decouples the map object)", () => {
     const base = fauxCatalog();
     const config = buildAliasConfig("opencode-2", "opencode", base);
     expect(config.models![0].thinkingLevelMap).toEqual(base[0].thinkingLevelMap);
     expect(config.models![0].thinkingLevelMap).not.toBe(base[0].thinkingLevelMap);
+    // pi's ThinkingLevelMap values are string | null, so the deepest
+    // isolation we can assert is the map object itself plus a level write.
+    (config.models![0].thinkingLevelMap as Record<string, unknown>).low = "mutated";
+    expect(base[0].thinkingLevelMap?.low).toBe("low");
+  });
+
+  it("inherits fields pi adds later and drops only the deny set (spread-and-delete)", () => {
+    const base = fauxCatalog();
+    (base[0] as unknown as Record<string, unknown>).someFutureField = { nested: true };
+    const config = buildAliasConfig("opencode-2", "opencode", base);
+    const clone = config.models![0] as unknown as Record<string, unknown>;
+    expect(clone.someFutureField).toEqual({ nested: true });
+    expect("provider" in clone).toBe(false);
+    expect("headers" in clone).toBe(false);
   });
 
   it("omits top-level api when base models disagree", () => {
@@ -281,7 +359,7 @@ describe("alias model cache", () => {
     return mkdtempSync(join(tmpdir(), "pi-fallback-cache-"));
   }
 
-  function cacheEntry() {
+  function cacheEntry(): AliasCacheEntry {
     return {
       base: "opencode",
       account: "2",
@@ -297,19 +375,23 @@ describe("alias model cache", () => {
           contextWindow: 100000,
           maxTokens: 8192,
           samplingParams: { temperature: 0.5 },
-          compat: { foo: "bar" },
+          compat: { supportsStrictTools: true },
+          promptCache: { short: 300, long: 3600 },
+          inputLimits: { maxRequestBytes: 33554432 },
         },
       ],
     };
   }
 
-  it("round-trips models by value (samplingParams/compat survive)", () => {
+  it("round-trips models by value (samplingParams/compat/promptCache survive)", () => {
     const dir = tmpAgentDir();
     writeAliasCache(dir, { "opencode-2": cacheEntry() }, { now: () => "2026-09-04T00:00:00.000Z" });
     const back = readAliasCache(dir);
     expect(back["opencode-2"]).toEqual(cacheEntry());
     expect(back["opencode-2"].models[0].samplingParams).toEqual({ temperature: 0.5 });
-    expect(back["opencode-2"].models[0].compat).toEqual({ foo: "bar" });
+    expect(back["opencode-2"].models[0].compat).toEqual({ supportsStrictTools: true });
+    expect(back["opencode-2"].models[0].promptCache).toEqual({ short: 300, long: 3600 });
+    expect(back["opencode-2"].models[0].inputLimits).toEqual({ maxRequestBytes: 33554432 });
   });
 
   it("returns empty silently when the cache is missing", () => {
@@ -339,18 +421,65 @@ describe("alias model cache", () => {
       ...tainted.models[0],
       apiKey: "sk-should-never-persist",
       provider: "opencode",
+      headers: { "x-secret": "drop-me" },
+      oauth: { token: "drop-me" },
     };
     writeAliasCache(dir, { "opencode-2": tainted as unknown as ReturnType<typeof cacheEntry> });
     const raw = readFileSync(join(dir, "pi-fallback-alias-models.json"), "utf-8");
     expect(raw).not.toContain("apiKey");
     expect(raw).not.toContain("sk-should-never-persist");
-    const back = readAliasCache(dir);
-    expect("apiKey" in (back["opencode-2"].models[0] as unknown as Record<string, unknown>)).toBe(false);
+    expect(raw).not.toContain('"headers"');
+    expect(raw).not.toContain('"oauth"');
+    const backModel = readAliasCache(dir)["opencode-2"].models[0] as unknown as Record<string, unknown>;
+    expect("apiKey" in backModel).toBe(false);
+    expect("provider" in backModel).toBe(false);
+    expect("headers" in backModel).toBe(false);
+    expect("oauth" in backModel).toBe(false);
+  });
+});
+
+describe("readAuthEntryTypes", () => {
+  it("maps keys to credential types without exposing any credential value", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({
+        anthropic: { type: "oauth", access: "secret-access", refresh: "secret-refresh", expires: 1 },
+        "anthropic-2": { type: "oauth", access: "secret-access-2", refresh: "secret-refresh-2", expires: 2 },
+        opencode: { type: "api_key", key: "secret-key" },
+        broken: { noType: true },
+      }),
+    );
+    // Exact equality is the shape pin; the serialized map must never
+    // carry the credential VALUES (all marked "secret-" above). The type
+    // strings themselves legitimately contain "key"/"access" as substrings.
+    expect(readAuthEntryTypes(dir)).toEqual({ anthropic: "oauth", "anthropic-2": "oauth", opencode: "api_key" });
+    expect(JSON.stringify(readAuthEntryTypes(dir))).not.toContain("secret");
+  });
+
+  it("throws on a missing file (callers translate to warn + skip)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-fallback-authtypes-"));
+    expect(() => readAuthEntryTypes(dir)).toThrow();
+  });
+});
+
+describe("buildPhase1OAuthStub", () => {
+  it("login and refreshToken reject with a session-start error naming the alias", async () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.name).toBe("anthropic (2)");
+    await expect(stub.login({})).rejects.toThrow(/not available in the pre-session registration/);
+    await expect(stub.login({})).rejects.toThrow(/anthropic-2/);
+    await expect(stub.refreshToken({}, new AbortController().signal)).rejects.toThrow(/session start/);
+  });
+
+  it("getApiKey extracts the access token (never stores it)", () => {
+    const stub = buildPhase1OAuthStub("anthropic-2", "anthropic (2)");
+    expect(stub.getApiKey({ access: "token-value" })).toBe("token-value");
   });
 });
 
 describe("registerCachedAliases (Phase 1)", () => {
-  const cached = {
+  const cached: Record<string, AliasCacheEntry> = {
     "opencode-2": {
       base: "opencode",
       account: "2",
@@ -365,6 +494,8 @@ describe("registerCachedAliases (Phase 1)", () => {
           cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
           contextWindow: 100000,
           maxTokens: 8192,
+          promptCache: { short: 300, long: 3600 },
+          inputLimits: { maxRequestBytes: 33554432 },
         },
       ],
     },
@@ -399,7 +530,10 @@ describe("registerCachedAliases (Phase 1)", () => {
     expect(t.registered).toHaveLength(1);
     const config = t.registered[0].config as Record<string, unknown>;
     expect(config.name).toBe("opencode (2)");
-    expect((config.models as unknown[])).toHaveLength(1);
+    const models = config.models as Array<Record<string, unknown>>;
+    expect(models).toHaveLength(1);
+    expect(models[0].promptCache).toEqual({ short: 300, long: 3600 });
+    expect(models[0].inputLimits).toEqual({ maxRequestBytes: 33554432 });
     expect(t.warnings).toEqual([]);
   });
 
@@ -424,6 +558,174 @@ describe("registerCachedAliases (Phase 1)", () => {
     expect(t.registered).toEqual([]);
     expect(t.warnings).toHaveLength(1);
   });
+
+  it("adds the oauth stub to aliases whose stored credential type is oauth", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "oauth" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as {
+      name: string;
+      oauth?: { name: string; login: () => Promise<never>; getApiKey: (c: { access: string }) => string };
+    };
+    expect(config.oauth).toBeDefined();
+    expect(config.oauth!.name).toBe("opencode (2)");
+    expect(config.oauth!.getApiKey({ access: "access-token" })).toBe("access-token");
+    // The stub carries no credential material of its own.
+    expect(JSON.stringify(config)).not.toContain("access-token");
+  });
+
+  it("leaves api_key-typed aliases without an oauth block", () => {
+    const t = deps({ readAuthTypes: () => ({ opencode: "api_key", "opencode-2": "api_key" }) });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2"]);
+    const config = t.registered[0].config as Record<string, unknown>;
+    expect("oauth" in config).toBe(false);
+  });
+
+  it("registers without the stub when readAuthTypes is absent or throws", () => {
+    const absent = deps();
+    expect(registerCachedAliases(absent.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (absent.registered[0].config as Record<string, unknown>)).toBe(false);
+
+    const throwing = deps({
+      readAuthTypes: () => {
+        throw new SyntaxError("bad auth.json");
+      },
+    });
+    expect(registerCachedAliases(throwing.deps)).toEqual(["opencode-2"]);
+    expect("oauth" in (throwing.registered[0].config as Record<string, unknown>)).toBe(false);
+    expect(throwing.warnings).toEqual([]);
+  });
+});
+
+describe("native alias marker (§3c)", () => {
+  it("marks, reports and forgets alias ids per runtime", () => {
+    const runtime = {};
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
+    markNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(true);
+    forgetNativeAlias(runtime, "probe-1");
+    expect(isNativeAlias(runtime, "probe-1")).toBe(false);
+  });
+
+  it("is scoped to the runtime object: another runtime has no natives", () => {
+    const runtimeA = {};
+    const runtimeB = {};
+    markNativeAlias(runtimeA, "probe-scoped");
+    expect(isNativeAlias(runtimeA, "probe-scoped")).toBe(true);
+    expect(isNativeAlias(runtimeB, "probe-scoped")).toBe(false);
+    forgetNativeAlias(runtimeA, "probe-scoped");
+  });
+
+  it("stores the ids ON the runtime under Symbol.for, so a re-evaluated module still sees them", () => {
+    const runtime = {} as Record<symbol, unknown>;
+    markNativeAlias(runtime, "probe-2");
+    const store = runtime[Symbol.for("pi-fallback-provider.native-alias-ids")];
+    expect(store).toBeInstanceOf(Set);
+    expect((store as Set<string>).has("probe-2")).toBe(true);
+    forgetNativeAlias(runtime as object, "probe-2");
+    expect((store as Set<string>).has("probe-2")).toBe(false);
+  });
+});
+
+describe("Phase-1 skip decision (§3c runtime reuse)", () => {
+  // The tracker is globalThis-shared, so each test drives it back to a clean
+  // slate: untrack until no runtime is candidate anymore.
+  function resetTracker() {
+    for (let i = 0; i < 8; i += 1) untrackSessionRuntime("new");
+  }
+
+  it("registers into a fresh runtime after a /new transition, even though runtime A has natives", () => {
+    // The review scenario: natives were registered into runtime A, the user
+    // starts a /new session, pi builds a FRESH runtime B — Phase 1 must NOT
+    // skip, or enabledModels entries for the alias fail to resolve.
+    resetTracker();
+    const runtimeA = {};
+    trackSessionRuntime(runtimeA);
+    markNativeAlias(runtimeA, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("new");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("still skips across a /reload transition, which reuses the runtime", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("reload");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    resetTracker();
+  });
+
+  it("skips while any session is live, even after another session ended without reload", () => {
+    // A child session ending while its parent lives must not clear the
+    // runtime the parent still uses (both share it).
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(true);
+    untrackSessionRuntime("quit");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+
+  it("never skips when nothing was tracked (startup, unreachable internals)", () => {
+    resetTracker();
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+  });
+
+  it("re-registers after the runtime was forgotten entirely", () => {
+    resetTracker();
+    const runtime = {};
+    trackSessionRuntime(runtime);
+    markNativeAlias(runtime, "opencode-2");
+    forgetNativeAlias(runtime, "opencode-2");
+    expect(shouldSkipNativePhase1("opencode-2")).toBe(false);
+    resetTracker();
+  });
+});
+
+describe("registerCachedAliases skips live native clones", () => {
+  const cached: Record<string, AliasCacheEntry> = {
+    "opencode-2": { base: "opencode", account: "2", models: [] },
+    "opencode-3": { base: "opencode", account: "3", models: [] },
+  };
+
+  function deps(overrides: Partial<Phase1Deps> = {}) {
+    const registered: string[] = [];
+    const debugs: string[] = [];
+    return {
+      registered,
+      debugs,
+      deps: {
+        readCache: () => structuredClone(cached),
+        readAuthKeys: () => ["opencode", "opencode-2", "opencode-3"],
+        readSection: () => undefined,
+        register: (aliasId: string) => registered.push(aliasId),
+        warn: () => {},
+        debug: (m: string) => debugs.push(m),
+        ...overrides,
+      } as Phase1Deps,
+    };
+  }
+
+  it("keeps Phase 2's native clone instead of overwriting it with the cached config", () => {
+    // A reused runtime (/reload, in-process child) still holds the native
+    // clone, and registerProvider(id, config) would delete it (taking OAuth
+    // with it).
+    const t = deps({ isNative: (aliasId: string) => aliasId === "opencode-2" });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-3"]);
+    expect(t.registered).toEqual(["opencode-3"]);
+    expect(t.debugs).toEqual([expect.stringContaining("Keeping the live native clone of \"opencode-2\"")]);
+  });
+
+  it("still registers everything when no clone is marked", () => {
+    const t = deps({ isNative: () => false });
+    expect(registerCachedAliases(t.deps)).toEqual(["opencode-2", "opencode-3"]);
+  });
 });
 
 describe("syncAliases (Phase 2)", () => {
@@ -433,11 +735,14 @@ describe("syncAliases (Phase 2)", () => {
       name: "Model A",
       api: "anthropic-messages",
       baseUrl: "https://api.example.com",
+      provider: "opencode",
       reasoning: false,
       input: ["text"],
       cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 100000,
       maxTokens: 8192,
+      promptCache: { short: 300, long: 3600 },
+      inputLimits: { maxRequestBytes: 33554432 },
     },
   ];
 
@@ -470,11 +775,13 @@ describe("syncAliases (Phase 2)", () => {
   it("clones live models per sibling, skips non-numeric suffixes, writes cache", () => {
     const t = deps();
     const result = syncAliases(t.deps);
-    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false });
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
     expect(t.registered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
-    const config = t.registered[0].config as { name: string; models: unknown[] };
+    const config = t.registered[0].config as { name: string; models: Array<Record<string, unknown>> };
     expect(config.name).toBe("opencode (2)");
     expect(config.models).toHaveLength(1);
+    expect(config.models[0].promptCache).toEqual({ short: 300, long: 3600 });
+    expect(config.models[0].inputLimits).toEqual({ maxRequestBytes: 33554432 });
     expect(JSON.stringify(t.registered)).not.toContain("apiKey");
     expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
     expect(t.warnings).toEqual([]);
@@ -523,3 +830,445 @@ describe("syncAliases (Phase 2)", () => {
     expect(t2.warnings).toHaveLength(1);
   });
 });
+
+describe("buildNativeAliasProvider", () => {
+  function liveCatalog(): Array<Model<Api>> {
+    const a = fakeModel("opencode", "model-a");
+    a.name = "Model A";
+    const b = fakeModel("opencode", "model-b");
+    b.name = "Model B";
+    return [a, b];
+  }
+
+  it("clones the id and names the provider after the base's DISPLAY name (#39)", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
+    expect(clone.id).toBe("opencode-2");
+    expect(clone.name).toBe("opencode display (2)");
+  });
+
+  it("falls back to the base id when the base has no display name", () => {
+    const base = { ...fakeNativeProvider("opencode", liveCatalog()), name: "" } as unknown as Provider;
+    expect(buildNativeAliasProvider(base, "opencode-2").name).toBe("opencode (2)");
+  });
+
+  it("narrows the clone's auth to the slot's stored credential type (#39)", () => {
+    const base = withBothMethods(fakeNativeProvider("anthropic", liveCatalog()));
+    const keyClone = buildNativeAliasProvider(base, "anthropic-1-api", { authType: "api_key" });
+    expect(Object.keys(keyClone.auth)).toEqual(["apiKey"]);
+    expect(keyClone.auth.apiKey).toBe(base.auth.apiKey);
+    const oauthClone = buildNativeAliasProvider(base, "anthropic-2", { authType: "oauth" });
+    expect(Object.keys(oauthClone.auth)).toEqual(["oauth"]);
+    expect(oauthClone.auth.oauth).toBe(base.auth.oauth);
+    // The base itself is never mutated.
+    expect(Object.keys(base.auth).sort()).toEqual(["apiKey", "oauth"]);
+  });
+
+  it("uses the label override in the provider name only", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2", {
+      label: "work",
+    });
+    expect(clone.name).toBe("opencode display (work)");
+    expect(clone.getModels()[0].name).toBe("Model A");
+  });
+
+  it("re-tags models to the alias id and keeps the base model names unchanged (#40)", () => {
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2-work");
+    const models = clone.getModels();
+    expect(models.map((m) => m.id)).toEqual(["model-a", "model-b"]);
+    expect(models.map((m) => m.provider)).toEqual(["opencode-2-work", "opencode-2-work"]);
+    expect(models.map((m) => m.name)).toEqual(["Model A", "Model B"]);
+  });
+
+  it("shares the base auth object by identity (OAuth-capable, never copied)", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    const clone = buildNativeAliasProvider(base, "opencode-2");
+    expect(clone.auth).toBe(base.auth);
+  });
+
+  it("drops refreshModels/refreshModelsAuth from the clone without touching the base", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    const clone = buildNativeAliasProvider(base, "opencode-2");
+    expect("refreshModels" in clone).toBe(false);
+    expect("refreshModelsAuth" in clone).toBe(false);
+    expect("refreshModels" in base).toBe(true);
+    expect("refreshModelsAuth" in base).toBe(true);
+  });
+
+  it("does not mutate the base provider or its catalog models", () => {
+    const base = fakeNativeProvider("opencode", liveCatalog());
+    buildNativeAliasProvider(base, "opencode-2");
+    expect(base.id).toBe("opencode");
+    expect(base.name).toBe("opencode display");
+    expect(base.getModels().map((m) => m.provider)).toEqual(["opencode", "opencode"]);
+    expect(base.getModels().map((m) => m.name)).toEqual(["Model A", "Model B"]);
+  });
+
+  it("reflects later base catalog changes (live-following, not a snapshot)", () => {
+    const catalog = liveCatalog();
+    const clone = buildNativeAliasProvider(fakeNativeProvider("opencode", catalog), "opencode-2");
+    expect(clone.getModels()).toHaveLength(2);
+    const c = fakeModel("opencode", "model-c");
+    c.name = "Model C";
+    catalog.push(c);
+    const models = clone.getModels();
+    expect(models).toHaveLength(3);
+    expect(models[2].provider).toBe("opencode-2");
+    expect(models[2].name).toBe("Model C");
+  });
+
+  it("re-tags getAllModels when the base has it, omits it otherwise", () => {
+    const withAll = buildNativeAliasProvider(
+      fakeNativeProvider("opencode", liveCatalog(), { getAllModels: true }),
+      "opencode-2",
+    );
+    const all = withAll.getAllModels?.() ?? [];
+    expect(all.map((m) => m.provider)).toEqual(["opencode-2", "opencode-2"]);
+    expect(all.map((m) => m.name)).toEqual(["Model A", "Model B"]);
+
+    const without = buildNativeAliasProvider(fakeNativeProvider("opencode", liveCatalog()), "opencode-2");
+    expect("getAllModels" in without).toBe(false);
+  });
+});
+
+describe("syncAliases native path", () => {
+  function liveCatalog(): Array<Model<Api>> {
+    const a = fakeModel("opencode", "model-a");
+    a.name = "Model A";
+    return [a];
+  }
+
+  function nativeDeps(overrides: Partial<SyncAliasesDeps> = {}) {
+    const legacyRegistered: Array<{ aliasId: string; config: unknown }> = [];
+    const nativeRegistered: Array<ReturnType<typeof buildNativeAliasProvider>> = [];
+    const warnings: string[] = [];
+    let written: Record<string, AliasCacheEntry> | undefined;
+    const baseProvider = fakeNativeProvider("opencode", liveCatalog());
+    return {
+      legacyRegistered,
+      nativeRegistered,
+      warnings,
+      baseProvider,
+      get written() {
+        return written;
+      },
+      deps: {
+        readAuthKeys: () => ["opencode", "opencode-2", "opencode-2-work"],
+        getBaseModels: (base: string) => (base === "opencode" ? structuredClone(liveCatalog()) : []),
+        getBaseProvider: (base: string) => (base === "opencode" ? baseProvider : undefined),
+        readSection: () => undefined,
+        register: (aliasId: string, config: unknown) => {
+          legacyRegistered.push({ aliasId, config });
+        },
+        registerNative: (provider) => {
+          nativeRegistered.push(provider);
+        },
+        writeCache: (aliases: Record<string, AliasCacheEntry>) => {
+          written = aliases;
+        },
+        warn: (m: string) => warnings.push(m),
+        ...overrides,
+      } as SyncAliasesDeps,
+    };
+  }
+
+  it("registers native clones (auth identity, retagged+renamed) instead of legacy configs", () => {
+    const t = nativeDeps();
+    const result = syncAliases(t.deps);
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
+    const provider = t.nativeRegistered[0];
+    expect(provider.name).toBe("opencode display (2)");
+    // No credential types read → the base auth is kept unchanged.
+    expect(provider.auth).toBe(t.baseProvider.auth);
+    expect("refreshModels" in provider).toBe(false);
+    expect(provider.getModels()[0].provider).toBe("opencode-2");
+    expect(provider.getModels()[0].name).toBe("Model A");
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("writes the cache with the alias's models under their original names (#40)", () => {
+    const t = nativeDeps();
+    syncAliases(t.deps);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+    const entry = (t.written ?? {})["opencode-2"];
+    expect(entry.base).toBe("opencode");
+    expect(entry.account).toBe("2");
+    expect(entry.models).toHaveLength(1);
+    expect(entry.models[0].id).toBe("model-a");
+    expect(entry.models[0].name).toBe("Model A");
+  });
+
+  it("keeps the legacy path when the base provider does not resolve", () => {
+    const t = nativeDeps({ getBaseProvider: () => undefined });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    // Legacy registrations and cache entries keep the base model names.
+    const config = t.legacyRegistered[0].config as { models: Array<{ name: string }> };
+    expect(config.models[0].name).toBe("Model A");
+    expect((t.written ?? {})["opencode-2"].models[0].name).toBe("Model A");
+  });
+
+  it("falls back to legacy with a warn when getBaseProvider throws (sync not aborted)", () => {
+    const t = nativeDeps({
+      getBaseProvider: () => {
+        throw new Error("registry boom");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.warnings).toHaveLength(1);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+  });
+
+  it("keeps the legacy path when registerNative is absent (older pi)", () => {
+    const t = nativeDeps();
+    delete t.deps.registerNative;
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.nativeRegistered).toEqual([]);
+    expect(t.legacyRegistered.map((r) => r.aliasId)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2", "opencode-2-work"]);
+  });
+
+  it("registers a native clone even when the base catalog is still empty", () => {
+    // A dynamic provider (copilot, radius) has no models before its first
+    // fetch. Skipping it left the Phase-1 stub live, and that stub can only
+    // reject token refresh -- so the native clone must be registered anyway.
+    const baseProvider = fakeNativeProvider("radius", []);
+    const t = nativeDeps({
+      getBaseProvider: () => baseProvider,
+      getBaseModels: () => [],
+    });
+    let baseModelsAsked = false;
+    const deps = { ...t.deps, getBaseModels: () => ((baseModelsAsked = true), []) } as SyncAliasesDeps;
+    const result = syncAliases(deps);
+    expect(result).toEqual({ registered: ["opencode-2", "opencode-2-work"], skipped: [], aborted: false, cacheWriteFailed: false });
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.nativeRegistered.map((p) => p.id)).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(baseModelsAsked).toBe(false);
+    // The cache follows the base later, because getModels closes over it.
+    expect(t.written?.["opencode-2"].models).toEqual([]);
+    expect(t.warnings).toEqual([]);
+  });
+
+  it("drops the Phase-1 registration when the legacy path has no base catalog", () => {
+    const unregistered: string[] = [];
+    const t = nativeDeps({
+      getBaseProvider: () => undefined,
+      getBaseModels: () => [],
+      unregister: (aliasId) => unregistered.push(aliasId),
+    });
+    const result = syncAliases(t.deps);
+    expect(result).toEqual({ registered: [], skipped: ["opencode-2", "opencode-2-work"], aborted: false, cacheWriteFailed: false });
+    expect(unregistered).toEqual(["opencode-2", "opencode-2-work"]);
+    expect(t.legacyRegistered).toEqual([]);
+    expect(t.warnings).toHaveLength(1);
+  });
+
+  it("a failing native registration does not stop the other aliases", () => {
+    const seen: string[] = [];
+    const t = nativeDeps({
+      registerNative: (provider) => {
+        if (provider.id === "opencode-2") throw new Error("validation boom");
+        seen.push(provider.id);
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2-work"]);
+    expect(result.skipped).toEqual(["opencode-2"]);
+    expect(seen).toEqual(["opencode-2-work"]);
+    expect(Object.keys(t.written ?? {})).toEqual(["opencode-2-work"]);
+    expect(t.warnings).toHaveLength(1);
+  });
+});
+
+describe("syncAliases stale alias pruning", () => {
+  function cleanup(overrides: Partial<SyncAliasesDeps> = {}) {
+    const unregistered: string[] = [];
+    const warnings: string[] = [];
+    let written: Record<string, AliasCacheEntry> | undefined;
+    const deps = {
+      readAuthKeys: () => ["opencode", "opencode-2"],
+      getBaseModels: () => [fakeModel("opencode", "model-a")],
+      readSection: () => undefined,
+      register: () => {},
+      unregister: (aliasId: string) => unregistered.push(aliasId),
+      readPreviousAliasIds: () => ["opencode-2", "opencode-3", "opencode-4-work"],
+      writeCache: (aliases: Record<string, AliasCacheEntry>) => {
+        written = aliases;
+      },
+      warn: (m: string) => warnings.push(m),
+      ...overrides,
+    } as SyncAliasesDeps;
+    return {
+      unregistered,
+      warnings,
+      get written() {
+        return written;
+      },
+      deps,
+    };
+  }
+
+  it("unregisters ids cached before that have no auth.json slot now", () => {
+    const t = cleanup();
+    syncAliases(t.deps);
+    expect(t.unregistered).toEqual(["opencode-3", "opencode-4-work"]);
+    expect(Object.keys(t.written ?? {}).sort()).toEqual(["opencode-2"]);
+  });
+
+  it("never prunes an id still in auth.json, even when its registration failed", () => {
+    const t = cleanup({
+      register: () => {
+        throw new Error("registration boom");
+      },
+      readPreviousAliasIds: () => ["opencode-2"],
+    });
+    const result = syncAliases(t.deps);
+    expect(result.skipped).toEqual(["opencode-2"]);
+    // Pruning is for slots deleted from auth.json only: a registration that
+    // failed now may succeed on the next session_start.
+    expect(t.unregistered).toEqual([]);
+  });
+
+  it("keeps syncing when unregistering a stale id throws", () => {
+    const t = cleanup({
+      unregister: () => {
+        throw new Error("runner gone");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.aborted).toBe(false);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.warnings).toHaveLength(2);
+    for (const warning of t.warnings) {
+      expect(warning).toContain("Could not unregister stale alias");
+    }
+  });
+
+  it("ignores an unreadable previous cache", () => {
+    const t = cleanup({
+      readPreviousAliasIds: () => {
+        throw new Error("ENOENT");
+      },
+    });
+    const result = syncAliases(t.deps);
+    expect(result.registered).toEqual(["opencode-2"]);
+    expect(t.unregistered).toEqual([]);
+  });
+});
+
+describe("type derivation from pi's Model<Api>", () => {
+  // These `@ts-expect-error` directives are the pin: if CloneSourceModel or
+  // AliasModelDef ever revert to a hand-written mirror with an index
+  // signature, the illegal assignments below become legal, the directives go
+  // unused, and `pnpm check` fails. The runtime assertions are deliberately
+  // trivial — the compile-time checks are the test.
+  it("pins the derived types: pi-typed fields are checked, provider/headers omitted", () => {
+    const base = fauxCatalog();
+    // @ts-expect-error `inputLimits` is pi's ModelInputLimits, not an arbitrary record
+    base[0].inputLimits = { nope: true };
+    // @ts-expect-error `thinkingLevelMap` values are string | null
+    base[0].thinkingLevelMap = { high: { nested: true } };
+    // @ts-expect-error cost tiers need inputTokensAbove plus the four rates
+    base[0].cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, tiers: [{ ghi: 1 }] };
+    // @ts-expect-error `compat` is pi's closed compat union
+    base[0].compat = { foo: "bar" };
+    // @ts-expect-error `provider` is omitted from AliasModelDef (pi's composer sets it)
+    const alias: AliasModelDef = { ...base[0], provider: "opencode" };
+    // @ts-expect-error `input` is pi's ModelInputModality[], not an arbitrary string[]
+    const invalidInput: AliasModelDef = { ...base[0], input: ["video", "smell"] };
+    const { provider: _provider, headers: _headers, ...withoutProvider } = base[0];
+    // @ts-expect-error CloneSourceModel keeps pi's required `provider`
+    const missingProvider: CloneSourceModel = withoutProvider;
+    // @ts-expect-error `headers` is omitted from AliasModelDef alongside `provider`
+    const withHeaders: AliasModelDef = { ...base[0], headers: { "x-a": "1" } };
+    expect(alias).toBeDefined();
+    expect(invalidInput).toBeDefined();
+    expect(missingProvider).toBeDefined();
+    expect(withHeaders).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #39: one login method per alias clone
+// ---------------------------------------------------------------------------
+
+function withBothMethods(base: Provider): Provider {
+  return {
+    ...base,
+    auth: {
+      apiKey: base.auth.apiKey,
+      oauth: { name: "fake subscription" } as unknown as NonNullable<Provider["auth"]["oauth"]>,
+    },
+  } as Provider;
+}
+
+describe("aliasAuthFor", () => {
+  const base = withBothMethods(fakeNativeProvider("anthropic", [fakeModel("anthropic", "m")]));
+
+  it("keeps only the API-key method for an api_key slot, by identity", () => {
+    const auth = aliasAuthFor(base.auth, "api_key");
+    expect(auth).toEqual({ apiKey: base.auth.apiKey });
+    expect(auth.apiKey).toBe(base.auth.apiKey);
+  });
+
+  it("keeps only the OAuth method for an oauth slot, by identity", () => {
+    const auth = aliasAuthFor(base.auth, "oauth");
+    expect(auth).toEqual({ oauth: base.auth.oauth });
+    expect(auth.oauth).toBe(base.auth.oauth);
+  });
+
+  it("keeps the base auth unchanged for an unknown or missing type", () => {
+    expect(aliasAuthFor(base.auth, undefined)).toBe(base.auth);
+    expect(aliasAuthFor(base.auth, "something-new")).toBe(base.auth);
+  });
+
+  it("never narrows to a method the base does not offer (no empty auth)", () => {
+    const keyOnly = fakeNativeProvider("mistral", [fakeModel("mistral", "m")]);
+    expect(aliasAuthFor(keyOnly.auth, "oauth")).toBe(keyOnly.auth);
+  });
+});
+
+describe("syncAliases narrows native clones by stored credential type (#39)", () => {
+  function run(readAuthTypes: SyncAliasesDeps["readAuthTypes"]) {
+    const base = withBothMethods(fakeNativeProvider("anthropic", [fakeModel("anthropic", "m")]));
+    const nativeRegistered: Provider[] = [];
+    const deps: SyncAliasesDeps = {
+      readAuthKeys: () => ["anthropic", "anthropic-1-api", "anthropic-2"],
+      readAuthTypes,
+      getBaseModels: () => [],
+      readSection: () => undefined,
+      register: () => {
+        throw new Error("legacy path must not run");
+      },
+      getBaseProvider: (id) => (id === "anthropic" ? base : undefined),
+      registerNative: (provider) => {
+        nativeRegistered.push(provider);
+      },
+      writeCache: () => {},
+    };
+    syncAliases(deps);
+    return { base, byId: new Map(nativeRegistered.map((p) => [p.id, p])) };
+  }
+
+  it("lists an API-key account only under API keys and a subscription only under accounts", () => {
+    const { base, byId } = run(() => ({ anthropic: "oauth", "anthropic-1-api": "api_key", "anthropic-2": "oauth" }));
+    expect(byId.get("anthropic-1-api")!.auth).toEqual({ apiKey: base.auth.apiKey });
+    expect(byId.get("anthropic-2")!.auth).toEqual({ oauth: base.auth.oauth });
+  });
+
+  it("keeps the base auth when the credential types cannot be read", () => {
+    const { base, byId } = run(() => {
+      throw new Error("EACCES");
+    });
+    expect(byId.get("anthropic-1-api")!.auth).toBe(base.auth);
+    expect(byId.get("anthropic-2")!.auth).toBe(base.auth);
+  });
+});
+

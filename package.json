@@ -1,8 +1,17 @@
 {
   "name": "@cad0p/pi-fallback-provider",
   "version": "0.2.0",
-  "description": "Automatic model cycling when the pi agent gets stuck on errors",
+  "description": "When a model or an account is used up, your chat goes on with the next one: the next model of your list in the pi CLI, the next account of the same provider in Pi Roam.",
   "main": "index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./accounts": "./accounts.ts",
+    "./classify": "./classify.ts",
+    "./durable": "./durable/index.ts",
+    "./policy": "./policy.ts",
+    "./providers": "./shared/providers.ts",
+    "./package.json": "./package.json"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/cad0p/pi-fallback-provider"
@@ -13,9 +22,13 @@
   "pi": {
     "extensions": ["./index.ts"]
   },
+  "chord": {
+    "plugins": ["roam/plain"]
+  },
   "keywords": [
     "pi-extension",
     "pi-package",
+    "pi-roam-plugin",
     "pi",
     "model-failover",
     "model-cycling",
@@ -24,9 +37,15 @@
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "pack:pc": "bash scripts/pack-pc.sh",
+    "prepack": "node scripts/stamp-roam.mjs"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.3.0",
+    "@earendil-works/pi-coding-agent": "1.3.0",
+    "@earendil-works/pi-durable": "1.11.0",
+    "@earendil-works/pi-tui": "1.3.0",
     "@types/node": "22.19.0",
     "typescript": "5.9.3",
     "vitest": "4.1.9"
