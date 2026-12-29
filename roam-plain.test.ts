@@ -246,9 +246,12 @@ describe("a chat in a Pi Roam from npm", () => {
     pi.rests = [];
     pi.refuse = true;
     await expect(resting.mark!(b, { until: NOW + HOUR, why: "limit" }, NOW)).rejects.toThrow("refused");
-    pi.now = NOW + HOUR / 2;
-    expect(Object.keys(resting.load())).toEqual([b]);
-    pi.now = NOW + HOUR;
+    // Also over an older rest of it that is past and not yet dropped, and for some minutes only.
+    pi.rests = [{ account: B, until: NOW - 1, why: "limit" }];
+    pi.now = NOW + 60_000;
+    expect((await resting.load())[b]).toEqual({ until: NOW + HOUR, why: "limit" });
+    pi.rests = [];
+    pi.now = NOW + 5 * 60_000;
     expect(resting.load()).toEqual({});
   });
 

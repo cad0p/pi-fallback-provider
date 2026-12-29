@@ -42,6 +42,9 @@ const MODELS_MS = 2_000;
 /** How long a rest this session wrote counts before the server's own list has to show it. */
 const WRITTEN_MS = 5_000;
 
+/** How long a rest the server didn't confirm counts here: it may have it all the same, and a person may end it there. */
+const REFUSED_MS = 5 * 60_000;
+
 export function plainSource(host: PlainHost, now: () => number = Date.now): Pick<AccountsHost, "accounts" | "resting"> {
   /** Waits for `thing` once, and no longer than GIVEN_MS. */
   const waitFor = (thing: Promise<unknown>) => {
@@ -89,7 +92,7 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
   };
 
   // What this session wrote and the server's list may not show yet. `entry` undefined is a rest it ended, the one until
-  // `ended`: a later one is another chat's. `refused`: the server didn't take the rest, so only this session keeps it.
+  // `ended`: a later one is another chat's. `refused`: the server didn't confirm the rest.
   type Written = { readonly at: number; readonly entry: RestingEntry | undefined; readonly ended: number; refused: boolean };
   const written = new Map<string, Written>();
   const untilOf = (stored: RestingStored | undefined): number => (typeof stored === "number" ? stored : (stored?.until ?? 0));
@@ -128,9 +131,10 @@ export function plainSource(host: PlainHost, now: () => number = Date.now): Pick
           if (id !== undefined) resting[id] = entry;
         }
         for (const [account, { at, entry, ended, refused }] of written) {
-          if (now() >= (refused ? untilOf(entry) : at + WRITTEN_MS)) written.delete(account);
-          else if (entry !== undefined) resting[account] ??= entry;
-          else if (untilOf(resting[account]) <= ended) delete resting[account];
+          if (now() >= at + (refused ? REFUSED_MS : WRITTEN_MS)) written.delete(account);
+          else if (entry !== undefined) {
+            if (untilOf(entry) > untilOf(resting[account])) resting[account] = entry;
+          } else if (untilOf(resting[account]) <= ended) delete resting[account];
         }
         return resting;
       },
