@@ -1094,6 +1094,95 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     }
   });
 
+  /** A request that began `ago` before now and failed now, as pi-durable tells of it: the message's time is its start. */
+  async function failAfter(host: FakeHost, conv: FakeConversation, ext: ReturnType<typeof createAccountsExtension>, ago: number, provider: string, error: string, taskId: string) {
+    const signal = conv.failRun(provider, error, taskId);
+    const message = conv.entriesList.at(-1)!.model![0] as { timestamp?: number };
+    message.timestamp = NOW - ago;
+    const { afterResponse } = ext.hooks![0].handlers as { afterResponse(message: unknown, api: unknown): Promise<void> };
+    await afterResponse(message, { conversationId: "c1" });
+    return signal;
+  }
+
+  it("a rest runs from the end of a long request, not from its start", async () => {
+    for (const list of [undefined, { order: ["anthropic/" + MODEL_ID, "anthropic-2/" + MODEL_ID], own: true }]) {
+      const { host, conv, ext } = setup(undefined, list);
+      await fire(host, ext, await failAfter(host, conv, ext, 4 * 60_000, "anthropic", "Your credit balance is too low to access the API.", "t1"));
+      expect(restAt(host, "anthropic")).toBe(NOW + 300_000);
+      expect(conv.continues).toHaveLength(1);
+    }
+  });
+
+  it("a bare 429 after a long request still rests its account in this process", async () => {
+    const { host, conv, ext } = setup();
+    await fire(host, ext, await failAfter(host, conv, ext, 4 * 60_000, "anthropic", "429 Too Many Requests", "t1"));
+    await fire(host, ext, await failAfter(host, conv, ext, 4 * 60_000, "anthropic-2", "429 Too Many Requests", "t2"));
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+    expect(host.restingStore).toEqual({});
+  });
+
+  it("goes on after a request that ran longer than an old failure is old", async () => {
+    const { host, conv, ext } = setup();
+    const place = conv.continue.bind(conv);
+    conv.continue = async () => {
+      throw new Error("closing");
+    };
+    await fire(host, ext, await failAfter(host, conv, ext, 30 * 60_000, "anthropic", "quota exceeded", "t1"));
+    expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2"]);
+    conv.continue = place;
+    await recover(host, ["c1"]);
+    expect(conv.continues).toEqual([{ requestId: "fallback-continue:t1", status: "placed" }]);
+  });
+
+  it.each([
+    { was: "days ago", at: NOW - 6 * 86_400_000 },
+    { was: "eleven minutes ago", at: NOW - 11 * 60_000 },
+    { was: "at an unknown time", at: undefined },
+    { was: "hours later than now, on a clock that went back", at: NOW + 3 * 3_600_000 },
+  ])("an old failure moves nothing, continues nothing and says nothing: failed $was", async ({ at }) => {
+    const other = { base: "mistral", order: ["mistral"], auto: true, accounts: [{ id: "mistral" }] };
+    for (const error of ["Your credit balance is too low to access the API.", "400 Bad Request: bad tools", "fetch failed"])
+      for (const list of [undefined, { order: ["mistral/other"], auto: true }, { order: ["anthropic-2/" + MODEL_ID], own: true }])
+        for (const auto of [true, false]) {
+          const { host, conv, ext } = setup(undefined, list);
+          host.groups = [{ ...host.groups[0], auto }, other];
+          const signal = conv.failRun("anthropic", error, "t1");
+          const message = conv.entriesList.at(-1)!.model![0] as { timestamp?: number };
+          if (at === undefined) delete message.timestamp;
+          else message.timestamp = at;
+          await host.emitRunEnd(signal);
+          await fire(host, ext, signal);
+          await recover(host, ["c1"]);
+          expect([conv.configured, conv.continues, conv.lines]).toEqual([[], [], []]);
+        }
+  });
+
+  it("an old failure still rests its account until the time its provider named, counted from the failure", async () => {
+    const { host, conv, ext } = setup();
+    const signal = conv.failRun("anthropic", "usage limit reached, resets in 5h", "t1");
+    (conv.entriesList.at(-1)!.model![0] as { timestamp?: number }).timestamp = NOW - 3_600_000;
+    await fire(host, ext, signal);
+    expect(restAt(host, "anthropic")).toBe(NOW + 4 * 3_600_000);
+    expect(conv.configured).toEqual([]);
+  });
+
+  it("the line names the reset as counted from the failure", async () => {
+    const other = { base: "mistral", order: ["mistral"], auto: true, accounts: [{ id: "mistral" }] };
+    const clock = new Date(NOW + 5 * 3_600_000 - 540_000).toISOString().slice(11, 16);
+    for (const [groups, list] of [
+      [undefined, undefined],
+      [undefined, { order: ["anthropic-2/" + MODEL_ID], own: true }],
+      [[{ base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] }, other], { order: ["mistral/other"], auto: true }],
+      [[{ base: "anthropic", order: ["anthropic"], auto: false, accounts: [{ id: "anthropic" }] }], undefined],
+    ] as Array<[AccountGroup[] | undefined, { order: string[] } | undefined]>) {
+      const { host, conv, ext } = setup(groups, list);
+      const signal = conv.failRun("anthropic", "usage limit reached, resets in 5h", "t1");
+      (conv.entriesList.at(-1)!.model![0] as { timestamp?: number }).timestamp = NOW - 540_000;
+      await fire(host, ext, signal);
+      expect(conv.lines[0]?.text).toContain(`resets ${clock}`);
+    }
+  });
+
   it("does not place a late continue over the person's own pick", async () => {
     const { host, conv, ext } = setup();
     const place = conv.continue.bind(conv);
