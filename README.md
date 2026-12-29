@@ -585,8 +585,8 @@ switch; `text`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
 model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
 the account it landed on; `text`, `base`, `accounts`, `taskId`, `detail` for
 the all-resting stop; `text`, `from`, `base`, `why`, `detail`,
-`taskId` when automatic switching is off; `text`, `account`, `model` for a new
-chat's start outside the list). The host writes the
+`taskId` when automatic switching is off; `text`, `model` and, where the
+host knows it, `account` for a new chat's start outside the list). The host writes the
 line as a passive entry (no model messages) and never calls a relay: the relay
 only stores and serves accounts; the harness switches.
 
