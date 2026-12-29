@@ -1157,12 +1157,13 @@ describe("durable model fallback (the person's ordered model scope)", () => {
         }
   });
 
-  it("an old failure still rests its account until the time its provider named, counted from the failure", async () => {
+  // The account may have answered since, in another chat, and an answer ends its rest.
+  it("an old failure rests nothing, though the reset its provider named is still ahead", async () => {
     const { host, conv, ext } = setup();
     const signal = conv.failRun("anthropic", "usage limit reached, resets in 5h", "t1");
     (conv.entriesList.at(-1)!.model![0] as { timestamp?: number }).timestamp = NOW - 3_600_000;
     await fire(host, ext, signal);
-    expect(restAt(host, "anthropic")).toBe(NOW + 4 * 3_600_000);
+    expect(host.restingStore).toEqual({});
     expect(conv.configured).toEqual([]);
   });
 
