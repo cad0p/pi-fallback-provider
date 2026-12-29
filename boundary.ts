@@ -72,7 +72,6 @@ export {
   OFFLINE_MESSAGE,
   OFFLINE_STATUS,
   OFFLINE_WAIT_MS,
-  restingMessage,
   transportHost,
 } from "./failure-step";
 export type { BareRests, TransportMemory } from "./failure-step";

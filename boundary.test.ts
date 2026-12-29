@@ -2059,6 +2059,24 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(await createBoundaryHandler(deps)(event(), ctx)).toBeUndefined();
     expect(said(ctx)).toBe(sentence);
   });
+
+  it("guesses no reason for a rest an older version wrote without one", async () => {
+    const clock = Date.UTC(2020, 0, 1);
+    const d = dir();
+    writeRest(d, "b-2", Date.UTC(2020, 2, 1), () => {}, clock);
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => clock });
+    const ctx = makeContext({
+      model: { provider: "b", id: "m" },
+      branch: [errored("400: Invalid request: bad parameter", "b")],
+      scopedModels: scoped(["b/m", "b-2/m"]),
+      available: ["b/m", "b-2/m"],
+    });
+
+    expect(await createBoundaryHandler(deps)(event(), ctx)).toBeUndefined();
+    expect(said(ctx)).toBe(
+      "No model in your list could answer. b failed (400: Invalid request: bad parameter); b-2 is resting, and this piercloud did not record why.",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
