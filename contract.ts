@@ -1,7 +1,7 @@
 // What a chat says while its model keeps failing: the CLI's footer line ("⚠ error — next: <model> if retries fail"),
 // which a page reads from the session's worker. Pi Roam only; no other host loads this file.
-import { arr, method, obj, Session, SessionId, type Static, str } from "@earendil-works/p4/v1";
-import { ConversationKey } from "@earendil-works/p4/v1/harness";
+import { arr, method, obj, Session, SessionId, type Static, str } from "@earendil-works/pi-roam/v1";
+import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 
 const RetryLine = obj({ conversation: str(), text: str() });
