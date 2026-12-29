@@ -272,9 +272,9 @@ export type ChatLineData =
       readonly taskId: string;
     }
   | {
-      /** A new chat's start outside the list: the account and the model it begins with. */
+      /** A new chat's start outside the list: the model it begins with, and its account where the host knows that. */
       readonly text: string;
-      readonly account: string;
+      readonly account?: string;
       readonly model: string;
     };
 
@@ -367,7 +367,8 @@ export type AccountsHost = {
   };
   /** The ordered model scope of one conversation (see {@link ModelScopeLike}): a
    * helper's own when its agent file has one, else the person's. Read at each
-   * call, so a change needs no restart. Absent is no model fallback.
+   * call, so a change needs no restart. Absent is no model fallback; one that
+   * throws can't say which models are allowed, and the chat goes on with none.
    *
    * Named modelScope, not models: a durable host already has a `models` of its
    * own (pc-agentd's classifier catalog), and one object cannot be two things. */
@@ -1566,21 +1567,25 @@ async function sayOutsideList(host: AccountsHost, state: CoreState, conversation
   const chat = String(conversationId);
   if (state.begun.has(chat)) return;
   state.begun.add(chat);
-  const list = await host.modelScope?.(conversationId);
-  if (list?.unusable === undefined) return;
   const conversation = await host.conversation?.(conversationId);
   if (!conversation) return;
+  // Asked first: this request's own failure must not count as an earlier answer. From the chat's start, where a fork has
+  // its answers too.
+  const { items } = await conversation.entries({ order: "ascending" }, 50);
+  if (items.some((entry) => assistantMessageOf(entry) !== undefined)) return;
+  const list = await host.modelScope?.(conversationId);
+  if (list?.unusable === undefined) return;
   const model = await conversation.model();
-  const account = (await currentAccount(host, conversation))?.account ?? model?.provider;
-  if (model === undefined || account === undefined) return;
-  const page = await conversation.entries({ order: "descending" }, 50);
-  if (page.items.some((entry) => assistantMessageOf(entry) !== undefined)) return;
-  const text = `None of your scoped models can be used now, so this chat begins with ${labelOf(host, account)} (${model.modelId}).`;
+  if (model === undefined) return;
+  // A host with names of its own that has none for this model: its id for it would tell a person nothing.
+  const account = typeof host.accounts?.accountOf === "function" ? (await currentAccount(host, conversation))?.account : model.provider;
+  const start = account === undefined ? model.modelId : `${labelOf(host, account)} (${model.modelId})`;
+  const text = `None of your scoped models can be used now, so this chat begins with ${start}.`;
   await conversation.line({
     kind: OUTSIDE_LIST_LINE_KIND,
     requestId: `fallback-outside-list:${chat}`,
     text,
-    data: { text, account, model: model.modelId },
+    data: { text, model: model.modelId, ...(account === undefined ? {} : { account }) },
   });
 }
 
@@ -1731,7 +1736,21 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
     const list = await host.modelScope?.(conversationId);
     if (list?.own === true) own = list;
   } catch (error) {
+    // Nobody can say which accounts the list allows, so the chat goes to none of them.
     log(host, `fallback-accounts: the model scope is unreadable: ${errorTextOf(error)}`);
+    state.handled.add(key);
+    const text = "No model to go on with: the list of models can't be read now.";
+    try {
+      await conversation.line({
+        kind: EXHAUSTED_LINE_KIND,
+        requestId: `fallback-own:${taskId}`,
+        text,
+        data: { text, base: group.base, account: from, taskId, detail },
+      });
+    } catch (failure) {
+      log(host, `fallback-accounts: line failed: ${errorTextOf(failure)}`);
+    }
+    return;
   }
   if (own !== undefined) {
     state.handled.add(key);

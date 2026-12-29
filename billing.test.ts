@@ -96,7 +96,7 @@ describe("the durable half's beforeProviderRequest", () => {
         modelScope: () => ({ order: unusable === undefined ? ["mistral/m"] : [], auto: true, own: true, once: true, unusable }),
         conversation: () => ({
           model: async () => ({ provider: "thing", modelId: "claude-opus-5-6" }),
-          entries: async () => ({ items: entries }),
+          entries: async ({ order }: { order: string }, limit: number) => ({ items: (order === "ascending" ? [...entries].reverse() : entries).slice(0, limit) }),
           line: async (line: { text: string }) => void lines.push(line.text),
         }),
       } as unknown as AccountsHost;
@@ -109,7 +109,26 @@ describe("the durable half's beforeProviderRequest", () => {
 
     expect(await begin(["mistral*/m"], asked)).toEqual(["None of your scoped models can be used now, so this chat begins with Claude 3 (claude-opus-5-6)."]);
     expect(await begin(undefined, asked)).toEqual([]);
-    expect(await begin(["mistral*/m"], [{ id: "2", kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop" }] }, ...asked])).toEqual([]);
+    const answered = [{ id: "2", kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop" }] }, ...asked];
+    expect(await begin(["mistral*/m"], answered)).toEqual([]);
+    const notes = Array.from({ length: 60 }, (_, note) => ({ id: `n${note}`, kind: "note" }));
+    expect(await begin(["mistral*/m"], [...notes, ...answered])).toEqual([]);
+  });
+
+  it("names only the model when the host has no name for the account", async () => {
+    const lines: string[] = [];
+    const host = {
+      accounts: { groups: () => [], accountOf: () => undefined },
+      modelScope: () => ({ order: [], auto: true, own: true, once: true, unusable: ["mistral*/m"] }),
+      conversation: () => ({
+        model: async () => ({ provider: "0190-thing", modelId: "claude-opus-5-6" }),
+        entries: async () => ({ items: [] }),
+        line: async (line: { text: string }) => void lines.push(line.text),
+      }),
+    } as unknown as AccountsHost;
+    await ask(host, "0190-thing");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(lines).toEqual(["None of your scoped models can be used now, so this chat begins with claude-opus-5-6."]);
   });
 
   it("sends the request as it was when the host cannot say, and logs why", async () => {

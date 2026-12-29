@@ -24,6 +24,8 @@ type Play = {
   once?: boolean;
   /** What the person wrote, when nothing of it can be used. */
   unusable?: readonly string[];
+  /** The list is there and can't be read. */
+  unreadable?: boolean;
   lacks?: readonly string[];
   unservable?: readonly string[];
   max?: number;
@@ -35,7 +37,7 @@ type Play = {
 };
 
 /** One agent on opencode-go/deepseek-v4.1-flash with a list of its own; every run ends as `answers` says for its account. */
-async function play(answers: Record<string, string>, { order = LIST, once = false, unusable, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
+async function play(answers: Record<string, string>, { order = LIST, once = false, unusable, unreadable = false, lacks = [], unservable = [], max = 9, stopAt, told, meanwhile }: Play = {}) {
   let model = { provider: "opencode-go", modelId: "deepseek-v4.1-flash" };
   let level: string | undefined;
   let runs = 0;
@@ -60,7 +62,10 @@ async function play(answers: Record<string, string>, { order = LIST, once = fals
   const host = {
     on: (_event: string, handler: typeof tell) => void (tell = handler),
     accounts: { groups: () => Object.entries(ROWS).map(([base, ids]) => ({ base, order: ids, auto: true, accounts: ids.map((id) => ({ id, servable: !unservable.includes(id) })) })) },
-    modelScope: () => ({ order: typeof order === "function" ? order(runs) : order, auto: true, own: true, once, unusable }),
+    modelScope: () => {
+      if (unreadable) throw new Error("EACCES");
+      return { order: typeof order === "function" ? order(runs) : order, auto: true, own: true, once, unusable };
+    },
     resting: { load: () => ({ ...rests }), save: (now: Record<string, unknown>) => void Object.assign(rests, now) },
     log: () => {},
     conversation: () => ({
@@ -298,6 +303,14 @@ describe("an agent whose file lists its models goes on as in the CLI", () => {
     expect(how).toBe("ended");
     expect(tries).toEqual([FIRST]);
     expect(lines).toEqual(["No model to go on with: openai*/gpt-6-luna:max can't be used now."]);
+  });
+
+  it("goes on with no account when the list can't be read", async () => {
+    const { how, tries, lines } = await play({ "opencode-go": "402" }, { once: true, unreadable: true });
+
+    expect(how).toBe("ended");
+    expect(tries).toEqual([FIRST]);
+    expect(lines).toEqual(["No model to go on with: the list of models can't be read now."]);
   });
 
   it("reads a dot in a provider's name as a dot", async () => {

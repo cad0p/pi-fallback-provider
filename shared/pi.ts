@@ -160,6 +160,21 @@ export function parseModelList(text: string, groups: readonly PiAccountGroup[]):
   return written.length === 0 ? undefined : { order: [], unusable: written };
 }
 
+/** The person's scoped models as they stand now. Undefined only when there is no list file. A file that is there and
+ * can't be read, or accounts nobody can read, THROWS: neither says "no list" nor "nothing in it can be used". */
+export function readModelList(listPath: string = modelListFilePath(), accountsPath: string = accountsFilePath()): ReturnType<typeof parseModelList> {
+  let text: string;
+  try {
+    text = readFileSync(listPath, "utf8");
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const groups = parseAccountsJson(readFileSync(accountsPath, "utf8"));
+  if (groups.length === 0) throw new Error(`${accountsPath} names no account`);
+  return parseModelList(text, groups);
+}
+
 /** The model list at path; a file that is absent, unreadable or says nothing
  * about models is no list. Read at each run end, so a change needs no restart. */
 export function readModelScope(path: string = accountsFilePath()): PiModelScope | undefined {

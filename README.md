@@ -545,7 +545,8 @@ prior thinking is simply not replayed.
 
 Restart safety: the continue and the chat line use deterministic request ids
 (`fallback-continue:<taskId>`, `fallback-line:<taskId>`,
-`fallback-model-line:<taskId>`, `fallback-resting:<taskId>`), and a host calls `recover(host, conversationIds)`
+`fallback-model-line:<taskId>`, `fallback-resting:<taskId>`,
+`fallback-own:<taskId>`, `fallback-outside-list:<conversationId>`), and a host calls `recover(host, conversationIds)`
 on start. A crash before the hook ran resumes the switch; a restart after it
 ran finds the conversation busy or the request id already present and neither
 doubles the continue nor the line.
@@ -565,7 +566,9 @@ type AccountsHost = {
   };
   resting?: { load(): RestingUntil; save(resting: RestingUntil): void };
   // One conversation's ordered model scope, read at each run end: ["<row>/<model-id>[:<level>]", ...]
-  modelScope?(conversationId): { order: readonly string[]; auto?: boolean } | undefined; // off unless auto === true
+  // off unless auto === true; own: nothing outside the list is tried; once: each entry once between two answers;
+  // unusable: the entries as written, when none can be used now (order is empty then). Throws: the chat goes on with none.
+  modelScope?(conversationId): { order: readonly string[]; auto?: boolean; own?: boolean; once?: boolean; unusable?: readonly string[] } | undefined;
   on?(event: "run_end", handler: (event: RunEndSignal) => unknown): unknown;
   now?(): number;
   log?(message: string): void;
@@ -602,7 +605,8 @@ on through that list in the CLI's order, and the accounts document's order and
 them: when none of them can be used now, a chat whose model fails says so and
 stops, and never goes on with an account outside the list. A new chat then
 begins with the host's own default, as in the CLI, and says that before its
-first answer (`fallback.outside-list`). Unlike the CLI, which goes round with growing waits until
+first answer (`fallback.outside-list`). A list that is there and can't be read
+stops the chat too. Unlike the CLI, which goes round with growing waits until
 Escape, it tries each entry once between two answers and then says why every one
 failed. When nothing answers it asks one other endpoint of the list, then waits
 for the network inside the run, where Stop ends it. A chat on a row with `auto: false` stops when its account fails. The wrapper

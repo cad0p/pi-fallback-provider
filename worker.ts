@@ -26,7 +26,7 @@ import { type RetryLine, RetryLines, Retrying } from "./contract.ts";
 import { fallbackAccountsPlugin } from "./plugin.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { hasAnswerPiece } from "./shared/answer.ts";
-import { accountsFilePath, modelListFilePath, parseAccountsJson, parseModelList, parseModelScope } from "./shared/pi.ts";
+import { accountsFilePath, parseAccountsJson, parseModelScope, readModelList } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, switchModel, type ProviderNaming } from "./shared/providers.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
@@ -39,14 +39,10 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
 
 /** The person's own scoped models (the pi CLI's enabledModels, /scoped-models), resolved by whoever set this Pi up. They
  * are walked in the CLI's order, each entry once, so a chat here goes on where the same chat in the terminal would. Read
- * at each call, as the accounts are. */
+ * at each call, as the accounts are; one that can't be read throws, and the chat then goes nowhere. */
 function readList(): ModelScopeLike | undefined {
-  try {
-    const list = parseModelList(readFileSync(modelListFilePath(), "utf8"), readGroups());
-    return list === undefined ? undefined : { ...list, auto: true, own: true, once: true };
-  } catch {
-    return undefined;
-  }
+  const list = readModelList();
+  return list === undefined ? undefined : { ...list, auto: true, own: true, once: true };
 }
 
 /** The person's ordered model list, from the same document. Read at each call,
