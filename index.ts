@@ -29,13 +29,14 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { planPayload } from "./billing";
+import { tooOldPi } from "./pi-version";
 
 import {
   buildNativeAliasProvider,
@@ -103,6 +104,9 @@ const log = {
  * and /fork, and the warning must not repeat on each of them.
  */
 let pickerUnsupportedNotified = false;
+
+/** Whether the line about a pi that is too old was said: once per process, not on each /new, /resume or /fork. */
+let tooOldSaid = false;
 
 // ---------------------------------------------------------------------------
 // Public event contract: alias provider id -> base provider id
@@ -448,6 +452,12 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     if (runtime !== undefined) trackSessionRuntime(runtime);
     runAliasSyncKeyed(ctx, runtime);
     installLoginPickerIfSupported(ctx);
+    const tooOld = tooOldSaid ? undefined : tooOldPi(VERSION);
+    if (tooOld !== undefined) {
+      tooOldSaid = true;
+      if (ctx.hasUI) ctx.ui.notify(tooOld, "warning");
+      else log.warn(tooOld);
+    }
   });
 
   // Reset the pre-announce banner on session switch.
