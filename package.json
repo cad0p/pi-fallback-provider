@@ -1,6 +1,6 @@
 {
   "name": "@cad0p/pi-fallback-provider",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "When a model or an account is used up, your chat goes on with the next one: the next model of your list in the pi CLI, the next account of the same provider in Pi Roam.",
   "main": "index.ts",
   "exports": {
