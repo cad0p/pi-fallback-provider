@@ -700,8 +700,8 @@ function assistantMessageOf(entry: EntryLike | undefined): Record<string, unknow
  *
  * A message carries the time its request BEGAN, and a request can run for many minutes before it fails. So the time is
  * the one this process saw it fail at. Of a failure before this process only the beginning is known: its rest can end
- * early, never late. Never later than `now`, so a clock that went back gives no more than the full rest. A failure
- * without a time is an old one, and so is one dated long after now: nobody can say when it was.
+ * early, never late. Never later than `now`, so a clock that went back gives no more than the full rest. A failure this
+ * process didn't see and that has no time is an old one, and so is one dated long after now: nobody can say when it was.
  */
 function failedAtOf(state: CoreState, conversationId: ConversationIdLike, message: Record<string, unknown>, now: number): { at: number; old: boolean } {
   const began = message.timestamp;
@@ -1668,6 +1668,15 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   const key = `${String(conversationId)}:${taskId}`;
   if (state.handled.has(key)) return;
 
+  // AN OLD FAILURE CHANGES NOTHING. A chat somebody left days ago would go on by itself at the host's next start. And its
+  // account may have answered since, in another chat: a rest written now would take it away again.
+  const { at: failedAt, old } = failedAtOf(state, conversationId, message, now);
+  if (old) {
+    state.handled.add(key);
+    if (failedAt === 0) log(host, "fallback-accounts: the failed answer has no time, so it counts as an old one");
+    return;
+  }
+
   const provider = typeof message.provider === "string" && message.provider !== "" ? message.provider : undefined;
   let modelRef: ModelRefLike | undefined;
   if (!provider || typeof message.model !== "string" || message.model === "") {
@@ -1721,7 +1730,6 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // network is to blame, the rest it earns, and whether moving could teach
   // anything — is the CLI's decision (classify.ts's decideFailure), given this
   // host's routes, so no surface can drift.
-  const { at: failedAt, old } = failedAtOf(state, conversationId, message, now);
   const verdict = decideFailure({
     text: errorText,
     account: from,
@@ -1734,20 +1742,6 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
   // is a sentence (the sandbox measured "because out of credit: 402: ...", the
   // words that say what happened, buried in a JSON body).
   const detail = oneLine(errorText, 140);
-
-  // AN OLD FAILURE MOVES NOTHING: a chat somebody left days ago would go on by itself at the host's next start. Its
-  // account rests for as long as the provider's own reset is still ahead, and that is all.
-  if (old) {
-    state.handled.add(key);
-    if (failedAt === 0) log(host, "fallback-accounts: the failed answer has no time, so it counts as an old one");
-    if (group.auto !== false && verdict.rest?.placement === "shared" && verdict.rest.until > now) {
-      const shared = await loadResting(host, state, now);
-      const earned = restFor(errorText, category, failedAt);
-      markResting(shared, verdict.rest.account, verdict.rest.until, now, earned.why, earned.reset);
-      await saveResting(host, state, shared, verdict.rest.account, now);
-    }
-    return;
-  }
 
   // AUTOMATIC SWITCHING IS OFF FOR THIS ROW (2026-12-23). Nothing moves, and
   // the person is still TOLD: pi's own "The run ended without an answer" is what

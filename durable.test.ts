@@ -1080,7 +1080,8 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     { was: "days ago", at: NOW - 6 * 86_400_000, left: undefined },
     { was: "two minutes ago", at: NOW - 120_000, left: 180_000 },
     { was: "at an unknown time", at: undefined, left: undefined },
-    { was: "later than now, on a clock that went back", at: NOW + 3 * 3_600_000, left: 300_000 },
+    { was: "a little later than now, on a clock that went back", at: NOW + 120_000, left: 300_000 },
+    { was: "hours later than now, on a clock that went back", at: NOW + 3 * 3_600_000, left: undefined },
   ])("a rest runs from the failure, not from when it is read: failed $was", async ({ at, left }) => {
     for (const list of [undefined, { order: ["anthropic/" + MODEL_ID, "anthropic-2/" + MODEL_ID], own: true }]) {
       const { host, conv, ext } = setup(undefined, list);
