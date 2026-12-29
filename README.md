@@ -106,7 +106,8 @@ terminal error
 ## Install
 
 Requires pi **>= v0.87.0** (settlement boundaries and model-context edits
-both shipped in 0.87.0; the fallback triggers at the settle boundary).
+both shipped in 0.87.0; the fallback triggers at the settle boundary). On an
+older pi the extension doesn't switch, and says so when pi starts.
 
 Install the latest released version:
 
