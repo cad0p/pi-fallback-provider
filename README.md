@@ -575,14 +575,15 @@ type AccountsHost = {
 `AccountGroup` is `{ base, order: string[], auto?, accounts?: { id, servable? }[] }`.
 `ChatLine` carries `kind` (`fallback.account-switch`,
 `fallback.model-switch`, `fallback.accounts-resting`,
-`fallback.accounts-exhausted`, `fallback.provider-unreachable` or
-`fallback.accounts-auto-off`), a `requestId`,
+`fallback.accounts-exhausted`, `fallback.provider-unreachable`,
+`fallback.accounts-auto-off` or `fallback.outside-list`), a `requestId`,
 `text`, and `data` (`text`, `from`, `to`, `why`, `detail`, `taskId` for a
 switch; `text`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
 model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
 the account it landed on; `text`, `base`, `accounts`, `taskId`, `detail` for
 the all-resting stop; `text`, `from`, `base`, `why`, `detail`,
-`taskId` when automatic switching is off). The host writes the
+`taskId` when automatic switching is off; `text`, `account`, `model` for a new
+chat's start outside the list). The host writes the
 line as a passive entry (no model messages) and never calls a relay: the relay
 only stores and serves accounts; the harness switches.
 
@@ -598,8 +599,10 @@ document's
 `enabledModels` already resolved to one account per entry. With it a chat goes
 on through that list in the CLI's order, and the accounts document's order and
 `models` don't count. `"patterns"` beside it are the entries as the person wrote
-them: when none of them can be used now, the chat says so and stops, and never
-goes on with an account outside the list. Unlike the CLI, which goes round with growing waits until
+them: when none of them can be used now, a chat whose model fails says so and
+stops, and never goes on with an account outside the list. A new chat then
+begins with the host's own default, as in the CLI, and says that before its
+first answer (`fallback.outside-list`). Unlike the CLI, which goes round with growing waits until
 Escape, it tries each entry once between two answers and then says why every one
 failed. When nothing answers it asks one other endpoint of the list, then waits
 for the network inside the run, where Stop ends it. A chat on a row with `auto: false` stops when its account fails. The wrapper

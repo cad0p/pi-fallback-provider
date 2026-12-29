@@ -146,17 +146,18 @@ export function modelListFilePath(env: { readonly [name: string]: string | undef
 
 /** The person's scoped models out of one model-list.json document: { "order": ["<account>/<model-id>[:<level>]", ...] },
  * every entry one account, already resolved by the CLI's own resolver. An entry whose account the accounts document
- * doesn't know is dropped. With none left, the entries as the person wrote them ("patterns") are the list: a chat never
- * goes on with an account outside it, also while none of its accounts can be used. Without those either there is no list. */
-export function parseModelList(text: string, groups: readonly PiAccountGroup[]): readonly string[] {
+ * doesn't know is dropped. With none left, `unusable` has the entries as the person wrote them ("patterns"): a chat never
+ * goes on with an account outside the list, also while nothing in it can be used. Undefined is a person without a list. */
+export function parseModelList(text: string, groups: readonly PiAccountGroup[]): { readonly order: readonly string[]; readonly unusable?: readonly string[] } | undefined {
   const document = asRecord(JSON.parse(text));
   const order = parseModelScope(JSON.stringify({ models: { order: document?.order } }))?.order ?? [];
   const known = new Set(groups.flatMap((group) => [...group.order, ...group.accounts.map(({ id }) => id)]));
   // models.json calls a provider that is not built in "pc-relay-<account>".
   const named = order.map((entry) => (known.has(entry.split("/", 1)[0]!) ? entry : entry.replace(/^pc-relay-/, "")));
   const usable = named.filter((entry) => known.has(entry.split("/", 1)[0]!));
-  if (usable.length > 0 || !Array.isArray(document?.patterns)) return usable;
-  return document.patterns.filter((entry): entry is string => typeof entry === "string");
+  if (usable.length > 0) return { order: usable };
+  const written = Array.isArray(document?.patterns) ? document.patterns.filter((entry): entry is string => typeof entry === "string") : [];
+  return written.length === 0 ? undefined : { order: [], unusable: written };
 }
 
 /** The model list at path; a file that is absent, unreadable or says nothing

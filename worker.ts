@@ -42,8 +42,8 @@ function readGroups(): ReturnType<typeof parseAccountsJson> {
  * at each call, as the accounts are. */
 function readList(): ModelScopeLike | undefined {
   try {
-    const order = parseModelList(readFileSync(modelListFilePath(), "utf8"), readGroups());
-    return order.length === 0 ? undefined : { order, auto: true, own: true, once: true };
+    const list = parseModelList(readFileSync(modelListFilePath(), "utf8"), readGroups());
+    return list === undefined ? undefined : { ...list, auto: true, own: true, once: true };
   } catch {
     return undefined;
   }
