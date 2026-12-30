@@ -31,7 +31,7 @@ export function readUsedUp(agentDir: string, now: number): Record<string, Restin
   } catch {
     return {};
   }
-  const out: Record<string, RestingEntry> = {};
+  const out: [string, RestingEntry][] = [];
   for (const name of names) {
     let entry: { account?: unknown; until?: unknown; at?: unknown } | null;
     try {
@@ -43,7 +43,7 @@ export function readUsedUp(agentDir: string, now: number): Record<string, Restin
     if (typeof account !== "string" || typeof until !== "number" || typeof at !== "number") continue;
     if (now - at > USED_UP_MAX_AGE_MS) continue;
     const held = clampedUntil(until, now);
-    if (held !== undefined) out[account] = { until: held, why: "limit", reset: until };
+    if (held !== undefined) out.push([account, { until: held, why: "limit", reset: until }]);
   }
-  return out;
+  return Object.fromEntries(out);
 }

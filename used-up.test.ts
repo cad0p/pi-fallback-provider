@@ -43,6 +43,11 @@ describe("the used-up files", () => {
     expect(withUsedUp(resting, { a: spent, b: spent, c: spent })).toEqual({ a: longer, b: spent, c: spent });
     expect(resting).toEqual({ a: longer, b: NOW + 1 });
   });
+
+  it("takes any account name", () => {
+    write("odd.json", '{ "account": "__proto__", "until": ' + String(NOW + HOUR) + ', "at": ' + String(NOW) + " }");
+    expect(Object.keys(withUsedUp({}, readUsedUp(dir, NOW)))).toContain("__proto__");
+  });
 });
 
 describe("a CLI chat on an account that is known to be used up", () => {
