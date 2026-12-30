@@ -158,6 +158,19 @@ export function formatPreAnnounceBanner(next: string, attempts: number, elapsedM
   return `⚠ error #${attempts} · retrying for ${formatDuration(elapsedMs)} — next: ${next}`;
 }
 
+/**
+ * Where a chat went on, short enough to stand behind other words: the account, and its model where the model changed
+ * too. The CLI's footer says it, and Pi Roam's one line for the failed tries.
+ */
+export function nowOn(account: string, model?: string): string {
+  return `now on ${account}${model === undefined ? "" : ` (${model})`}`;
+}
+
+/** "2 attempts failed · now on anthropic-3": the footer from the switch to the first piece of the answer. */
+export function formatSwitchedBanner(attempts: number, now: string): string {
+  return `${attempts > 1 ? `${attempts} attempts` : "1 attempt"} failed · ${now}`;
+}
+
 /** Raised when the inter-attempt delay is cancelled by the run's abort signal. */
 export class DelayAbortedError extends Error {
   constructor() {

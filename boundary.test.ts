@@ -1353,7 +1353,8 @@ describe("createBoundaryHandler — omission draft", () => {
     });
     expect(deps.setModel).toHaveBeenCalledTimes(1);
     expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
-    expect(ctx.ui.setStatus).toHaveBeenCalledWith(STATUS_KEY, undefined);
+    // The words Pi Roam puts behind its failed tries, until the answer begins.
+    expect(ctx.ui.setStatus).toHaveBeenLastCalledWith(STATUS_KEY, "1 attempt failed · now on b (m2)");
     expect(ctx.ui.notify).not.toHaveBeenCalled();
     expect(deps.debug).toHaveBeenCalledWith(
       expect.stringContaining("switched model a/m1 → b/m2"),

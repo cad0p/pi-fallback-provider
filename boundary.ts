@@ -23,9 +23,11 @@ import {
   episodeElapsedMs,
   fallbackDelayMs,
   formatPreAnnounceBanner,
+  formatSwitchedBanner,
   indexOfScoped,
   isResting,
   noteError,
+  nowOn,
   resetEpisode,
   sleepAbortable,
 } from "./policy";
@@ -640,6 +642,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     // user's cancel, and the walk over the candidates are the one behaviour every
     // host follows. What stays here is what a candidate IS in this host: a scoped
     // model the registry knows and that pi accepts a switch to.
+    let wentOn: string | undefined;
     const result = await runSettleSwitch({
       candidates: order,
       label: (candidate) => `${candidate.provider}/${candidate.id}`,
@@ -678,6 +681,11 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         if (level) deps.setThinkingLevel?.(level);
         if (idx >= 0) deps.setCursor((idx + 1) % scoped.length);
         deps.debug(`switched model ${previous} → ${key}`);
+        const slash = previous.indexOf("/");
+        const rowOf = (provider: string) => parseAliasId(provider)?.base ?? provider;
+        const sameModel =
+          candidate.id === previous.slice(slash + 1) && rowOf(candidate.provider) === rowOf(previous.slice(0, slash));
+        wentOn = nowOn(candidate.provider, sameModel ? undefined : candidate.id);
         return true;
       },
     });
@@ -687,6 +695,14 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
     // continuation of an aborted run through its own boundary-abort check.
     clearStatus(ctx, deps.debug);
     if (result.outcome === "switched") {
+      // Which account answers now, until its first piece is here (createAnswerStartHandler); after that the footer's
+      // model names it. Pi Roam says the same words behind its failed tries.
+      try {
+        if (ctx.hasUI && wentOn !== undefined)
+          ctx.ui.setStatus(STATUS_KEY, formatSwitchedBanner(deps.episode.attempts, wentOn));
+      } catch (err) {
+        deps.debug(`status update failed: ${err}`);
+      }
       return {
         entries: draft ? [...event.entries, draft] : event.entries,
         continue: true,

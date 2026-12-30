@@ -79,6 +79,7 @@ import {
   isResting,
   markResting,
   noteError,
+  nowOn,
   parseModelEntry,
   pruneResting,
   resetEpisode,
@@ -200,6 +201,9 @@ export type ModelRefLike = { readonly provider: string; readonly modelId: string
 export type ChatLineData =
   | {
       readonly text: string;
+      /** Where the chat went on, in the few words that stand behind others ("now on Anthropic 3"): a host that shows
+       * the failed tries in one row puts them there and leaves this line out. */
+      readonly short: string;
       readonly from: string;
       readonly to: string;
       /** Why the person is told, in the plugin's own words scheme: the three
@@ -210,8 +214,10 @@ export type ChatLineData =
       readonly taskId: string;
     }
   | {
-      /** "row/model-id": the model the run was on, and the one it went on with. */
       readonly text: string;
+      /** As in the line above, with the model where it changed: "now on Anthropic 3 (claude-opus-5-6)". */
+      readonly short: string;
+      /** "row/model-id": the model the run was on, and the one it went on with. */
       readonly from: string;
       readonly to: string;
       /** The account the run was on: what the turn's earlier messages ran on. */
@@ -1026,6 +1032,7 @@ async function switchModel(options: {
         text,
         data: {
           text,
+          short: nowOn(labelOf(host, account), candidate.id),
           from: fromModel,
           to: candidate.to,
           fromProvider: options.from,
@@ -1219,8 +1226,9 @@ async function goOnWithOwnList(options: {
       }
       walk.last = entryOf(candidate.provider, candidate.id);
       // The same model on the row's next account reads as a move inside a row does.
+      const sameModel = candidate.id === modelId && rowOf(groups, candidate.provider) === rowOf(groups, from);
       const moved =
-        candidate.id === modelId && rowOf(groups, candidate.provider) === rowOf(groups, from)
+        sameModel
           ? `Switched from ${labelOf(host, from)} to ${labelOf(host, candidate.provider)}`
           : `Switched model from ${from}/${modelId} to ${candidate.provider}/${candidate.id}`;
       const text = `${moved}: ${labelOf(host, from)} ${accountReason(verdict.category, errorText, failedAt)}.`;
@@ -1230,6 +1238,7 @@ async function goOnWithOwnList(options: {
         text,
         data: {
           text,
+          short: nowOn(labelOf(host, candidate.provider), sameModel ? undefined : candidate.id),
           from: `${from}/${modelId}`,
           to: `${candidate.provider}/${candidate.id}`,
           fromProvider: from,
@@ -2099,7 +2108,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
         kind: SWITCH_LINE_KIND,
         requestId: `fallback-line:${taskId}`,
         text,
-        data: { text, from, to: next, why: category ?? "error", detail, taskId },
+        data: { text, short: nowOn(labelOf(host, next)), from, to: next, why: category ?? "error", detail, taskId },
       };
       try {
         await conversation!.line(line);

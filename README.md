@@ -79,9 +79,10 @@ terminal error
   `⚠ error — next: <provider>/<id> if retries fail` while pi retries. From the
   second consecutive errored turn it carries the episode count and elapsed
   time, e.g. `⚠ error #37 · retrying for 12h35m15s — next: <provider>/<id>`
-  (the count includes pi's own internal retries). It clears on a successful or
-  completed turn, a fresh prompt, a successful switch, when no candidate
-  exists, and on session shutdown; all status updates are UI-gated
+  (the count includes pi's own internal retries). After a switch it says
+  `2 attempts failed · now on <account>`, with the model where that changed,
+  until the first piece of the answer. It clears on a successful or
+  completed turn, a fresh prompt, when no candidate exists, and on session shutdown; all status updates are UI-gated
 - **Paced fallbacks** — the first full cursor cycle over the scoped models is
   immediate (every account is tried once back-to-back); the first switch of the
   second cycle waits the base (2s) and each further switch doubles the wait
@@ -642,10 +643,11 @@ type AccountsHost = {
 `fallback.model-switch`, `fallback.accounts-resting`,
 `fallback.accounts-exhausted`, `fallback.provider-unreachable`,
 `fallback.accounts-auto-off` or `fallback.outside-list`), a `requestId`,
-`text`, and `data` (`text`, `from`, `to`, `why`, `detail`, `taskId` for a
-switch; `text`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
+`text`, and `data` (`text`, `short`, `from`, `to`, `why`, `detail`, `taskId` for a
+switch; `text`, `short`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
 model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
-the account it landed on; `text`, `base`, `accounts`, `taskId`, `detail` for
+the account it landed on; `short` says where the chat went on, "now on Anthropic 3",
+for a host that shows the failed tries in one row and leaves the line out; `text`, `base`, `accounts`, `taskId`, `detail` for
 the all-resting stop; `text`, `from`, `base`, `why`, `detail`,
 `taskId` when automatic switching is off; `text`, `model` and, where the
 host knows it, `account` for a new chat's start outside the list). The host writes the
