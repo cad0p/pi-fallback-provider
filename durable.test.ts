@@ -277,7 +277,7 @@ describe("durable account switching", () => {
     // One plain sentence: the provider's own error text is kept in `detail`, never
     // appended to the words a person reads.
     expect(line.text).not.toContain("resets 5pm");
-    expect(line.data).toMatchObject({ from: "anthropic", to: "anthropic-2", why: "limit", taskId: "t1" });
+    expect(line.data).toMatchObject({ from: "anthropic", to: "anthropic-2", why: "limit", taskId: "t1", short: "now on anthropic-2" });
     expect(restAt(host, "anthropic")).toBe(Date.UTC(2026, 11, 22, 17, 0, 0));
     expect(host.relayCalls).toBe(0);
     // The switch line is a passive entry: no model messages, and no user message was injected.
@@ -590,7 +590,7 @@ describe("durable account switching", () => {
     const conv = host.conversations.get("c1")!;
     await fire(host, ext, conv.failRun("anthropic", "You've hit your limit · resets 5pm (UTC)", "t1"));
     expect(conv.lines[0].text).toContain("Switched from anthropic to Anthropic 2: anthropic ");
-    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", to: "anthropic-2" });
+    expect(conv.lines[0].data).toMatchObject({ from: "anthropic", to: "anthropic-2", short: "now on Anthropic 2" });
   });
 
   it("says out of credit with what to do, and no time at all", async () => {
@@ -711,6 +711,7 @@ describe("durable account switching", () => {
       text: "Switched account from anthropic to anthropic-2 because limit reached",
       data: {
         text: "Switched account from anthropic to anthropic-2 because limit reached",
+        short: "now on anthropic-2",
         from: "anthropic",
         to: "anthropic-2",
         why: "limit",
