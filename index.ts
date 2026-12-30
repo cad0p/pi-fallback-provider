@@ -70,10 +70,12 @@ import {
   createTransportMemory,
   createEpisodeState,
   createPreAnnounceHandler,
+  createSpentHandler,
   resetEpisodeStatus,
 } from "./boundary";
 import type { BoundaryDeps } from "./boundary";
 import { createRestStore, restsDir } from "./rests";
+import { readUsedUp } from "./used-up";
 import {
   enabledModelsHint,
   enabledModelsModelRef,
@@ -375,6 +377,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     },
     delay: buildDelayPolicy(process.env),
     rests: restStore,
+    usedUp: (now) => readUsedUp(getAgentDir(), now),
     bareRests,
     transport,
     // pi gives this boundary no abort signal (earendil-works/pi#10928), so the
@@ -396,6 +399,7 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     debug,
     episode,
     rests: boundaryDeps.rests,
+    usedUp: boundaryDeps.usedUp,
     bareRests: boundaryDeps.bareRests,
     transport: boundaryDeps.transport,
   });
@@ -405,6 +409,10 @@ export default function piFallbackProvider(pi: ExtensionAPI) {
     // Bridge back to pi's result type from the framework-free boundary types.
     return (await onBoundary(event, ctx)) as AgentBeforeSettleEventResult | undefined;
   });
+
+  // An account that is known to be used up is asked once, not once more for each of pi's retries.
+  const onMessageEnd = createSpentHandler(boundaryDeps);
+  pi.on("message_end", (event, ctx) => onMessageEnd(event, ctx));
 
   // A row that names a budget says so in the body (billing.ts): `mistral-plan`.
   pi.on("before_provider_request", (event, ctx) => planPayload(ctx.model?.provider, ctx.model?.api, event.payload));

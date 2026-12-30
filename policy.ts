@@ -279,6 +279,15 @@ export function restEntry(resting: RestingUntil | Record<string, RestingStored> 
   return Number.isFinite(stored.until) ? stored : undefined;
 }
 
+/** The rests to choose by: `resting`, with the accounts that are used up (used-up.ts). Where both know one, the later time stands. */
+export function withUsedUp(resting: RestingUntil, usedUp: Readonly<Record<string, RestingEntry>>): RestingUntil {
+  const out = { ...resting };
+  for (const [account, entry] of Object.entries(usedUp)) {
+    if ((restEntry(resting, account)?.until ?? 0) < entry.until) out[account] = entry;
+  }
+  return out;
+}
+
 /** Whether `account` is resting at `now`. */
 export function isResting(resting: RestingUntil | undefined, account: string, now: number): boolean {
   const entry = restEntry(resting, account);

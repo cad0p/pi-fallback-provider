@@ -14,6 +14,7 @@ import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { type AccountsSource, accountsWorker } from "./roam-host.ts";
 import { accountsFilePath, parseAccountsJson, parseModelScope, readModelList } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, type ProviderNaming } from "./shared/providers.ts";
+import { readUsedUp } from "./used-up.ts";
 
 function readGroups(): ReturnType<typeof parseAccountsJson> {
   try {
@@ -105,10 +106,11 @@ function piercloudSource(workerDir: () => string): AccountsSource {
   // THE RESTS EVERY CHAT OF THIS PI READS, in the CLI's own files (rests.ts): a
   // worker is one session, so a rest kept in its memory made every new chat ask
   // the spent account again. They lie in the Pi's own folder, beside the store.
+  const agentDir = (): string => join(workerDir(), "..", "..");
   let opened: RestStore | undefined;
   const rests = (): RestStore => {
     if (opened === undefined) {
-      opened = createRestStore(restsDir(join(workerDir(), "..", "..")), (message) => {
+      opened = createRestStore(restsDir(agentDir()), (message) => {
         try {
           reportError("pc.fallback-accounts: " + message, new Error(message), context);
         } catch {
@@ -127,6 +129,7 @@ function piercloudSource(workerDir: () => string): AccountsSource {
       mark: (account, rest, now) => rests().mark(account, rest.until, now, rest),
       clear: (account) => rests().clear(account),
     },
+    usedUp: (now) => readUsedUp(agentDir(), now),
     accounts: {
       labelOf: (account: string) => providerNamingNow(workerDir()).labelOf(account),
       groups: () => readGroups(),
