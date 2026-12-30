@@ -30,8 +30,9 @@ import {
   nowOn,
   resetEpisode,
   sleepAbortable,
+  withUsedUp,
 } from "./policy";
-import type { EpisodeState, FallbackDelayPolicy, RestingUntil } from "./policy";
+import type { EpisodeState, FallbackDelayPolicy, RestingEntry, RestingUntil } from "./policy";
 import {
   createBareRests,
   createTransportMemory,
@@ -46,7 +47,7 @@ import {
 import type { RestStore } from "./rests";
 import { isTerminalError, runSettleSwitch, waitCancellable } from "./settle";
 import { parseAliasId } from "./accounts";
-import { restFor } from "./classify";
+import { decideFailure, restFor } from "./classify";
 import { hasAnswerPiece } from "./shared/answer";
 import { listStopped } from "./shared/resting";
 
@@ -218,6 +219,8 @@ export interface BoundaryDeps {
    * the walk tries every candidate every time — the behaviour before 2026-12-22.
    */
   rests?: RestStore;
+  /** The accounts known to be used up at `now` (used-up.ts). */
+  usedUp?: (now: number) => Readonly<Record<string, RestingEntry>>;
   /** The in-memory rests a bare rate limit leaves (never written to disk). */
   bareRests?: BareRests;
   /**
@@ -246,6 +249,19 @@ export function findLastErroredAssistantEntryId(
   return lastErroredAssistantMessage(branch)?.id;
 }
 
+// pi retries a bare 429 by itself, and "quota exceeded" are words it doesn't retry (pi-ai, isRetryableAssistantError).
+const SPENT = / \(quota exceeded: this account is used up until [^()]*\)$/;
+
+/** The CLI's way to end pi's own retries: the error, saying until when the account is used up. */
+function saySpent(errorText: string, until: number): string {
+  return `${errorText} (quota exceeded: this account is used up until ${new Date(until).toISOString().slice(0, 16).replace("T", " ")} UTC)`;
+}
+
+/** The provider's own words again. What the account's failure means is read from those alone, or it would rest it. */
+function withoutSpent(errorText: string): string {
+  return errorText.replace(SPENT, "");
+}
+
 /**
  * The last errored assistant message with the words the provider answered in.
  *
@@ -260,7 +276,7 @@ export function lastErroredAssistantMessage(
     if (entry.type !== "message") continue;
     if (entry.message?.role !== "assistant") continue;
     if (entry.message.stopReason !== "error") continue;
-    return { id: entry.id, text: entry.message.errorMessage ?? "", ...(entry.message.provider === undefined ? {} : { provider: entry.message.provider }) };
+    return { id: entry.id, text: withoutSpent(entry.message.errorMessage ?? ""), ...(entry.message.provider === undefined ? {} : { provider: entry.message.provider }) };
   }
   return undefined;
 }
@@ -413,7 +429,7 @@ export function createAnswerStartHandler(deps: { debug: (...args: unknown[]) => 
  * the banner once the turn settles without an error.
  */
 export function createPreAnnounceHandler(
-  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests" | "bareRests" | "transport"> & {
+  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "rests" | "bareRests" | "transport" | "usedUp"> & {
     now?: () => number;
   },
 ): (
@@ -445,7 +461,7 @@ export function createPreAnnounceHandler(
         // account is not the next candidate, and naming it would promise a
         // model the boundary then skips.
         const bare = deps.bareRests?.read(now()) ?? {};
-        const resting = { ...bare, ...(deps.rests?.read(now()) ?? {}) };
+        const resting = withUsedUp({ ...bare, ...(deps.rests?.read(now()) ?? {}) }, deps.usedUp?.(now()) ?? {});
         const next = nextCandidateLabel(ctx, deps.getCursor(), { resting, now: now() });
         ctx.ui.setStatus(
           STATUS_KEY,
@@ -462,6 +478,31 @@ export function createPreAnnounceHandler(
       }
     } catch (err) {
       deps.debug(`status update failed: ${err}`);
+    }
+  };
+}
+
+/**
+ * `message_end` handler: a rate limit of an account that is known to be used up says so, in words pi doesn't retry. pi then
+ * settles at once and the switch goes on with the next account; with none to go on with, pi's own retries stay.
+ */
+export function createSpentHandler(
+  deps: Pick<BoundaryDeps, "getCursor" | "debug" | "rests" | "bareRests" | "usedUp"> & { now?: () => number },
+): <M extends { role: string }>(event: { message: M }, ctx: BoundaryContextLike) => { message: M } | undefined {
+  return (event, ctx) => {
+    try {
+      const { role, stopReason, errorMessage, provider } = event.message as { role: string; stopReason?: string; errorMessage?: string; provider?: string };
+      if (role !== "assistant" || stopReason !== "error" || !errorMessage || provider === undefined) return undefined;
+      const now = deps.now?.() ?? Date.now();
+      const usedUp = deps.usedUp?.(now) ?? {};
+      const spent = usedUp[provider];
+      if (spent === undefined || decideFailure({ text: errorMessage, now }).category !== "limit") return undefined;
+      const resting = withUsedUp({ ...deps.bareRests?.read(now), ...deps.rests?.read(now) }, usedUp);
+      if (nextCandidateLabel(ctx, deps.getCursor(), { resting, now }) === undefined) return undefined;
+      return { message: { ...event.message, errorMessage: saySpent(errorMessage, spent.reset ?? spent.until) } };
+    } catch (err) {
+      deps.debug(`whether the account is used up is unreadable: ${err}`);
+      return undefined;
     }
   };
 }
@@ -564,7 +605,7 @@ export function createBoundaryHandler(deps: BoundaryDeps): (
         });
         deps.debug(`resting ${rest.account} until ${new Date(rest.until).toISOString()} (${category})`);
       }
-      restingNow = { ...bareRests.read(now), ...(deps.rests?.entries(now) ?? {}) };
+      restingNow = withUsedUp({ ...bareRests.read(now), ...(deps.rests?.entries(now) ?? {}) }, deps.usedUp?.(now) ?? {});
       order = candidateOrderFrom(scoped, current, registry, deps.getCursor(), restingNow, now);
     } catch (err) {
       deps.debug(`host read failed: ${err}`);

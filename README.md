@@ -765,6 +765,18 @@ no rest, and a rest ends by itself at its time. A bare rate limit (a 429 or "too
 many requests" with no reset time) is never written there: it only moves the
 current turn to the next account.
 
+### Accounts that are known to be used up
+
+[pi-usage](https://github.com/cad0p/pi-usage) writes
+`~/.pi/agent/used-up/<account>.json` whenever it reads the accounts' usage: one
+small file for each account that is used up, saying until when. With
+it, a chat on such an account asks it once and goes on with the next, where pi
+would have retried a 429 that names no time three more times. A switch never
+goes to such an account, and the sentence for "every account rests" can say when
+it is back. The files are only read here, and no rest is made of it: an account
+that works again earlier is back with pi-usage's next read. Without a file, or
+with one older than a day, everything is as described above.
+
 ## When the network is down
 
 A request that never left the machine — `fetch failed`, `getaddrinfo EAI_AGAIN`,

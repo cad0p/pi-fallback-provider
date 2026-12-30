@@ -1115,6 +1115,40 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     }
   });
 
+  describe("an account that is known to be used up", () => {
+    const spent = { until: NOW + 3_600_000, why: "limit" as const, reset: NOW + 3_600_000 };
+    const three: AccountGroup[] = [{ base: "anthropic", order: ["anthropic", "anthropic-2", "anthropic-3"], auto: true, accounts: [{ id: "anthropic" }, { id: "anthropic-2" }, { id: "anthropic-3" }] }];
+    const retry = { enabled: true, maxRetries: 4, baseDelayMs: 1_000 };
+    /** The first try of a request failed; answers whether pi-durable tries it again. */
+    async function triesAgain(usedUp: Record<string, typeof spent>, error: string, list?: { order: readonly string[]; own?: boolean }) {
+      const { host, conv, ext } = setup(three, list);
+      Object.assign(host, { usedUp: () => usedUp });
+      const signal = conv.failRun("anthropic", error, "t1");
+      const api: { conversationId: string; settings: { retry: { enabled?: boolean } } } = { conversationId: "c1", settings: { retry } };
+      const { afterResponse } = ext.hooks![0].handlers as { afterResponse(message: unknown, api: unknown): Promise<void> };
+      await afterResponse(conv.entriesList.at(-1)!.model![0], api);
+      return { again: api.settings.retry.enabled !== false, host, conv, ext, signal };
+    }
+
+    it("is asked once, and the chat goes on with one that isn't", async () => {
+      for (const list of [undefined, { order: three[0].order.map((id) => `${id}/${MODEL_ID}`), own: true }]) {
+        const { again, host, conv, ext, signal } = await triesAgain({ anthropic: spent, "anthropic-2": spent }, "429 Too Many Requests", list);
+        expect(again).toBe(false);
+        await fire(host, ext, signal);
+        expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-3"]);
+        // It is back as soon as pi-usage says so: no rest is made of it.
+        expect(host.restingStore).toEqual({});
+      }
+    });
+
+    it("keeps the host's own retries when nobody knows it, for another failure, and with nothing to go on with", async () => {
+      expect((await triesAgain({}, "429 Too Many Requests")).again).toBe(true);
+      expect((await triesAgain({ "anthropic-2": spent }, "429 Too Many Requests")).again).toBe(true);
+      expect((await triesAgain({ anthropic: spent }, "500 internal server error")).again).toBe(true);
+      expect((await triesAgain({ anthropic: spent, "anthropic-2": spent, "anthropic-3": spent }, "429 Too Many Requests")).again).toBe(true);
+    });
+  });
+
   it("a bare 429 after a long request still rests its account in this process", async () => {
     const { host, conv, ext } = setup();
     await fire(host, ext, await failAfter(host, conv, ext, 4 * 60_000, "anthropic", "429 Too Many Requests", "t1"));

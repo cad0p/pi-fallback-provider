@@ -83,6 +83,7 @@ import {
   parseModelEntry,
   pruneResting,
   resetEpisode,
+  withUsedUp,
   type EpisodeState,
   type FallbackDelayPolicy,
   type RestingEntry,
@@ -378,6 +379,9 @@ export type AccountsHost = {
     mark?(account: string, rest: RestingEntry, now: number): Promise<void> | void;
     clear?(account: string): Promise<void> | void;
   };
+  /** The accounts known to be used up at `now` (used-up.ts), read at each call. They are no candidates, and a chat that is
+   * on one asks it once. Never stored as rests. Absent: nobody knows. */
+  readonly usedUp?: (now: number) => Readonly<Record<string, RestingEntry>>;
   /** The ordered model scope of one conversation (see {@link ModelScopeLike}): a
    * helper's own when its agent file has one, else the person's. Read at each
    * call, so a change needs no restart. Absent is no model fallback; one that
@@ -637,6 +641,15 @@ async function loadResting(host: AccountsHost, state: CoreState, now: number): P
   }
   pruneResting(map, now);
   return map;
+}
+
+function usedUpNow(host: AccountsHost, now: number): Readonly<Record<string, RestingEntry>> {
+  try {
+    return host.usedUp?.(now) ?? {};
+  } catch (error) {
+    log(host, `fallback-accounts: the used-up accounts are unreadable: ${errorTextOf(error)}`);
+    return {};
+  }
 }
 
 /** Keeps `resting`, in which `account` changed: rests until a time, or is gone from it. */
@@ -1174,7 +1187,7 @@ async function goOnWithOwnList(options: {
     return;
   }
 
-  const resting: RestingUntil = { ...walk.bare.read(now), ...shared };
+  const resting = withUsedUp({ ...walk.bare.read(now), ...shared }, usedUpNow(host, now));
   const candidates = servableFirst(groups, flatCandidates({
     scoped: scope,
     current: { provider: from, id: modelId },
@@ -1461,6 +1474,7 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
   const group = findGroup(groups, from);
   if (!group || group.auto === false) return undefined;
   const shared = await loadResting(host, state, now);
+  const usedUp = usedUpNow(host, now);
   const models = await host.modelScope?.(conversationId);
   if (models?.own === true) {
     const walk = ownWalkOf(state, conversationId);
@@ -1474,12 +1488,12 @@ async function nextOf(host: AccountsHost, state: CoreState, conversationId: Conv
       current: { provider: from, id: modelId },
       cursor: cursorOf(walk, scope),
       available: () => true,
-      resting: { ...walk.bare.read(now), ...shared },
+      resting: withUsedUp({ ...walk.bare.read(now), ...shared }, usedUp),
       now,
     })).find(({ provider, id }) => !failed.some(({ account, model }) => account === provider && model === id) && (!elsewhere || away({ account: provider })));
     return first === undefined ? undefined : `${first.provider}/${first.id}`;
   }
-  const resting: RestingUntil = { ...state.bare, ...shared };
+  const resting = withUsedUp({ ...state.bare, ...shared }, usedUp);
   const { attempts } = await turnAttempts(conversation, known?.account);
   const tried = new Set([from, ...attempts.map(({ account }) => account)]);
   const [account] = elsewhere ? [] : accountCandidates({ state, conversationId, group, from, modelId, tried, resting, now });
@@ -1577,6 +1591,30 @@ async function holdForNetwork(
     });
   }
   return true;
+}
+
+/**
+ * An account that is known to be used up gives the same answer to every retry, so this one is the last: the run ends and
+ * the chat goes on with the next account. With no account to go on with, pi's own retries stay.
+ */
+async function askSpentOnce(
+  host: AccountsHost,
+  state: CoreState,
+  conversationId: ConversationIdLike,
+  api: RunEndApiLike,
+  errorText: string,
+  now: number,
+): Promise<void> {
+  const retry = api.settings?.retry;
+  if (retry === undefined || retry.enabled === false || decideFailure({ text: errorText, now }).category !== "limit") return;
+  const usedUp = usedUpNow(host, now);
+  if (Object.keys(usedUp).length === 0) return;
+  const conversation = await host.conversation?.(conversationId);
+  if (!conversation) return;
+  const account = (await currentAccount(host, conversation))?.account ?? (await conversation.model())?.provider;
+  if (account === undefined || !isResting(usedUp, account, now)) return;
+  if ((await nextOf(host, state, conversationId, now)) === undefined) return;
+  retryWith(api, { ...retry, enabled: false });
 }
 
 /** What pi-durable reads of `settings.retry` for the answer whose hook got `api`. */
@@ -1940,7 +1978,7 @@ async function afterRunEnd(host: AccountsHost, signal: RunEndSignal, state: Core
       await saveResting(host, state, shared, verdict.rest.account, now);
     }
   }
-  const resting: RestingUntil = { ...state.bare, ...shared };
+  const resting = withUsedUp({ ...state.bare, ...shared }, usedUpNow(host, now));
 
   const order = orderOf(group);
   const servable = servableOf(group);
@@ -2299,6 +2337,11 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
               else state.own.get(String(conversationId))?.transport.reset();
             } catch (error) {
               log(host, `fallback-accounts: the wait for the network is unreadable: ${errorTextOf(error)}`);
+            }
+            try {
+              if (stopReason === "error" && !held) await askSpentOnce(host, state, conversationId, api, String(errorMessage ?? ""), now);
+            } catch (error) {
+              log(host, `fallback-accounts: whether the account is used up is unreadable: ${errorTextOf(error)}`);
             }
             if (typeof host?.retrying !== "function") return;
             try {

@@ -16,7 +16,7 @@ import { hasAnswerPiece } from "./shared/answer.ts";
 import { switchModel } from "./shared/providers.ts";
 
 /** What the host contract doesn't get from Pi Roam's conversations: the accounts, their rests, the person's lists. */
-export type AccountsSource = Pick<AccountsHost, "accounts" | "resting" | "modelScope" | "requestMarks">;
+export type AccountsSource = Pick<AccountsHost, "accounts" | "resting" | "usedUp" | "modelScope" | "requestMarks">;
 
 /** The host contract over Durable's harness; reads the current harness at each call. */
 function roamHost(harness: { value: any }, heldThings: { readonly value?: any }, tell: (line: RetryLine) => Promise<unknown>, source: AccountsSource): AccountsHost {
