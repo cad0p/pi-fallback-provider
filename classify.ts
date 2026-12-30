@@ -38,8 +38,16 @@ export const DEFAULT_REST_MS = 60 * 60 * 1000;
  */
 export const CREDIT_REST_MS = 5 * 60 * 1000;
 
-/** Rest for a signed-out account: only the person can fix it. */
-export const SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
+/**
+ * Rest for a signed-out account: FIVE MINUTES, as for one out of credit, and for the same reason: signing in again is the
+ * person's own act, and nothing tells the other sessions of it. It was a day, and a resting account is never asked, so
+ * it can't show that it works: on 2026-12-29 an account that kept answering in the chats already on it was skipped by
+ * every switch for 24 hours. An account that is really signed out costs one refused request per five minutes.
+ */
+export const SIGNED_OUT_REST_MS = 5 * 60 * 1000;
+
+/** What {@link SIGNED_OUT_REST_MS} was until 2026-12-30: stores still hold such rests, and a session that has run since before writes more. */
+export const OLD_SIGNED_OUT_REST_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Rest for an account whose WORKSPACE its provider refuses (OpenCode Go's

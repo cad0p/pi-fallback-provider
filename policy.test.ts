@@ -11,7 +11,8 @@ import {
   nextAccount,
   pruneResting,
 } from "./policy";
-import type { RestingUntil } from "./policy";
+import type { RestingStored, RestingUntil } from "./policy";
+import { SIGNED_OUT_REST_MS } from "./classify";
 
 describe("resting accounts", () => {
   it("a fresh account is not resting", () => {
@@ -63,6 +64,19 @@ describe("resting accounts", () => {
     };
     pruneResting(resting, 100);
     expect(resting).toEqual({ "anthropic-4": 400 });
+  });
+
+  it("pruneResting drops a signed-out rest of the old length, a day, but none that is ours now or the provider's", () => {
+    const now = 1_000_000_000;
+    const DAY = 86_400_000;
+    const kept: Record<string, RestingStored> = {
+      ours: { until: now + SIGNED_OUT_REST_MS + 500, why: "signed-out" },
+      provider: { until: now + DAY, why: "signed-out", reset: now + DAY },
+      limit: { until: now + DAY, why: "limit" },
+    };
+    const resting: Record<string, RestingStored> = { ...kept, old: { until: now + DAY / 2, why: "signed-out" } };
+    pruneResting(resting, now);
+    expect(resting).toEqual(kept);
   });
 
   it("earliestRestEnd finds the soonest future rest in the order", () => {

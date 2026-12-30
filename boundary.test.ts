@@ -157,7 +157,7 @@ function makeDeps(overrides: Partial<BoundaryDeps> = {}): BoundaryDeps {
 
 /** Pre-announce handler with the shared episode state wired like `index.ts`. */
 function makePreAnnounce(
-  overrides: Partial<Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "transport">> & {
+  overrides: Partial<Pick<BoundaryDeps, "getCursor" | "debug" | "episode" | "transport" | "rests">> & {
     now?: () => number;
   } = {},
 ) {
@@ -1959,6 +1959,33 @@ describe("createBoundaryHandler — the rest every session reads", () => {
     expect(second).toBeUndefined();
     expect(deps.setModel).toHaveBeenCalledTimes(1);
     expect(said(secondCtx)).toMatch(/resting/i);
+  });
+
+  it("an account that answers doesn't rest any more, and the next switch takes it", async () => {
+    const d = dir();
+    const rests = createRestStore(d, () => {});
+    rests.mark("b", NOW + 7_200_000, NOW, { why: "limit", reset: NOW + 7_200_000 });
+    rests.mark("c", NOW + 7_200_000, NOW, { why: "limit", reset: NOW + 7_200_000 });
+    const turn = makePreAnnounce({ rests, now: () => NOW });
+    // A chat that is on b, whatever the file says. Its failures and stops end no rest.
+    const onB = makeContext({ model: { provider: "b", id: "m2" } });
+    await turn({ outcome: "error", message: { role: "assistant", provider: "b" } }, onB);
+    await turn({ outcome: "aborted", message: { role: "assistant", provider: "b" } }, onB);
+    expect(rests.isResting("b", NOW)).toBe(true);
+    await turn({ outcome: "completed", message: { role: "assistant", provider: "b" } }, onB);
+    expect(readRests(d, () => {}, NOW)).toEqual({ c: NOW + 7_200_000 });
+
+    // Another session, with a store of its own on the same directory.
+    const deps = makeDeps({ rests: createRestStore(d, () => {}), now: () => NOW });
+    await createBoundaryHandler(deps)(
+      event(),
+      makeContext({
+        branch: [errored("429 Too Many Requests")],
+        scopedModels: scoped(["a/m1", "c/m3", "b/m2"]),
+        available: ["a/m1", "b/m2", "c/m3"],
+      }),
+    );
+    expect(deps.setModel).toHaveBeenCalledWith({ provider: "b", id: "m2" });
   });
 
   it("a bare 429 switches this turn and writes no shared rest", async () => {

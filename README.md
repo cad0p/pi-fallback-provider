@@ -532,7 +532,7 @@ episode count are the same `settle.ts` loop the CLI runs.
   account is out of credit, or the account is signed out — marks the failed
   account resting until the reset time in the error text (`Resets in 5h 18m`,
   `resets 5pm (UTC)`, `try again in 20s`, `retry-after: 120`, ISO timestamps;
-  else one hour, or 24 hours for a signed-out account);
+  else one hour, or five minutes for an account that is out of credit or signed out);
 - a **bare rate limit** — a 429 or "too many requests" naming no reset time —
   rests `process` for one minute and writes nothing to the host's store, so two
   accounts that both answer 429 cannot switch back and forth (owner rule 5);
@@ -760,8 +760,10 @@ cause is known, `"about": { "why": "limit" | "credit" | "signed-out" | "refused"
 — both the CLI and Pi Roam's half write it, so the sentence said when every
 account rests can name each account's reason and what ends it. **To clear a
 rest, delete that account's file** (or the whole `fallback-rests` directory to
-forget them all); nothing else is needed. A missing or unreadable file is simply
-no rest, and a rest ends by itself at its time. A bare rate limit (a 429 or "too
+forget them all); nothing else is needed. You should not have to: a rest ends by
+itself at its time, and at once when the account answers in any session, and an
+account that is signed out or out of credit is asked again after five minutes. A
+missing or unreadable file is simply no rest. A bare rate limit (a 429 or "too
 many requests" with no reset time) is never written there: it only moves the
 current turn to the next account.
 

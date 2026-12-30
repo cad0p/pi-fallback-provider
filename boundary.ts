@@ -433,11 +433,17 @@ export function createPreAnnounceHandler(
     now?: () => number;
   },
 ): (
-  event: { outcome: "completed" | "aborted" | "error" },
+  event: { outcome: "completed" | "aborted" | "error"; message?: { role?: string; provider?: string } },
   ctx: BoundaryContextLike,
 ) => Promise<void> {
   const now = deps.now ?? Date.now;
   return async (event, ctx) => {
+    // AN ACCOUNT THAT ANSWERED DOESN'T REST, for any session, as in the durable half (clearRestFor). A switch never asks
+    // a resting account, so only a chat that is already on it can find out. A bare rate limit's minute is left to expire.
+    if (event.outcome === "completed") {
+      const account = event.message?.provider ?? ctx.model?.provider;
+      if (account !== undefined) deps.rests?.clear(account);
+    }
     try {
       // Episode bookkeeping is behavior (it feeds the boundary delay), so it
       // runs even when there is no UI to render the banner.

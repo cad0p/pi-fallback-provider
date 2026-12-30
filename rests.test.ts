@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { MAX_REST_MS } from "./classify";
+import { MAX_REST_MS, SIGNED_OUT_REST_MS } from "./classify";
 import { clearRest, createRestStore, pruneRests, readRests, restFile, restsDir, writeRest } from "./rests";
 
 // The store every session on one machine reads: one file per account, so a mark
@@ -47,6 +47,43 @@ describe("the shared rest store", () => {
     expect(first.entries(NOW)).toEqual({ "opencode-go-5": { until: Date.UTC(2027, 0, 1), why: "refused" } });
     // A new process reads the same file and keeps the reason.
     expect(createRestStore(dir, warn).entries(NOW)["opencode-go-5"]?.why).toBe("refused");
+  });
+
+  describe("a signed-out rest of the old length, a day", () => {
+    const DAY = 86_400_000;
+    /** `a`'s file as an older version left it an hour before NOW. */
+    const left = (content: object): void => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(restFile(dir, "a"), JSON.stringify(content), "utf-8");
+      const written = new Date(NOW - 3_600_000);
+      utimesSync(restFile(dir, "a"), written, written);
+    };
+
+    it.each([
+      ["without a reason", { a: NOW - 3_600_000 + DAY - 9 }],
+      ["with its reason", { about: { why: "signed-out" }, a: NOW - 3_600_000 + DAY }],
+    ])("%s is over: no rest, no obstacle to a new one, and prune deletes its file", (_name, content) => {
+      left(content);
+      const store = createRestStore(dir, warn);
+      expect(store.read(NOW)).toEqual({});
+      expect(store.entries(NOW)).toEqual({});
+      store.mark("a", NOW + SIGNED_OUT_REST_MS, NOW, { why: "signed-out" });
+      expect(store.entries(NOW)).toEqual({ a: { until: NOW + SIGNED_OUT_REST_MS, why: "signed-out" } });
+      left(content);
+      store.prune(NOW);
+      expect(existsSync(restFile(dir, "a"))).toBe(false);
+    });
+
+    it.each([
+      ["a time the provider named", { about: { why: "signed-out", reset: NOW + DAY }, a: NOW + DAY }],
+      ["a day of another reason", { about: { why: "limit" }, a: NOW - 3_600_000 + DAY }],
+      ["another length without a reason", { a: NOW + 5 * DAY }],
+    ])("%s stays", (_name, content) => {
+      left(content);
+      const store = createRestStore(dir, warn);
+      store.prune(NOW);
+      expect(store.read(NOW)).toEqual({ a: content.a });
+    });
   });
 
   it("a rest that is over is not a rest, and prune deletes its file", () => {
