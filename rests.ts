@@ -25,7 +25,9 @@
  * optimisation, and a failed one must cost a retry, not the session. Every rest
  * is clamped to at most MAX_REST_MS (90 days) when it is written and when it is
  * read, so no typo or hostile date can hold an account for years. A rest ends by
- * itself: it is a time, judged against the caller's clock.
+ * itself: it is a time, judged against the caller's clock. It ends sooner when the
+ * account answers in any session, and a signed-out rest of the old length, a day,
+ * is over as soon as it is read (standing()).
  *
  * TO CLEAR ONE BY HAND: delete that account's file (or empty the directory to
  * forget every rest). Nothing else is needed; the next read sees no rest.
@@ -34,9 +36,9 @@
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { clampedUntil } from "./classify.ts";
+import { clampedUntil, OLD_SIGNED_OUT_REST_MS } from "./classify.ts";
 import type { RestWhy } from "./classify.ts";
-import { markResting as markIn, restEntry } from "./policy.ts";
+import { isOldSignedOutRest, markResting as markIn, restEntry } from "./policy.ts";
 import type { RestingEntry, RestingStored } from "./policy.ts";
 
 /** The directory of per-account rests inside the pi agent directory. */
@@ -195,7 +197,29 @@ export function readRest(dir: string, account: string, warn: Warn = () => {}, no
   }
   const until = (parsed as Record<string, unknown>)[account];
   if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
-  return clampedUntil(until, now);
+  return standing(path, parsed, until, now);
+}
+
+/** How far a file's own time may lie from the moment its rest was counted from. */
+const WRITE_SLACK_MS = 60_000;
+
+/**
+ * When the rest in `path` ends, clamped, or undefined when it is over. A signed-out rest of a day is over whatever its
+ * time says (policy.ts, isOldSignedOutRest). Before 2026-12-28 the CLI wrote no reason, and a session that has run since
+ * then still writes none: there, a rest that ends a day after its file was written is taken for a signed-out one. Taking
+ * another for it costs one request, and the answer to that one writes the rest anew.
+ */
+function standing(path: string, parsed: object, until: number, now: number): number | undefined {
+  const held = clampedUntil(until, now);
+  if (held === undefined) return undefined;
+  const about = aboutOf(parsed);
+  if (isOldSignedOutRest({ until: held, ...about }, now)) return undefined;
+  if (about.why !== undefined || about.reset !== undefined) return held;
+  try {
+    return Math.abs(until - statSync(path).mtimeMs - OLD_SIGNED_OUT_REST_MS) < WRITE_SLACK_MS ? undefined : held;
+  } catch {
+    return undefined; // another session ended it just now
+  }
 }
 
 /** Why an account rests, when its file says it. */
@@ -209,12 +233,15 @@ const WHYS: ReadonlySet<unknown> = new Set<RestWhy>(["limit", "credit", "signed-
 
 /** The `about` of one account's file; a file without one, or one that can't be read, says nothing. */
 function readAbout(dir: string, account: string): About {
-  let about: unknown;
   try {
-    about = (JSON.parse(readFileSync(restFile(dir, account), "utf-8")) as { about?: unknown } | null)?.about;
+    return aboutOf(JSON.parse(readFileSync(restFile(dir, account), "utf-8")));
   } catch {
     return {}; // readRest and readRests warn about a broken file
   }
+}
+
+function aboutOf(parsed: unknown): About {
+  const about = (parsed as { about?: unknown } | null)?.about;
   if (about === null || typeof about !== "object") return {};
   const { why, reset } = about as { why?: unknown; reset?: unknown };
   return {
@@ -256,7 +283,7 @@ export function readRests(dir: string, warn: Warn = () => {}, now: number = Date
     for (const [account, until] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof until !== "number" || !Number.isSafeInteger(until)) continue;
       if (account === "" || account.length > 256) continue;
-      const held = clampedUntil(until, now);
+      const held = standing(path, parsed, until, now);
       if (held === undefined) continue;
       const existing = out[account];
       out[account] = existing !== undefined && existing > held ? existing : held;
@@ -313,7 +340,7 @@ export function clearRest(dir: string, account: string, warn: Warn = () => {}): 
 }
 
 /**
- * Delete the rest files that are over at `now`. A rest is a time, so an expired
+ * Delete the rest files that are over at `now` (standing()). Such a
  * file is dead weight; this is the only place a read-shaped operation deletes
  * anything, and it deletes only what has already expired.
  */
@@ -334,8 +361,8 @@ export function pruneRests(dir: string, now: number, warn: Warn = () => {}): voi
       continue; // unreadable files are left for the read path's warning
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-    const entries = Object.entries(parsed as Record<string, unknown>);
-    const alive = entries.some(([, until]) => typeof until === "number" && Number.isSafeInteger(until) && until > now);
+    const file = parsed;
+    const alive = Object.values(file).some((until) => typeof until === "number" && Number.isSafeInteger(until) && standing(path, file, until, now) !== undefined);
     if (alive) continue;
     try {
       unlinkSync(path);

@@ -769,6 +769,15 @@ describe("durable account switching", () => {
     expect(restAt(host, "anthropic")).toBe(NOW + 3600_000);
   });
 
+  it("goes on with an account whose stored rest is a signed-out one of the old length, a day", async () => {
+    const { host, conv, ext } = setup();
+    const stored: Record<string, unknown> = { "anthropic-2": { until: NOW + 80_000_000, why: "signed-out" } };
+    host.restingStore = stored as Record<string, number>;
+    await fire(host, ext, conv.failRun("anthropic", "quota exceeded", "t1"));
+    expect(conv.modelRef.provider).toBe("anthropic-2");
+    expect(host.restingStore["anthropic-2"]).toBeUndefined();
+  });
+
   it("keeps the failed attempt out of the model's context and injects no user message", async () => {
     const { host, conv, ext } = setup();
     const signal = conv.failRun("anthropic", "quota exceeded", "t1");

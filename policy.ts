@@ -19,7 +19,7 @@
  * for sleepAbortable), so a durable host can import this module.
  */
 
-import type { RestWhy } from "./classify.ts";
+import { SIGNED_OUT_REST_MS, type RestWhy } from "./classify.ts";
 
 /** Default inter-attempt backoff base (ms); `0` disables the delay. */
 export const DEFAULT_DELAY_MS = 2_000;
@@ -321,11 +321,22 @@ export function clearResting(resting: Record<string, RestingStored>, account: st
   delete resting[account];
 }
 
-/** Drop every rest that has already expired at `now`. */
+/** Two processes read the clock a moment apart: a rest just written may end this much later than its length from `now`. */
+const CLOCK_SLACK_MS = 60_000;
+
+/**
+ * Whether a rest is a signed-out one of the length it had until 2026-12-30, a day. Without a time from the provider
+ * none is written that long any more, so it is over: the account is asked again, and rests anew if it is still signed out.
+ */
+export function isOldSignedOutRest(entry: RestingEntry, now: number): boolean {
+  return entry.why === "signed-out" && entry.reset === undefined && entry.until > now + SIGNED_OUT_REST_MS + CLOCK_SLACK_MS;
+}
+
+/** Drop every rest that is over at `now`. */
 export function pruneResting(resting: Record<string, RestingStored>, now: number): void {
   for (const account of Object.keys(resting)) {
     const entry = restEntry(resting, account);
-    if (entry === undefined || entry.until <= now) delete resting[account];
+    if (entry === undefined || entry.until <= now || isOldSignedOutRest(entry, now)) delete resting[account];
   }
 }
 
