@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,30 +8,31 @@ import { createSpentHandler, lastErroredAssistantMessage } from "./boundary";
 import type { BoundaryContextLike } from "./boundary";
 import { withUsedUp } from "./policy";
 import { scopedEntries } from "./test-fakes";
-import { readUsedUp, USED_UP_FILE, USED_UP_MAX_AGE_MS } from "./used-up";
+import { readUsedUp, USED_UP_DIR, USED_UP_MAX_AGE_MS } from "./used-up";
 
 const NOW = Date.UTC(2026, 11, 30, 1, 0, 0);
 const HOUR = 3_600_000;
 
-describe("the used-up file", () => {
+describe("the used-up files", () => {
   const dir = mkdtempSync(join(tmpdir(), "fb-used-up-"));
-  const write = (value: unknown) => writeFileSync(join(dir, USED_UP_FILE), typeof value === "string" ? value : JSON.stringify(value));
+  const write = (name: string, value: unknown) => {
+    mkdirSync(join(dir, USED_UP_DIR), { recursive: true });
+    writeFileSync(join(dir, USED_UP_DIR, name), typeof value === "string" ? value : JSON.stringify(value));
+  };
 
-  it("is nobody's knowledge when it is missing or broken", () => {
+  it("are nobody's knowledge when they are missing or broken", () => {
     expect(readUsedUp(dir, NOW)).toEqual({});
-    write("{ broken");
-    expect(readUsedUp(dir, NOW)).toEqual({});
-    write([1]);
+    write("broken.json", "{ broken");
+    write("list.json", [1]);
+    write("null.json", null);
     expect(readUsedUp(dir, NOW)).toEqual({});
   });
 
-  it("names the accounts that are used up now, by a read of the last day", () => {
-    write({
-      spent: { until: NOW + HOUR, at: NOW - 60_000 },
-      back: { until: NOW - 1, at: NOW - 60_000 },
-      old: { until: NOW + HOUR, at: NOW - USED_UP_MAX_AGE_MS - 1 },
-      odd: null,
-    });
+  it("name the accounts that are used up now, by a read of the last day", () => {
+    write("spent.json", { account: "spent", until: NOW + HOUR, at: NOW - 60_000 });
+    write("back.json", { account: "back", until: NOW - 1, at: NOW - 60_000 });
+    write("old.json", { account: "old", until: NOW + HOUR, at: NOW - USED_UP_MAX_AGE_MS - 1 });
+    write("half.json.12.tmp", { account: "half", until: NOW + HOUR, at: NOW });
     expect(readUsedUp(dir, NOW)).toEqual({ spent: { until: NOW + HOUR, why: "limit", reset: NOW + HOUR } });
   });
 
