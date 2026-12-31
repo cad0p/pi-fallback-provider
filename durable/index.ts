@@ -812,10 +812,21 @@ const THINKING_LEVELS: ReadonlySet<string> = new Set(["off", "minimal", "low", "
 /** One entry of a scope, with the thinking level written after it. */
 type ScopeEntry = ScopedModelLike & { readonly thinking?: string };
 
-/** Whether "pattern" (a provider, "*" for any letters) names the row "base". */
+/** Whether "pattern" (a provider, "*" for any letters) names the row "base". Read piece by piece, never as a RegExp:
+ * a list can come from a project's own file, and one with many stars would hold the chat still. */
 function namesRow(pattern: string, base: string): boolean {
-  const parts = pattern.toLowerCase().split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`^${parts.join(".*")}$`).test(base.toLowerCase());
+  const name = base.toLowerCase();
+  const [first = "", ...rest] = pattern.toLowerCase().split("*");
+  const last = rest.pop();
+  if (last === undefined) return name === first;
+  if (!name.startsWith(first)) return false;
+  let at = first.length;
+  for (const piece of rest) {
+    const found = name.indexOf(piece, at);
+    if (found < 0) return false;
+    at = found + piece.length;
+  }
+  return name.length - last.length >= at && name.endsWith(last);
 }
 
 /** The ordered model scope as the shared policy walk reads it: each entry parsed
