@@ -19,11 +19,11 @@
 // WHY THE STORE AND NOT A PLATFORM CALL: this build's plugin format carries one
 // durable (worker) half and no server facet, and the only list of providers a
 // worker may hold (SessionModels.list) is keyed by a workspace id a worker
-// cannot see. The reads below are two SELECTs, read-only, of columns the Pi keeps
+// cannot see. The reads below are a few SELECTs, read-only, of columns the Pi keeps
 // for its own settings page. If a build ever hands a worker the provider rows,
 // this file is what it replaces.
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { MISTRAL_PLAN_ROW } from "../billing.ts";
@@ -31,10 +31,18 @@ import { MISTRAL_PLAN_ROW } from "../billing.ts";
 /** One kept model provider, as the Pi's things table holds it; `name` is what a person reads in the picker and under the composer. */
 export type ProviderThing = { readonly thing: string; readonly kind: string; readonly name?: string };
 
-/** The kept model providers the models.json entries made, archived ones left out
+/** The kept model providers the models.json entries made, each with the place it is in, archived ones left out
  * (an entry removed while its thing still stands). */
 export const PROVIDER_ROWS_SQL =
-  "select thing, kind, name from \"pi.things.store:pi.things.things\" where keptFile = 'models.json' and kind like 'pi.providers.%' and archivedAt = 0";
+  "select thing, kind, name, (select workspace from \"pi.things.store:pi.things.places\" p where p.thing = t.thing) as place " +
+  "from \"pi.things.store:pi.things.things\" t where keptFile = 'models.json' and kind like 'pi.providers.%' and archivedAt = 0";
+
+/** A place's path: its own id and those above it, each followed by a slash. */
+const PATH_SQL = "select pathText from \"pi.things.store:pi.things.workspaces\" where workspace = ?";
+
+/** What a shared chat's place says of the project it was made from (piercloud's patch 0181 of Pi Roam). */
+const MADE_FROM = "thing/project:";
+const MADE_FROM_SQL = "select itemKey from \"pi.things.store:pi.things.switches\" where workspace = ? and shown = 1 and itemKey like 'thing/project:%'";
 
 /** The Pi's own id: its root workspace's, the namespace of every kept thing's id. */
 export const PI_ID_SQL = "select workspace as pi from \"pi.things.store:pi.things.workspaces\" where kind = 'pi.things.pi'";
@@ -120,15 +128,29 @@ export function providerNaming(pi: string | undefined, rows: readonly ProviderTh
 }
 
 /**
- * The naming of the Pi whose session worker runs in `workerDir`, read from its
- * store, read-only. Throws when the store cannot be read: the caller reports it and
+ * The places whose things one session can use: those above it, and for a shared chat the project it was made from, whose
+ * accounts it has too. A provider kept in another project is not the session's: Pi Roam refuses it, and the turn is lost.
+ */
+function placesOf(db: DatabaseSync, session: string): Set<string> {
+  const path = (place: string): string[] =>
+    ((db.prepare(PATH_SQL).get(place) as { readonly pathText: string } | undefined)?.pathText ?? "").split("/").filter((id) => id !== "");
+  const above = path(session);
+  const from = above.flatMap((place) => (db.prepare(MADE_FROM_SQL).all(place) as { readonly itemKey: string }[]).map((row) => row.itemKey.slice(MADE_FROM.length)));
+  return new Set([...above, ...from.flatMap(path)]);
+}
+
+/**
+ * The naming of the Pi whose session worker runs in `workerDir`, with the providers
+ * that session can use, read from its store, read-only. Throws when the store cannot be read: the caller reports it and
  * then names nothing.
  */
 export function readProviderNaming(workerDir: string, accounts: readonly string[]): ProviderNaming {
   const db = new DatabaseSync(piStoreFile(workerDir), { readOnly: true });
   try {
     const root = db.prepare(PI_ID_SQL).get() as { readonly pi: string } | undefined;
-    return providerNaming(root?.pi, db.prepare(PROVIDER_ROWS_SQL).all() as ProviderThing[], accounts);
+    const places = placesOf(db, basename(workerDir)).add(root?.pi ?? "");
+    const rows = db.prepare(PROVIDER_ROWS_SQL).all() as (ProviderThing & { readonly place: string | null })[];
+    return providerNaming(root?.pi, rows.filter(({ place }) => place !== null && places.has(place)), accounts);
   } finally {
     db.close();
   }

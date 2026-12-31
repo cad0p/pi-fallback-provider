@@ -661,7 +661,9 @@ Roam's own sign-ins, in the order set on the plugin's page. The release's archiv
 its accounts in files: it contributes the extension through
 `HarnessPlugins`, reads account groups from `/etc/pi/accounts.json`
 (`{ "providers": { "<row>": { "order": [...], "auto": true, "accounts": [...] } } }`,
-or the root object as the row map) and the model scope from the same
+or the root object as the row map; a row's
+`"projects": { "<project's id>": ["<account>", ...] }` are accounts of one project
+each: only its chats have them, before the row's own order) and the model scope from the same
 document's
 `"models": { "order": ["<row>/<model-id>", ...], "auto": false }`.
 `/etc/pi/model-list.json` (or the file `PC_MODEL_LIST_FILE` names),

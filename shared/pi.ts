@@ -32,6 +32,9 @@ export type PiAccountGroup = {
   readonly order: readonly string[];
   readonly auto: boolean;
   readonly accounts: readonly PiAccountInfo[];
+  /** The accounts that are for one project of the Pi each. They stand beside the list ("projects": {"<project>": [ids]}),
+   * so nothing offers one to a chat that did not ask `withOwn` first. */
+  readonly own?: readonly string[];
 };
 
 type RawEntry = Record<string, unknown>;
@@ -94,12 +97,25 @@ export function parseAccountsJson(text: string): PiAccountGroup[] {
     if (order.length === 0) {
       for (const account of accounts) if (!order.includes(account.id)) order.push(account.id);
     }
-    if (order.length === 0) continue;
+    const own = [...new Set(Object.values(asRecord(entry.projects) ?? {}).flat())].filter(
+      (id): id is string => typeof id === "string" && id !== "" && !order.includes(id),
+    );
+    if (order.length === 0 && own.length === 0) continue;
     const known = new Map(accounts.map((account) => [account.id, account]));
     const filled = order.map((id) => known.get(id) ?? { id, servable: true });
-    groups.push({ base, order, auto: entry.auto !== false, accounts: filled });
+    groups.push({ base, order, auto: entry.auto !== false, accounts: filled, ...(own.length === 0 ? {} : { own }) });
   }
   return groups;
+}
+
+/** The groups as one chat has them: the accounts of its own project first, then everybody's. `here` says whether the
+ * chat can use an account; one that is for another project is left out, whatever the document says. */
+export function withOwn(groups: readonly PiAccountGroup[], here: (account: string) => boolean): PiAccountGroup[] {
+  return groups.flatMap(({ base, order, auto, accounts, own = [] }) => {
+    const mine = own.filter(here);
+    if (mine.length + order.length === 0) return [];
+    return [{ base, auto, order: [...mine, ...order], accounts: [...mine.map((id) => ({ id, servable: true })), ...accounts] }];
+  });
 }
 
 /** The person's ordered MODEL list, as the same document carries it: what the
