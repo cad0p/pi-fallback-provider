@@ -21,18 +21,31 @@ describe("readProviderNaming (the store of the Pi whose worker asks)", () => {
   });
 
   /** A Pi served from a folder of its own, as a slice's is: its store, and one session worker's folder. */
-  const servedPi = (rows: readonly { thing: string; kind: string; keptFile?: string; archivedAt?: number }[]): string => {
+  const SESSION = "01a2a501-51b4-7685-b39a-d6413a3700a3";
+  const servedPi = (
+    rows: readonly { thing: string; kind: string; keptFile?: string; archivedAt?: number; place?: string }[],
+    above: readonly string[] = [],
+    madeFrom?: string,
+  ): string => {
     const pi = mkdtempSync(join(tmpdir(), "served-pi-"));
     made.push(pi);
     mkdirSync(join(pi, "server"));
     const db = new DatabaseSync(join(pi, "server", "store.sqlite"));
-    db.exec('create table "pi.things.store:pi.things.workspaces" (workspace text, kind text)');
+    db.exec('create table "pi.things.store:pi.things.workspaces" (workspace text, kind text, pathText text)');
+    db.exec('create table "pi.things.store:pi.things.places" (thing text, workspace text)');
+    db.exec('create table "pi.things.store:pi.things.switches" (workspace text, itemKey text, shown integer)');
     db.exec('create table "pi.things.store:pi.things.things" (thing text, kind text, name text, keptFile text, archivedAt integer)');
-    db.prepare('insert into "pi.things.store:pi.things.workspaces" values (?, ?)').run(PI, "pi.things.pi");
+    const place = db.prepare('insert into "pi.things.store:pi.things.workspaces" values (?, ?, ?)');
+    place.run(PI, "pi.things.pi", PI + "/");
+    for (const project of ["one", "two", "shared"]) place.run(project, "pi.coding.project", PI + "/" + project + "/");
+    place.run(SESSION, "pi.sessions.session", [PI, ...above, SESSION, ""].join("/"));
+    if (madeFrom !== undefined) db.prepare('insert into "pi.things.store:pi.things.switches" values (?, ?, 1)').run(above[0]!, "thing/project:" + madeFrom);
     const add = db.prepare('insert into "pi.things.store:pi.things.things" values (?, ?, ?, ?, ?)');
     for (const row of rows) add.run(row.thing, row.kind, row.thing, row.keptFile ?? "models.json", row.archivedAt ?? 0);
+    const put = db.prepare('insert into "pi.things.store:pi.things.places" values (?, ?)');
+    for (const row of rows) put.run(row.thing, row.place ?? PI);
     db.close();
-    const worker = join(pi, "workers", "01a2a501-51b4-7685-b39a-d6413a3700a3");
+    const worker = join(pi, "workers", SESSION);
     mkdirSync(worker, { recursive: true });
     return worker;
   };
@@ -50,6 +63,20 @@ describe("readProviderNaming (the store of the Pi whose worker asks)", () => {
     const own = { ...kept(COMPATIBLE, "fake-2"), keptFile: "other.json" };
     const naming = readProviderNaming(servedPi([archived, own]), ["fake", "fake-2"]);
     expect([naming.idOf("fake"), naming.idOf("fake-2")]).toEqual([undefined, undefined]);
+  });
+
+  it("has a project's account only for that project's chats, and for a shared chat made from it", () => {
+    const rows = [kept(COMPATIBLE, "fake"), { ...kept(COMPATIBLE, "fake-2"), place: "one" }];
+    const has = (...where: [above?: readonly string[], madeFrom?: string]) => {
+      const naming = readProviderNaming(servedPi(rows, ...where), ["fake", "fake-2"]);
+      return ["fake", "fake-2"].filter((account) => naming.idOf(account) !== undefined);
+    };
+    expect(has(["one"])).toEqual(["fake", "fake-2"]);
+    expect(has(["one", "a-chat"])).toEqual(["fake", "fake-2"]);
+    expect(has(["two"])).toEqual(["fake"]);
+    expect(has()).toEqual(["fake"]);
+    expect(has(["shared"], "one")).toEqual(["fake", "fake-2"]);
+    expect(has(["shared"], "two")).toEqual(["fake"]);
   });
 
   it("throws on a store that is not there, and makes none", () => {

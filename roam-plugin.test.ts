@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { parseAccountsJson, parseModelList, parseModelScope, readModelList } from "./shared/pi";
+import { parseAccountsJson, parseModelList, parseModelScope, readModelList, withOwn } from "./shared/pi";
 
 describe("parseModelScope (the person's ordered model list)", () => {
   it("reads <row>/<model-id> entries and is off unless auto is exactly true", () => {
@@ -137,6 +137,24 @@ describe("parseAccountsJson", () => {
       },
       { base: "openai", order: ["openai"], auto: false, accounts: [{ id: "openai", servable: true }] },
     ]);
+  });
+
+  it("keeps the accounts of one project beside the list, and gives them first to who has them", () => {
+    const groups = parseAccountsJson(
+      JSON.stringify({
+        rows: {
+          anthropic: { order: ["anthropic"], accounts: ["anthropic"], projects: { one: ["anthropic-2"], two: ["anthropic-3"] } },
+          mistral: { order: [], accounts: [], projects: { two: ["mistral"] } },
+        },
+      }),
+    );
+    expect(groups.map(({ order, own }) => [order, own])).toEqual([
+      [["anthropic"], ["anthropic-2", "anthropic-3"]],
+      [[], ["mistral"]],
+    ]);
+    const seen = (here: string[]) => withOwn(groups, (id) => here.includes(id)).map(({ order, accounts }) => [order, accounts.map(({ id }) => id)]);
+    expect(seen(["anthropic", "anthropic-2"])).toEqual([[["anthropic-2", "anthropic"], ["anthropic-2", "anthropic"]]]);
+    expect(seen([])).toEqual([[["anthropic"], ["anthropic"]]]);
   });
 
   it("reads the root row map and accounts as strings or a map", () => {

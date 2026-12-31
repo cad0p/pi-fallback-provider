@@ -12,7 +12,7 @@ import { parseMarks, type RequestMark } from "./billing.ts";
 import type { ConversationIdLike, ModelRefLike, ModelScopeLike } from "./durable/index.ts";
 import { createRestStore, restsDir, type RestStore } from "./rests.ts";
 import { type AccountsSource, accountsWorker } from "./roam-host.ts";
-import { accountsFilePath, parseAccountsJson, parseModelScope, readModelList } from "./shared/pi.ts";
+import { accountsFilePath, parseAccountsJson, parseModelScope, readModelList, withOwn } from "./shared/pi.ts";
 import { providerNaming, readProviderNaming, type ProviderNaming } from "./shared/providers.ts";
 import { readUsedUp } from "./used-up.ts";
 
@@ -87,7 +87,7 @@ function providerNamingNow(workerDir: string): ProviderNaming {
   if (namingMemo !== undefined && now - namingMemo.at < NAMING_MEMO_MS) return namingMemo.naming;
   let naming = providerNaming(undefined, [], []);
   try {
-    const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id)]);
+    const accounts = readGroups().flatMap((group) => [...group.order, ...group.accounts.map((account) => account.id), ...(group.own ?? [])]);
     naming = readProviderNaming(workerDir, accounts);
   } catch (error) {
     try {
@@ -132,7 +132,7 @@ function piercloudSource(workerDir: () => string): AccountsSource {
     usedUp: (now) => readUsedUp(agentDir(), now),
     accounts: {
       labelOf: (account: string) => providerNamingNow(workerDir()).labelOf(account),
-      groups: () => readGroups(),
+      groups: () => withOwn(readGroups(), (account) => providerNamingNow(workerDir()).idOf(account) !== undefined),
       // WHICH ACCOUNT A CONVERSATION IS ON, in the document's language: the failed
       // message cannot say it on a Roam (its provider is the provider TYPE, see
       // shared/providers.ts), so the adapter — the only side that knows its own
