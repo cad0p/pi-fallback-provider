@@ -542,11 +542,15 @@ function wentOnWith(state: CoreState, list: string, index: number, length: numbe
 const modelList = (conversationId: ConversationIdLike): string => `${String(conversationId)}:models`;
 const accountList = (conversationId: ConversationIdLike, base: string): string => `${String(conversationId)}:${base}`;
 
+/** What a press on Try again leaves in a chat of a piercloud's Pi Roam (cad0p/pc-tenant patch 0193), beside the run it starts. */
+const TRIED_AGAIN_KIND = "pi.sessions.tried-again";
+
 /** Whether a turn begins at this entry: a message to the agent. pi-durable stores
  * one as `pi.user`; Pi Roam's harness as `pi.harness.input`, or under a plugin's
- * own kind with its mark in the data (a webhook's news, a widget's send). */
+ * own kind with its mark in the data (a webhook's news, a widget's send). A piercloud's
+ * Try again adds no message: its press leaves an entry of its own, and asks as anew. */
 function beginsTurn(entry: EntryLike): boolean {
-  if (entry.kind === "pi.user" || entry.kind === "pi.harness.input") return true;
+  if (entry.kind === "pi.user" || entry.kind === "pi.harness.input" || entry.kind === TRIED_AGAIN_KIND) return true;
   return (entry.data as { harness?: unknown } | null | undefined)?.harness === "drawn";
 }
 

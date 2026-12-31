@@ -991,7 +991,8 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     ["pi.user", undefined],
     ["pi.harness.input", undefined],
     ["pc.news", { harness: "drawn" }],
-  ])("a message stored as %s begins a new turn, so earlier failures don't count", async (kind, data) => {
+    ["pi.sessions.tried-again", { by: "person-1" }],
+  ])("an entry of the kind %s begins a new turn, so earlier failures don't count", async (kind, data) => {
     const accounts = ["anthropic", "anthropic-2", "anthropic-3"];
     const { host, conv, ext } = setup([{ base: "anthropic", order: accounts, auto: true, accounts: accounts.map((id) => ({ id })) }]);
     const say = (id: string) => conv.entriesList.push({ id, kind, data, model: [{ role: "user", content: "again" }] });
@@ -1001,6 +1002,24 @@ describe("durable model fallback (the person's ordered model scope)", () => {
     }
     expect(conv.configured.map(({ provider }) => provider)).toEqual(["anthropic-2", "anthropic-3", "anthropic"]);
     expect(conv.lines.map((line) => line.kind)).toEqual(accounts.map(() => SWITCH_LINE_KIND));
+  });
+
+  it("looks for an account with room after Try again, once the chat had said that every account is resting", async () => {
+    const { host, conv, ext } = setup(ROWS);
+    await exhaustAnthropic(host, conv, ext);
+    expect(conv.lines.at(-1)!.kind).toBe(RESTING_LINE_KIND);
+    const before = conv.lines.length;
+
+    // The same failure without a press: the chat has said it already.
+    await fire(host, ext, conv.failRun("anthropic-2", LIMIT, "t3"));
+    expect(conv.lines).toHaveLength(before);
+
+    host.modelScopeState = { order: SCOPE.order, auto: true };
+    conv.entriesList.push({ id: "tried-1", kind: "pi.sessions.tried-again", data: { by: "person-1" } });
+    const third = conv.failRun("anthropic-2", LIMIT, "t4");
+    await fire(host, ext, third);
+    expect(conv.configured.at(-1)).toEqual({ provider: "openai-codex", modelId: "gpt-5.1-codex" });
+    expect(conv.lines.at(-1)!.kind).toBe(MODEL_SWITCH_LINE_KIND);
   });
 
   it("writes the model line and the continue once, however often the run end arrives", async () => {
