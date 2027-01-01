@@ -1555,8 +1555,8 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
 
   it("still says the account was removed when the row keeps another account", async () => {
     // A multi-account row: the person's document still names the row (its other account is here) while the account the
-    // chat was on is gone. The sentence shows the row on both sides here, so a "no longer offered" would be a claim
-    // about a model that never moved — the removal is the fact.
+    // chat was on is gone. The `from` side is the row, so nothing on it says which account left; only the document can
+    // tell this from a model that is not offered any more, and the removal is the fact.
     const host = new FakeHost();
     host.groups = [
       { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },

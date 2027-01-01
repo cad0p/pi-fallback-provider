@@ -2373,7 +2373,10 @@ function movedReason(groups: readonly AccountGroup[], provider: string): ModelMo
   if (groups.length === 0) return "not-offered";
   const group = findGroup(groups, provider);
   if (group === undefined) return "removed";
-  return orderOf(group).includes(provider) ? "not-offered" : "removed";
+  // The same membership `findGroup` reads, so the two cannot disagree about an account the document lists only as one of
+  // its row's accounts (both shipped hosts fill `order` from `accounts`, but the shape allows either).
+  const here = orderOf(group).includes(provider) || (group.accounts ?? []).some((account) => account.id === provider);
+  return here ? "not-offered" : "removed";
 }
 
 /** The person's accounts document, or nothing: a host whose read fails has said nothing about the accounts, and that is
@@ -2381,7 +2384,8 @@ function movedReason(groups: readonly AccountGroup[], provider: string): ModelMo
 async function groupsOf(host: AccountsHost): Promise<readonly AccountGroup[]> {
   try {
     return (await host.accounts?.groups?.()) ?? [];
-  } catch {
+  } catch (error) {
+    log(host, `fallback-accounts: the accounts are unreadable: ${errorTextOf(error)}`);
     return [];
   }
 }
