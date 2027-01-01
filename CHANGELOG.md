@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #140)
+
+
 ## [0.3.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
