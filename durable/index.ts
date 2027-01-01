@@ -2318,7 +2318,9 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
       log(host, `fallback-accounts: the moved chat ${String(move.conversation)} is not here`);
       return;
     }
-    const groups = (await host.accounts?.groups?.()) ?? [];
+    // A read that fails says nothing about the person's accounts, so the line still goes out (the move happened): an
+    // empty document below is answered with the weaker of the two reasons, never with a removal that did not happen.
+    const groups = await groupsOf(host);
     const from = `${rowOf(groups, move.from.provider)}/${move.from.model}`;
     const to = `${rowOf(groups, move.to.provider)}/${move.to.model}`;
     const reason = movedReason(groups, move.from.provider);
@@ -2359,11 +2361,29 @@ const MOVED_REASONS: Readonly<Record<ModelMovedReason, string>> = {
 /**
  * WHICH of the two it is comes from the half's own accounts document, never from the host: Pi Roam only knows that it
  * does not compose the model the chat was on (an account removed, a model dropped or renamed out of its provider, a
- * provider narrowed in Settings), so a sentence picked there would say "removed" for states that are not removals. An
- * account the document still names is here; one it does not name was taken away, or never was.
+ * provider narrowed in Settings), so a sentence picked there would say "removed" for states that are not removals.
+ *
+ * THE ACCOUNT IS THE TEST, not only its row: a row that keeps another account is still in the document while the account
+ * the chat was on is gone (a multi-account row is this half's ordinary case), and the row's name is what the sentence
+ * shows, so that one is a removal all the same. An account the document still names is here; one it does not name was
+ * taken away, or never was. A document that answers nothing at all is no witness either way, so it gets the weaker
+ * reason: the model is not offered here — which is exactly what the harness knew.
  */
 function movedReason(groups: readonly AccountGroup[], provider: string): ModelMovedReason {
-  return findGroup(groups, provider) === undefined ? "removed" : "not-offered";
+  if (groups.length === 0) return "not-offered";
+  const group = findGroup(groups, provider);
+  if (group === undefined) return "removed";
+  return orderOf(group).includes(provider) ? "not-offered" : "removed";
+}
+
+/** The person's accounts document, or nothing: a host whose read fails has said nothing about the accounts, and that is
+ * no reason to lose the line about a move that already happened. */
+async function groupsOf(host: AccountsHost): Promise<readonly AccountGroup[]> {
+  try {
+    return (await host.accounts?.groups?.()) ?? [];
+  } catch {
+    return [];
+  }
 }
 
 /**

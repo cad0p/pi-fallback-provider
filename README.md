@@ -605,9 +605,9 @@ answer, not two.
 **A move made before anything is sent.** A chat on a list of models (a Pi Roam profile: a pool of providers and
 accounts) can have the model it picked taken away — the account behind it removed from the piercloud, or that model no
 longer composed here — and Pi Roam then goes on with the next entry of that list *before the message goes out*. Nothing
-failed, so this half never hears it on its
-own (`onRunEnd` is a run that ENDED), and the move used to be silent. Pi Roam asks it whether anyone says the move
-before it moves, through one symbol in the process the two share (the shape of `pi.goes-on`):
+failed, so this half never hears it on its own (`onRunEnd` is a run that ENDED), and the move used to be silent. Pi Roam
+asks it whether anyone says the move before it moves, through one symbol in the process the two share (the shape of
+`pi.goes-on`):
 
 ```ts
 const MODEL_MOVED = Symbol.for("pi.model-moved"); // registered by this half, called by the harness
@@ -625,8 +625,9 @@ The half writes `saysModelMoved`'s one `fallback.model-switch` entry, in the sam
 Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.
 ```
 
-and, when its own accounts document still names the row the chat was on — so the account is here and only the model it
-answered with is not composed any more — the same sentence with that as the reason:
+and, when its own accounts document still names the account the chat was on and the model is what is not composed any
+more (dropped, renamed out of its provider, or the provider narrowed in Settings), the same sentence with that as the
+reason:
 
 ```text
 Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the model it was on is no longer offered here.
@@ -634,7 +635,10 @@ Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the
 
 WHICH of the two it says is read from that document, never taken from the harness: Pi Roam only knows it does not compose
 the model the chat was on (an account removed, a model dropped or renamed out of its provider, a provider narrowed in
-Settings), so a reason named there would say "removed" for states that are not removals.
+Settings), so a reason named there would say "removed" for states that are not removals. A row that keeps another account
+is still in the document while the account the chat was on is gone, so the ACCOUNT is what is looked for, not just its
+row; a document that answers nothing at all gets the weaker reason ("not offered"), because a read that said nothing is no
+witness that anything was removed.
 
 The account is not named: one that is gone is a name Settings cannot show. The line carries `why` in its `data`
 (`"removed"` or `"not-offered"`) instead of a `detail` or a `taskId`, because no run failed behind it. A build
@@ -690,7 +694,8 @@ type AccountsHost = {
 `text`, and `data` (`text`, `short`, `from`, `to`, `why`, `detail`, `taskId` for a
 switch; `text`, `short`, `from`, `to`, `toProvider`, `why`, `detail`, `taskId` for a
 model switch, where `from` and `to` are `<row>/<model-id>` and `toProvider` is
-the account it landed on; `short` says where the chat went on, "now on Anthropic 3",
+the account it landed on, and `why` is `"removed"` or `"not-offered"` for a move made before anything was sent — a
+different vocabulary from a switch's failure category, on the same kind; `short` says where the chat went on, "now on Anthropic 3",
 for a host that shows the failed tries in one row and leaves the line out; `text`, `base`, `accounts`, `taskId`, `detail` for
 the all-resting stop; `text`, `from`, `base`, `why`, `detail`,
 `taskId` when automatic switching is off; `text`, `model` and, where the

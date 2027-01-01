@@ -1553,6 +1553,26 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
     expect(conv.lines[0].data).toMatchObject({ why: "not-offered" });
   });
 
+  it("still says the account was removed when the row keeps another account", async () => {
+    // A multi-account row: the person's document still names the row (its other account is here) while the account the
+    // chat was on is gone. The sentence shows the row on both sides here, so a "no longer offered" would be a claim
+    // about a model that never moved — the removal is the fact.
+    const host = new FakeHost();
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+    ];
+    const conv = host.conversation("c1");
+
+    await saysModelMoved(host, { ...MOVED, from: { provider: "anthropic-2", model: "claude-sonnet-4" } });
+
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].text).toBe(
+      "Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.",
+    );
+    expect(conv.lines[0].data).toMatchObject({ why: "removed", from: "anthropic/claude-sonnet-4" });
+  });
+
   it("says one move once, and two moves of one chat twice", async () => {
     const host = new FakeHost();
     const conv = host.conversation("c1");
