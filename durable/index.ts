@@ -150,8 +150,6 @@ export type ModelMoved = {
   /** The send the move belongs to: its own request id at the host, so the one entry per move is also one per send — a
    * send tried twice says it once, and two moves of one chat are two lines. */
   readonly id: string;
-  /** Why the chat is on another model, from the host that moved it: the reason's own words are this half's (below). */
-  readonly because: "removed";
   /** The model the chat was on: the pick this piercloud no longer composes. */
   readonly from: { readonly provider: string; readonly model: string };
   /** The model it is on now, which the message goes out with. */
@@ -315,9 +313,9 @@ export type ChatLineData =
       readonly model: string;
     }
   | {
-      /** The chat went on with the next entry of its list before anything was sent, because the account it was on was
-       * removed (Pi Roam's pool move, told through {@link MODEL_MOVED}). No failed run, so no reason and no task: the
-       * removal is the whole of it, and the words name no account the person cannot see in Settings. */
+      /** The chat went on with the next entry of its list before anything was sent, because the model it was on is no
+       * longer composed here (Pi Roam's pool move, told through {@link MODEL_MOVED}). No failed run, so no task; the reason
+       * is this half's own ({@link ModelMovedReason}), and the words name no account the person cannot see in Settings. */
       readonly text: string;
       readonly short: string;
       /** "<row>/<model-id>": the model the chat was on, and the one it is going out on. */
@@ -325,8 +323,8 @@ export type ChatLineData =
       readonly to: string;
       readonly fromProvider: string;
       readonly toProvider: string;
-      /** The host's reason for the move, beside the half's own words for it. */
-      readonly because: "removed";
+      /** Why the chat is on another model, in the half's own words for it ({@link MOVED_REASONS}). */
+      readonly why: ModelMovedReason;
     };
 
 export type ChatLine = {
@@ -2303,11 +2301,11 @@ export async function recover(
 /**
  * SAY ONE LINE FOR A CHAT WHOSE MODEL MOVED BEFORE IT SENT ANYTHING (Pi Roam's pool move, {@link MODEL_MOVED}).
  *
- * The same sentence as the half's other model switch, with the removal as the reason, because that is what happened: the
- * account the chat was on is not composed on this piercloud any more (the person removed it, or an administrator did),
- * and the chat goes out on the next entry of its own list. The account is NOT named: it is gone from the person's
- * accounts, so a name for it here is a name Settings cannot show (main, 2027-01-01). What is named is what the person can
- * check: the model it was on and the model that answers now.
+ * The same sentence as the half's other model switch, with the reason the half's own accounts document supports: the
+ * account it was on is gone from that document ("was removed"), or the account is still here and only the model is not
+ * offered any more ("is no longer offered here"). Pi Roam can only say it does not compose the model, so the sentence is
+ * not picked there. The account is NOT named: one that is gone is a name Settings cannot show (main, 2027-01-01). What is
+ * named is what the person can check: the model it was on and the model that answers now.
  *
  * One durable entry with a request id of the move's own, so a second call for the same move says it once, and nothing is
  * remembered afterwards: there is no list of lines still to say, and a line that cannot be written never stops a send that
@@ -2323,7 +2321,8 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
     const groups = (await host.accounts?.groups?.()) ?? [];
     const from = `${rowOf(groups, move.from.provider)}/${move.from.model}`;
     const to = `${rowOf(groups, move.to.provider)}/${move.to.model}`;
-    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[move.because] ?? MOVED_REASONS.removed}`;
+    const reason = movedReason(groups, move.from.provider);
+    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[reason]}`;
     await conversation.line({
       kind: MODEL_SWITCH_LINE_KIND,
       requestId: `fallback-moved:${String(move.conversation)}:${move.id}`,
@@ -2335,7 +2334,7 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
         to,
         fromProvider: move.from.provider,
         toProvider: move.to.provider,
-        because: move.because,
+        why: reason,
       },
     });
   } catch (error) {
@@ -2344,14 +2343,28 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
   }
 }
 
+/** Why a chat's model moved with no run behind it ({@link MODEL_MOVED}): the account it was on is gone from the person's
+ * accounts, or that account is still here and only the model is not offered any more. */
+export type ModelMovedReason = "removed" | "not-offered";
+
 /**
- * What the line says for each reason the host gives for moving a chat with no run behind it, in the words the half's
- * other switch lines use after the account's name. One reason so far: an account that is gone is not resting and not out
- * of credit, and it is not named — a name for it here is a name the person's Settings cannot show (main, 2027-01-01).
+ * What the line says for each reason, in the words the half's other switch lines use after the account's name. Neither
+ * names the account: a name for one that is gone is a name the person's Settings cannot show (main, 2027-01-01).
  */
-const MOVED_REASONS: Readonly<Record<string, string>> = {
+const MOVED_REASONS: Readonly<Record<ModelMovedReason, string>> = {
   removed: "the account it was on was removed.",
+  "not-offered": "the model it was on is no longer offered here.",
 };
+
+/**
+ * WHICH of the two it is comes from the half's own accounts document, never from the host: Pi Roam only knows that it
+ * does not compose the model the chat was on (an account removed, a model dropped or renamed out of its provider, a
+ * provider narrowed in Settings), so a sentence picked there would say "removed" for states that are not removals. An
+ * account the document still names is here; one it does not name was taken away, or never was.
+ */
+function movedReason(groups: readonly AccountGroup[], provider: string): ModelMovedReason {
+  return findGroup(groups, provider) === undefined ? "removed" : "not-offered";
+}
 
 /**
  * The durable Extension factory: `(host) => Extension`.

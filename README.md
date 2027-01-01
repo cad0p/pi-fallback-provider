@@ -603,8 +603,9 @@ model walk for a conversation on that provider: "do not move my chat" is one
 answer, not two.
 
 **A move made before anything is sent.** A chat on a list of models (a Pi Roam profile: a pool of providers and
-accounts) can have the model it picked taken away — the account behind it removed from the piercloud — and Pi Roam then
-goes on with the next entry of that list *before the message goes out*. Nothing failed, so this half never hears it on its
+accounts) can have the model it picked taken away — the account behind it removed from the piercloud, or that model no
+longer composed here — and Pi Roam then goes on with the next entry of that list *before the message goes out*. Nothing
+failed, so this half never hears it on its
 own (`onRunEnd` is a run that ENDED), and the move used to be silent. Pi Roam asks it whether anyone says the move
 before it moves, through one symbol in the process the two share (the shape of `pi.goes-on`):
 
@@ -613,7 +614,6 @@ const MODEL_MOVED = Symbol.for("pi.model-moved"); // registered by this half, ca
 type ModelMoved = {
   conversation: string;                 // the chat, as Durable's id text
   id: string;                           // the send's own request id: one entry per send
-  because: "removed";                   // why the chat is on another model
   from: { provider: string; model: string };
   to: { provider: string; model: string };
 };
@@ -625,8 +625,19 @@ The half writes `saysModelMoved`'s one `fallback.model-switch` entry, in the sam
 Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.
 ```
 
-The account is not named: it is gone from the person's accounts, so a name here is a name Settings cannot show. The line
-carries `because` in its `data` instead of a `why`, a `detail` or a `taskId`, because no run failed behind it. A build
+and, when its own accounts document still names the row the chat was on — so the account is here and only the model it
+answered with is not composed any more — the same sentence with that as the reason:
+
+```text
+Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the model it was on is no longer offered here.
+```
+
+WHICH of the two it says is read from that document, never taken from the harness: Pi Roam only knows it does not compose
+the model the chat was on (an account removed, a model dropped or renamed out of its provider, a provider narrowed in
+Settings), so a reason named there would say "removed" for states that are not removals.
+
+The account is not named: one that is gone is a name Settings cannot show. The line carries `why` in its `data`
+(`"removed"` or `"not-offered"`) instead of a `detail` or a `taskId`, because no run failed behind it. A build
 whose harness does not call the seam is exactly as it was, and a host that asks and hears nothing keeps its own sentence
 and moves nothing: a move nobody says is a chat running on a model it never showed.
 
