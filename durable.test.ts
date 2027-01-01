@@ -1500,17 +1500,15 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
   const MOVED = {
     conversation: "c1",
     id: "req-7",
-    because: "removed" as const,
     from: { provider: "anthropic", model: "claude-sonnet-4" },
     to: { provider: "openai-codex", model: "gpt-5.1-codex" },
   };
 
   it("writes one passive line in the words of the other model switches, naming both models and no removed account", async () => {
+    // The row the chat was on is gone from the person's accounts: that is what "removed" is, and it is read here, not
+    // taken from Pi Roam, which only knows that it does not compose the model.
     const host = new FakeHost();
-    host.groups = [
-      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
-      { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
-    ];
+    host.groups = [{ base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] }];
     const conv = host.conversation("c1");
 
     await saysModelMoved(host, MOVED);
@@ -1528,11 +1526,51 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
       to: "openai-codex/gpt-5.1-codex",
       fromProvider: "anthropic",
       toProvider: "openai-codex",
-      because: "removed",
+      why: "removed",
     });
     // A passive entry, as the other switch lines are: the person sees it, the model never receives it.
     expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)[0].model).toBeUndefined();
     expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
+  });
+
+  it("says the model is no longer offered when the row the chat was on is still there", async () => {
+    // The same move, but the person's accounts still name the row: the account was not removed, only the model it
+    // answered with is not composed here any more (dropped, renamed, or the provider narrowed). Pi Roam's own words
+    // would say "removed" for this too, which is why the half asks its own document.
+    const host = new FakeHost();
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+    ];
+    const conv = host.conversation("c1");
+
+    await saysModelMoved(host, MOVED);
+
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].text).toBe(
+      "Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the model it was on is no longer offered here.",
+    );
+    expect(conv.lines[0].data).toMatchObject({ why: "not-offered" });
+  });
+
+  it("still says the account was removed when the row keeps another account", async () => {
+    // A multi-account row: the person's document still names the row (its other account is here) while the account the
+    // chat was on is gone. The `from` side is the row, so nothing on it says which account left; only the document can
+    // tell this from a model that is not offered any more, and the removal is the fact.
+    const host = new FakeHost();
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+    ];
+    const conv = host.conversation("c1");
+
+    await saysModelMoved(host, { ...MOVED, from: { provider: "anthropic-2", model: "claude-sonnet-4" } });
+
+    expect(conv.lines).toHaveLength(1);
+    expect(conv.lines[0].text).toBe(
+      "Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.",
+    );
+    expect(conv.lines[0].data).toMatchObject({ why: "removed", from: "anthropic/claude-sonnet-4" });
   });
 
   it("says one move once, and two moves of one chat twice", async () => {

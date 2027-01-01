@@ -150,8 +150,6 @@ export type ModelMoved = {
   /** The send the move belongs to: its own request id at the host, so the one entry per move is also one per send — a
    * send tried twice says it once, and two moves of one chat are two lines. */
   readonly id: string;
-  /** Why the chat is on another model, from the host that moved it: the reason's own words are this half's (below). */
-  readonly because: "removed";
   /** The model the chat was on: the pick this piercloud no longer composes. */
   readonly from: { readonly provider: string; readonly model: string };
   /** The model it is on now, which the message goes out with. */
@@ -315,9 +313,9 @@ export type ChatLineData =
       readonly model: string;
     }
   | {
-      /** The chat went on with the next entry of its list before anything was sent, because the account it was on was
-       * removed (Pi Roam's pool move, told through {@link MODEL_MOVED}). No failed run, so no reason and no task: the
-       * removal is the whole of it, and the words name no account the person cannot see in Settings. */
+      /** The chat went on with the next entry of its list before anything was sent, because the model it was on is no
+       * longer composed here (Pi Roam's pool move, told through {@link MODEL_MOVED}). No failed run, so no task; the reason
+       * is this half's own ({@link ModelMovedReason}), and the words name no account the person cannot see in Settings. */
       readonly text: string;
       readonly short: string;
       /** "<row>/<model-id>": the model the chat was on, and the one it is going out on. */
@@ -325,8 +323,8 @@ export type ChatLineData =
       readonly to: string;
       readonly fromProvider: string;
       readonly toProvider: string;
-      /** The host's reason for the move, beside the half's own words for it. */
-      readonly because: "removed";
+      /** Why the chat is on another model, in the half's own words for it ({@link MOVED_REASONS}). */
+      readonly why: ModelMovedReason;
     };
 
 export type ChatLine = {
@@ -2303,11 +2301,11 @@ export async function recover(
 /**
  * SAY ONE LINE FOR A CHAT WHOSE MODEL MOVED BEFORE IT SENT ANYTHING (Pi Roam's pool move, {@link MODEL_MOVED}).
  *
- * The same sentence as the half's other model switch, with the removal as the reason, because that is what happened: the
- * account the chat was on is not composed on this piercloud any more (the person removed it, or an administrator did),
- * and the chat goes out on the next entry of its own list. The account is NOT named: it is gone from the person's
- * accounts, so a name for it here is a name Settings cannot show (main, 2027-01-01). What is named is what the person can
- * check: the model it was on and the model that answers now.
+ * The same sentence as the half's other model switch, with the reason the half's own accounts document supports: the
+ * account it was on is gone from that document ("was removed"), or the account is still here and only the model is not
+ * offered any more ("is no longer offered here"). Pi Roam can only say it does not compose the model, so the sentence is
+ * not picked there. The account is NOT named: one that is gone is a name Settings cannot show (main, 2027-01-01). What is
+ * named is what the person can check: the model it was on and the model that answers now.
  *
  * One durable entry with a request id of the move's own, so a second call for the same move says it once, and nothing is
  * remembered afterwards: there is no list of lines still to say, and a line that cannot be written never stops a send that
@@ -2320,10 +2318,13 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
       log(host, `fallback-accounts: the moved chat ${String(move.conversation)} is not here`);
       return;
     }
-    const groups = (await host.accounts?.groups?.()) ?? [];
+    // A read that fails says nothing about the person's accounts, so the line still goes out (the move happened): an
+    // empty document below is answered with the weaker of the two reasons, never with a removal that did not happen.
+    const groups = await groupsOf(host);
     const from = `${rowOf(groups, move.from.provider)}/${move.from.model}`;
     const to = `${rowOf(groups, move.to.provider)}/${move.to.model}`;
-    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[move.because] ?? MOVED_REASONS.removed}`;
+    const reason = movedReason(groups, move.from.provider);
+    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[reason]}`;
     await conversation.line({
       kind: MODEL_SWITCH_LINE_KIND,
       requestId: `fallback-moved:${String(move.conversation)}:${move.id}`,
@@ -2335,7 +2336,7 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
         to,
         fromProvider: move.from.provider,
         toProvider: move.to.provider,
-        because: move.because,
+        why: reason,
       },
     });
   } catch (error) {
@@ -2344,14 +2345,50 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
   }
 }
 
+/** Why a chat's model moved with no run behind it ({@link MODEL_MOVED}): the account it was on is gone from the person's
+ * accounts, or that account is still here and only the model is not offered any more. */
+export type ModelMovedReason = "removed" | "not-offered";
+
 /**
- * What the line says for each reason the host gives for moving a chat with no run behind it, in the words the half's
- * other switch lines use after the account's name. One reason so far: an account that is gone is not resting and not out
- * of credit, and it is not named — a name for it here is a name the person's Settings cannot show (main, 2027-01-01).
+ * What the line says for each reason, in the words the half's other switch lines use after the account's name. Neither
+ * names the account: a name for one that is gone is a name the person's Settings cannot show (main, 2027-01-01).
  */
-const MOVED_REASONS: Readonly<Record<string, string>> = {
+const MOVED_REASONS: Readonly<Record<ModelMovedReason, string>> = {
   removed: "the account it was on was removed.",
+  "not-offered": "the model it was on is no longer offered here.",
 };
+
+/**
+ * WHICH of the two it is comes from the half's own accounts document, never from the host: Pi Roam only knows that it
+ * does not compose the model the chat was on (an account removed, a model dropped or renamed out of its provider, a
+ * provider narrowed in Settings), so a sentence picked there would say "removed" for states that are not removals.
+ *
+ * THE ACCOUNT IS THE TEST, not only its row: a row that keeps another account is still in the document while the account
+ * the chat was on is gone (a multi-account row is this half's ordinary case), and the row's name is what the sentence
+ * shows, so that one is a removal all the same. An account the document still names is here; one it does not name was
+ * taken away, or never was. A document that answers nothing at all is no witness either way, so it gets the weaker
+ * reason: the model is not offered here — which is exactly what the harness knew.
+ */
+function movedReason(groups: readonly AccountGroup[], provider: string): ModelMovedReason {
+  if (groups.length === 0) return "not-offered";
+  const group = findGroup(groups, provider);
+  if (group === undefined) return "removed";
+  // The same membership `findGroup` reads, so the two cannot disagree about an account the document lists only as one of
+  // its row's accounts (both shipped hosts fill `order` from `accounts`, but the shape allows either).
+  const here = orderOf(group).includes(provider) || (group.accounts ?? []).some((account) => account.id === provider);
+  return here ? "not-offered" : "removed";
+}
+
+/** The person's accounts document, or nothing: a host whose read fails has said nothing about the accounts, and that is
+ * no reason to lose the line about a move that already happened. */
+async function groupsOf(host: AccountsHost): Promise<readonly AccountGroup[]> {
+  try {
+    return (await host.accounts?.groups?.()) ?? [];
+  } catch (error) {
+    log(host, `fallback-accounts: the accounts are unreadable: ${errorTextOf(error)}`);
+    return [];
+  }
+}
 
 /**
  * The durable Extension factory: `(host) => Extension`.
