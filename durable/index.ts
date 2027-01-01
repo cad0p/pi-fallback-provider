@@ -131,6 +131,36 @@ export const AUTO_OFF_LINE_KIND = "fallback.accounts-auto-off";
 /** A new chat begins with a model outside the person's list, because nothing in the list can be used now. */
 export const OUTSIDE_LIST_LINE_KIND = "fallback.outside-list";
 
+/**
+ * THE CHAT'S MODEL MOVED BECAUSE THE ACCOUNT IT WAS ON WAS TAKEN AWAY, and no model was asked anything: Pi Roam's own
+ * pool move (its patch 0227) takes the next entry of the chat's list where the account the chat was on is no longer
+ * composed on this piercloud, BEFORE the message goes out. There is no failed run to hang a line on, so the harness hands
+ * the fact to the half through this symbol and the half says it, in its own words and with the kind its other model
+ * switches have (a host that hears nothing moves nothing: the chat says 0217's sentence instead).
+ *
+ * The same shape as the half's other seams to a host (`pi.goes-on`, the pack's `pi.chat-models`): one
+ * `Symbol.for` in the global object of the process the harness and the extension share.
+ */
+export const MODEL_MOVED = Symbol.for("pi.model-moved");
+
+/** A chat's model moved with no run behind it: where it was, and where it is going out. Ids, as the chat's own settings
+ * carry them; the half turns them into the words a person reads. */
+export type ModelMoved = {
+  readonly conversation: ConversationIdLike;
+  /** The send the move belongs to: its own request id at the host, so the one entry per move is also one per send — a
+   * send tried twice says it once, and two moves of one chat are two lines. */
+  readonly id: string;
+  /** Why the chat is on another model, from the host that moved it: the reason's own words are this half's (below). */
+  readonly because: "removed";
+  /** The model the chat was on: the pick this piercloud no longer composes. */
+  readonly from: { readonly provider: string; readonly model: string };
+  /** The model it is on now, which the message goes out with. */
+  readonly to: { readonly provider: string; readonly model: string };
+};
+
+/** What the half registers under {@link MODEL_MOVED} for the harness that moves a chat's model. */
+export type SaysModelMoved = (move: ModelMoved) => Promise<void>;
+
 export type ConversationIdLike = string | number;
 
 export type AccountInfo = { readonly id: string; readonly servable?: boolean };
@@ -283,6 +313,20 @@ export type ChatLineData =
       readonly text: string;
       readonly account?: string;
       readonly model: string;
+    }
+  | {
+      /** The chat went on with the next entry of its list before anything was sent, because the account it was on was
+       * removed (Pi Roam's pool move, told through {@link MODEL_MOVED}). No failed run, so no reason and no task: the
+       * removal is the whole of it, and the words name no account the person cannot see in Settings. */
+      readonly text: string;
+      readonly short: string;
+      /** "<row>/<model-id>": the model the chat was on, and the one it is going out on. */
+      readonly from: string;
+      readonly to: string;
+      readonly fromProvider: string;
+      readonly toProvider: string;
+      /** The host's reason for the move, beside the half's own words for it. */
+      readonly because: "removed";
     };
 
 export type ChatLine = {
@@ -2257,6 +2301,59 @@ export async function recover(
 }
 
 /**
+ * SAY ONE LINE FOR A CHAT WHOSE MODEL MOVED BEFORE IT SENT ANYTHING (Pi Roam's pool move, {@link MODEL_MOVED}).
+ *
+ * The same sentence as the half's other model switch, with the removal as the reason, because that is what happened: the
+ * account the chat was on is not composed on this piercloud any more (the person removed it, or an administrator did),
+ * and the chat goes out on the next entry of its own list. The account is NOT named: it is gone from the person's
+ * accounts, so a name for it here is a name Settings cannot show (main, 2027-01-01). What is named is what the person can
+ * check: the model it was on and the model that answers now.
+ *
+ * One durable entry with a request id of the move's own, so a second call for the same move says it once, and nothing is
+ * remembered afterwards: there is no list of lines still to say, and a line that cannot be written never stops a send that
+ * already went out on the new model.
+ */
+export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Promise<void> {
+  try {
+    const conversation = await host.conversation?.(move.conversation);
+    if (conversation === undefined) {
+      log(host, `fallback-accounts: the moved chat ${String(move.conversation)} is not here`);
+      return;
+    }
+    const groups = (await host.accounts?.groups?.()) ?? [];
+    const from = `${rowOf(groups, move.from.provider)}/${move.from.model}`;
+    const to = `${rowOf(groups, move.to.provider)}/${move.to.model}`;
+    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[move.because]}`;
+    await conversation.line({
+      kind: MODEL_SWITCH_LINE_KIND,
+      requestId: `fallback-moved:${String(move.conversation)}:${move.id}`,
+      text,
+      data: {
+        text,
+        short: nowOn(labelOf(host, move.to.provider), move.to.model),
+        from,
+        to,
+        fromProvider: move.from.provider,
+        toProvider: move.to.provider,
+        because: move.because,
+      },
+    });
+  } catch (error) {
+    // A line that cannot be written never stops a send: the chat already shows the model it answers on.
+    log(host, `fallback-accounts: the moved line is not written: ${errorTextOf(error)}`);
+  }
+}
+
+/**
+ * What the line says for each reason the host gives for moving a chat with no run behind it, in the words the half's
+ * other switch lines use after the account's name. One reason so far: an account that is gone is not resting and not out
+ * of credit, and it is not named — a name for it here is a name the person's Settings cannot show (main, 2027-01-01).
+ */
+const MOVED_REASONS: Readonly<Record<ModelMoved["because"], string>> = {
+  removed: "the account it was on was removed.",
+};
+
+/**
  * The durable Extension factory: `(host) => Extension`.
  *
  * The `pi.generation` `onRunEnd` hook covers pi-durable 1.10 (Pi Roam).
@@ -2293,6 +2390,9 @@ export default function createAccountsExtension(host: AccountsHost): ExtensionLi
     },
   };
   (globalThis as Record<symbol, unknown>)[GOES_ON] = goesOn;
+  // The harness moves a chat's model with no run behind it (its pool move) and asks here whether anyone says it: a host
+  // that carried this archive has the line, and a build without the half keeps the sentence and moves nothing.
+  (globalThis as Record<symbol, unknown>)[MODEL_MOVED] = (move: ModelMoved) => saysModelMoved(host, move);
   if (typeof host?.on === "function") {
     try {
       host.on("run_end", (event: RunEndSignal) => handleRunEnd(host, event, state));
