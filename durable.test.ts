@@ -1549,10 +1549,17 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
   });
 
   it("a chat that is not here, and a line that cannot be written, are logged and never thrown", async () => {
-    const host = new FakeHost();
+    // A host that answers for a chat it does not have with undefined (Pi Roam's own adapter does).
+    const absent = new FakeHost();
+    (absent as unknown as { conversation: () => Promise<undefined> }).conversation = async () => undefined;
+    await saysModelMoved(absent, { ...MOVED, conversation: "gone" });
+    expect(absent.logs.join("\n")).toContain("the moved chat gone is not here");
+    expect(absent.conversation("c1").lines).toEqual([]);
 
+    // A host whose read answers nothing at all is logged too, never thrown.
+    const host = new FakeHost();
     await saysModelMoved(host, { ...MOVED, conversation: "gone" });
-    expect(host.logs.join("\n")).toContain("the moved chat gone is not here");
+    expect(host.logs.join("\n")).toContain("the moved line is not written");
 
     const conv = host.conversation("c1");
     conv.line = async () => {

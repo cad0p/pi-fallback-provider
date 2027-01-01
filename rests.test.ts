@@ -172,14 +172,16 @@ describe("the shared rest store", () => {
     const legacy = join(agentDir, "fallback-rests.json");
     writeFileSync(
       legacy,
-      JSON.stringify({ old: Date.UTC(2026, 11, 22, 9, 0, 0), live: Date.UTC(2027, 0, 1), huge: Date.UTC(9999, 0, 1) }),
+      // Dates far above any clock this runs on: the file is read with the machine's own time (a 2027-01-01 fixture went red
+      // on 2027-01-01, when "live" became past), so its two meanings — past and future — must not be a calendar's to change.
+      JSON.stringify({ old: Date.UTC(2020, 11, 22, 9, 0, 0), live: Date.UTC(2099, 0, 1), huge: Date.UTC(9999, 0, 1) }),
       "utf-8",
     );
     const said: string[] = [];
     const store = createRestStore(restsDir(agentDir), (m) => said.push(m));
-    const now = Date.UTC(2026, 11, 22, 15, 0, 0);
+    const now = Date.now();
     // A past rest is dropped; a future one is kept; a year-9999 one is clamped.
-    expect(store.read(now)).toEqual({ live: Date.UTC(2027, 0, 1), huge: now + MAX_REST_MS });
+    expect(store.read(now)).toEqual({ live: Date.UTC(2099, 0, 1), huge: now + MAX_REST_MS });
     expect(existsSync(legacy)).toBe(false);
     expect(said.join(" ")).toMatch(/imported 2/);
     // Once: a second store finds no legacy file and imports nothing.
