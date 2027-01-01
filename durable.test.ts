@@ -1494,7 +1494,8 @@ describe("a stale failure never moves a chat the person already moved", () => {
 });
 
 
-/** Pi Roam's own pool move (0229): the harness moves a chat's model with no run behind it and asks the half to say it. */
+/** Pi Roam's own pool move (its patch 0227 on the piercloud), said by this half (the paper of it here is 0229): the harness
+ * moves a chat's model with no run behind it and asks the half to say it, through `pi.model-moved`. */
 describe("a chat whose model was moved before anything was sent says so (0229)", () => {
   const MOVED = {
     conversation: "c1",
@@ -1529,7 +1530,7 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
       toProvider: "openai-codex",
       because: "removed",
     });
-    // A passive entry: the person sees it, the model never receives it.
+    // A passive entry, as the other switch lines are: the person sees it, the model never receives it.
     expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)[0].model).toBeUndefined();
     expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
   });
@@ -1554,7 +1555,7 @@ describe("a chat whose model was moved before anything was sent says so (0229)",
     (absent as unknown as { conversation: () => Promise<undefined> }).conversation = async () => undefined;
     await saysModelMoved(absent, { ...MOVED, conversation: "gone" });
     expect(absent.logs.join("\n")).toContain("the moved chat gone is not here");
-    expect(absent.conversation("c1").lines).toEqual([]);
+    expect(absent.conversations.get("c1")!.lines).toEqual([]);
 
     // A host whose read answers nothing at all is logged too, never thrown.
     const host = new FakeHost();

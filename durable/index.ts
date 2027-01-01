@@ -2323,7 +2323,7 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
     const groups = (await host.accounts?.groups?.()) ?? [];
     const from = `${rowOf(groups, move.from.provider)}/${move.from.model}`;
     const to = `${rowOf(groups, move.to.provider)}/${move.to.model}`;
-    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[move.because]}`;
+    const text = `Switched model from ${from} to ${to}: ${MOVED_REASONS[move.because] ?? MOVED_REASONS.removed}`;
     await conversation.line({
       kind: MODEL_SWITCH_LINE_KIND,
       requestId: `fallback-moved:${String(move.conversation)}:${move.id}`,
@@ -2349,7 +2349,7 @@ export async function saysModelMoved(host: AccountsHost, move: ModelMoved): Prom
  * other switch lines use after the account's name. One reason so far: an account that is gone is not resting and not out
  * of credit, and it is not named — a name for it here is a name the person's Settings cannot show (main, 2027-01-01).
  */
-const MOVED_REASONS: Readonly<Record<ModelMoved["because"], string>> = {
+const MOVED_REASONS: Readonly<Record<string, string>> = {
   removed: "the account it was on was removed.",
 };
 

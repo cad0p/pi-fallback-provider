@@ -138,7 +138,7 @@ pi install git:github.com/cad0p/pi-fallback-provider@main # or feature branch
 - **pi 0.87 or newer is required.** On an older pi the extension no longer switches accounts; it says so when pi starts. This is the one thing to check before you update.
 - **The command that cycled the model by hand is gone.** It sent "continue" after switching. pi's own model picker still changes the model; the changelog names the removed command. (This README may not name it: `regression.test.ts` refuses that, so a stale offer of it can't come back.)
 - **A switch happens sooner:** as soon as pi's own retries are over, not after a twenty-second wait.
-- **In Pi Roam the extension does less than in the pi CLI:** it changes only the account, never the model, and it leaves out a project's sign-ins and providers added by their address. The package also has to be installed there with `pi-roam plugin install npm:@cad0p/pi-fallback-provider`.
+- **In Pi Roam the extension does less than in the pi CLI:** it changes only the account, never the model (the one exception is Pi Roam's own move to the next model of a profile's list, which this package only *says*: see *Durable account switching*), and it leaves out a project's sign-ins and providers added by their address. The package also has to be installed there with `pi-roam plugin install npm:@cad0p/pi-fallback-provider`.
 
 What else changed is at the top of [CHANGELOG.md](./CHANGELOG.md).
 
@@ -640,8 +640,9 @@ prior thinking is simply not replayed.
 Restart safety: the continue and the chat line use deterministic request ids
 (`fallback-continue:<taskId>`, `fallback-line:<taskId>`,
 `fallback-model-line:<taskId>`, `fallback-resting:<taskId>`,
-`fallback-own:<taskId>`, `fallback-outside-list:<conversationId>`,
-`fallback-moved:<conversationId>:<send id>` for a move with no run behind it), and a host calls `recover(host, conversationIds)`
+`fallback-own:<taskId>`, `fallback-outside-list:<conversationId>`; the moved line of a chat whose model Pi Roam moved
+carries the SEND's own id instead, `fallback-moved:<conversationId>:<send id>`, and `recover()` does nothing for it:
+there is no run behind it to resume), and a host calls `recover(host, conversationIds)`
 on start. A crash before the hook ran resumes the switch; a restart after it
 ran finds the conversation busy or the request id already present and neither
 doubles the continue nor the line.
