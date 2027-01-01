@@ -170,16 +170,17 @@ describe("the shared rest store", () => {
   it("imports the one-map file it replaced, once, and deletes it", () => {
     const agentDir = mkdtempSync(join(tmpdir(), "fb-agent-"));
     const legacy = join(agentDir, "fallback-rests.json");
-    writeFileSync(
-      legacy,
-      JSON.stringify({ old: Date.UTC(2026, 11, 22, 9, 0, 0), live: Date.UTC(2027, 0, 1), huge: Date.UTC(9999, 0, 1) }),
-      "utf-8",
-    );
+    // THE FIXTURE'S TIMES COME FROM THE CLOCK IT IS RUN AT: an absolute date that was "future" when this was written went
+    // red on 2027-01-01, because the file is imported and read with the machine's own time. One `now` keeps both meanings
+    // (a past rest and a future one) and the arithmetic of the clamp fixed, whatever day the suite runs.
+    const now = Date.now();
+    const live = now + 30 * 24 * 3_600_000;
+    writeFileSync(legacy, JSON.stringify({ old: now - 86_400_000, live, huge: Date.UTC(9999, 0, 1) }), "utf-8");
+    // The store imports the legacy file when it is created, so the file is written first.
     const said: string[] = [];
     const store = createRestStore(restsDir(agentDir), (m) => said.push(m));
-    const now = Date.UTC(2026, 11, 22, 15, 0, 0);
     // A past rest is dropped; a future one is kept; a year-9999 one is clamped.
-    expect(store.read(now)).toEqual({ live: Date.UTC(2027, 0, 1), huge: now + MAX_REST_MS });
+    expect(store.read(now)).toEqual({ live, huge: now + MAX_REST_MS });
     expect(existsSync(legacy)).toBe(false);
     expect(said.join(" ")).toMatch(/imported 2/);
     // Once: a second store finds no legacy file and imports nothing.

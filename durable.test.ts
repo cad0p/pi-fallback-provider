@@ -10,6 +10,7 @@ import createAccountsExtension, {
   UNREACHABLE_LINE_KIND,
   handleRunEnd,
   recover,
+  saysModelMoved,
   type AccountGroup,
   type AccountsHost,
   type ChatLine,
@@ -1492,3 +1493,86 @@ describe("a stale failure never moves a chat the person already moved", () => {
   });
 });
 
+
+/** Pi Roam's own pool move (its patch 0227 on the piercloud), said by this half (the paper of it here is 0229): the harness
+ * moves a chat's model with no run behind it and asks the half to say it, through `pi.model-moved`. */
+describe("a chat whose model was moved before anything was sent says so (0229)", () => {
+  const MOVED = {
+    conversation: "c1",
+    id: "req-7",
+    because: "removed" as const,
+    from: { provider: "anthropic", model: "claude-sonnet-4" },
+    to: { provider: "openai-codex", model: "gpt-5.1-codex" },
+  };
+
+  it("writes one passive line in the words of the other model switches, naming both models and no removed account", async () => {
+    const host = new FakeHost();
+    host.groups = [
+      { base: "anthropic", order: ["anthropic"], auto: true, accounts: [{ id: "anthropic" }] },
+      { base: "openai-codex", order: ["openai-codex"], auto: true, accounts: [{ id: "openai-codex" }] },
+    ];
+    const conv = host.conversation("c1");
+
+    await saysModelMoved(host, MOVED);
+
+    expect(conv.lines).toHaveLength(1);
+    const line = conv.lines[0];
+    expect(line.kind).toBe(MODEL_SWITCH_LINE_KIND);
+    expect(line.requestId).toBe("fallback-moved:c1:req-7");
+    expect(line.text).toBe(
+      "Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.",
+    );
+    expect(line.text).not.toContain("\n");
+    expect(line.data).toMatchObject({
+      from: "anthropic/claude-sonnet-4",
+      to: "openai-codex/gpt-5.1-codex",
+      fromProvider: "anthropic",
+      toProvider: "openai-codex",
+      because: "removed",
+    });
+    // A passive entry, as the other switch lines are: the person sees it, the model never receives it.
+    expect(conv.entriesList.filter((entry) => entry.kind === MODEL_SWITCH_LINE_KIND)[0].model).toBeUndefined();
+    expect(conv.modelContext()).toEqual([{ role: "user", content: "hello" }]);
+  });
+
+  it("says one move once, and two moves of one chat twice", async () => {
+    const host = new FakeHost();
+    const conv = host.conversation("c1");
+
+    await saysModelMoved(host, MOVED);
+    await saysModelMoved(host, MOVED);
+    expect(conv.lines).toHaveLength(1);
+
+    await saysModelMoved(host, { ...MOVED, id: "req-8", to: { provider: "google", model: "gemini-3-pro" } });
+    expect(conv.lines).toHaveLength(2);
+    expect(conv.lines[1].requestId).toBe("fallback-moved:c1:req-8");
+    expect(conv.lines[1].text).toContain("to google/gemini-3-pro");
+  });
+
+  it("a chat that is not here, and a line that cannot be written, are logged and never thrown", async () => {
+    // A host that answers for a chat it does not have with undefined (Pi Roam's own adapter does).
+    const absent = new FakeHost();
+    (absent as unknown as { conversation: () => Promise<undefined> }).conversation = async () => undefined;
+    await saysModelMoved(absent, { ...MOVED, conversation: "gone" });
+    expect(absent.logs.join("\n")).toContain("the moved chat gone is not here");
+    expect(absent.conversations.get("c1")!.lines).toEqual([]);
+
+    // A host whose read answers nothing at all is logged too, never thrown.
+    const host = new FakeHost();
+    await saysModelMoved(host, { ...MOVED, conversation: "gone" });
+    expect(host.logs.join("\n")).toContain("the moved line is not written");
+
+    const conv = host.conversation("c1");
+    conv.line = async () => {
+      throw new Error("busy");
+    };
+    await saysModelMoved(host, MOVED);
+    expect(host.logs.join("\n")).toContain("the moved line is not written");
+  });
+
+  it("is registered where the harness asks, under the symbol Pi Roam spells itself", () => {
+    createAccountsExtension(new FakeHost());
+    const say = (globalThis as unknown as Record<symbol, unknown>)[Symbol.for("pi.model-moved")];
+    expect(typeof say).toBe("function");
+  });
+});

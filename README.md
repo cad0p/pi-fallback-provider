@@ -36,7 +36,10 @@ none is left, the chat stops and says so, with the time the first one is back if
 
 Good to know:
 
-- **Only the account changes, never the model.** Going on with another model, as in the pi CLI, comes later.
+- **Only the account changes, never the model.** Going on with another model, as in the pi CLI, comes later — with one
+  exception the piercloud makes itself: a chat on a profile (a pool of providers and accounts) whose account is taken away
+  goes on with the next entry of that pool before the message is sent, and one line says so (see *Durable account
+  switching* below).
 - **The chat stays on the account it moved to.** It doesn't go back by itself. The first time, it takes the top one of your
   order; after that, the one below the account it moved to, and after the last one the top again (after a restart it
   begins at the top). So a chat can reach an
@@ -135,7 +138,7 @@ pi install git:github.com/cad0p/pi-fallback-provider@main # or feature branch
 - **pi 0.87 or newer is required.** On an older pi the extension no longer switches accounts; it says so when pi starts. This is the one thing to check before you update.
 - **The command that cycled the model by hand is gone.** It sent "continue" after switching. pi's own model picker still changes the model; the changelog names the removed command. (This README may not name it: `regression.test.ts` refuses that, so a stale offer of it can't come back.)
 - **A switch happens sooner:** as soon as pi's own retries are over, not after a twenty-second wait.
-- **In Pi Roam the extension does less than in the pi CLI:** it changes only the account, never the model, and it leaves out a project's sign-ins and providers added by their address. The package also has to be installed there with `pi-roam plugin install npm:@cad0p/pi-fallback-provider`.
+- **In Pi Roam the extension does less than in the pi CLI:** it changes only the account, never the model (the one exception is Pi Roam's own move to the next model of a profile's list, which this package only *says*: see *Durable account switching*), and it leaves out a project's sign-ins and providers added by their address. The package also has to be installed there with `pi-roam plugin install npm:@cad0p/pi-fallback-provider`.
 
 What else changed is at the top of [CHANGELOG.md](./CHANGELOG.md).
 
@@ -599,6 +602,34 @@ switching off for a provider (`auto: false` on its account group) also stops the
 model walk for a conversation on that provider: "do not move my chat" is one
 answer, not two.
 
+**A move made before anything is sent.** A chat on a list of models (a Pi Roam profile: a pool of providers and
+accounts) can have the model it picked taken away — the account behind it removed from the piercloud — and Pi Roam then
+goes on with the next entry of that list *before the message goes out*. Nothing failed, so this half never hears it on its
+own (`onRunEnd` is a run that ENDED), and the move used to be silent. Pi Roam asks it whether anyone says the move
+before it moves, through one symbol in the process the two share (the shape of `pi.goes-on`):
+
+```ts
+const MODEL_MOVED = Symbol.for("pi.model-moved"); // registered by this half, called by the harness
+type ModelMoved = {
+  conversation: string;                 // the chat, as Durable's id text
+  id: string;                           // the send's own request id: one entry per send
+  because: "removed";                   // why the chat is on another model
+  from: { provider: string; model: string };
+  to: { provider: string; model: string };
+};
+```
+
+The half writes `saysModelMoved`'s one `fallback.model-switch` entry, in the same words as its other model switches:
+
+```text
+Switched model from anthropic/claude-sonnet-4 to openai-codex/gpt-5.1-codex: the account it was on was removed.
+```
+
+The account is not named: it is gone from the person's accounts, so a name here is a name Settings cannot show. The line
+carries `because` in its `data` instead of a `why`, a `detail` or a `taskId`, because no run failed behind it. A build
+whose harness does not call the seam is exactly as it was, and a host that asks and hears nothing keeps its own sentence
+and moves nothing: a move nobody says is a chat running on a model it never showed.
+
 The failed attempt is never replayed: pi-ai's `transformMessages` skips
 assistant messages whose `stopReason` is `error`/`aborted`, and the durable
 half injects no user message and edits no context. Switching provider id also
@@ -609,7 +640,9 @@ prior thinking is simply not replayed.
 Restart safety: the continue and the chat line use deterministic request ids
 (`fallback-continue:<taskId>`, `fallback-line:<taskId>`,
 `fallback-model-line:<taskId>`, `fallback-resting:<taskId>`,
-`fallback-own:<taskId>`, `fallback-outside-list:<conversationId>`), and a host calls `recover(host, conversationIds)`
+`fallback-own:<taskId>`, `fallback-outside-list:<conversationId>`; the moved line of a chat whose model Pi Roam moved
+carries the SEND's own id instead, `fallback-moved:<conversationId>:<send id>`, and `recover()` does nothing for it:
+there is no run behind it to resume), and a host calls `recover(host, conversationIds)`
 on start. A crash before the hook ran resumes the switch; a restart after it
 ran finds the conversation busy or the request id already present and neither
 doubles the continue nor the line.
